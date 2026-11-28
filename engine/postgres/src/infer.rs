@@ -1303,8 +1303,11 @@ pub fn convert_arms(left: &mut [DescribedColumn], right: &mut [DescribedColumn],
     for (l, r) in left.iter_mut().zip(right.iter_mut()) {
         let types = [l.type_oid, r.type_oid].map(|t| (t != oid::UNKNOWN).then_some(t));
         for (at, column) in [l, r].into_iter().enumerate() {
+            // A value converted whole through a function, an array's included, is whatever the
+            // function returns.
             if conversion.may_convert(at, &types, false) {
                 column.nullable = true;
+                column.nullable_items = Some(true);
             }
             if conversion.may_convert(at, &types, true) {
                 column.nullable_items = Some(true);
@@ -1363,21 +1366,33 @@ fn array_elements_of<'a>(items: &'a [Expr], conversion: Option<&Conversion>, nes
 /// as `select_common_type` converts values, and across groups by any, as Postgres converts an
 /// array element by element. An element that is an array converts its own elements so.
 fn converted_elements(elements: &[Element], casts: &Option<Shared>, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> bool {
-    let types: Vec<Option<u32>> = elements.iter().map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed)).collect();
-    (0..elements.len()).any(|at| {
-        if elements[at].role != Role::Converted {
-            return false;
+    use std::collections::BTreeMap;
+    // Per group, how many of its elements that decide the common type are of each type: each
+    // distinct type and group is asked about once, however many elements share it.
+    let mut groups: BTreeMap<usize, BTreeMap<Option<u32>, usize>> = BTreeMap::new();
+    let mut asked: Vec<(Option<u32>, usize)> = Vec::new();
+    for e in elements {
+        let ty = resolve(e.expr, leaves).type_oid.or(e.fixed);
+        if e.role != Role::Apart {
+            *groups.entry(e.group).or_default().entry(ty).or_default() += 1;
         }
-        let others = |same: Option<bool>| -> Vec<Option<u32>> {
-            (0..elements.len()).filter(|j| *j != at && elements[*j].role != Role::Apart && same.is_none_or(|same| (elements[*j].group == elements[at].group) == same)).map(|j| types[j]).collect()
-        };
-        let from = types[at];
-        let Some(casts) = casts else { return others(None).into_iter().any(|to| to.is_none() || to != from) };
-        let scalar = || casts.0.may_convert(from, others(Some(true))) || casts.0.may_convert_elements(from, others(Some(false)));
+        if e.role == Role::Converted && !asked.contains(&(ty, e.group)) {
+            asked.push((ty, e.group));
+        }
+    }
+    asked.into_iter().any(|(from, group)| {
+        // The others in its group, one element of its own type left out, and those of the rest.
+        let same: Vec<Option<u32>> = groups.get(&group).into_iter().flatten().filter(|(t, n)| **t != from || **n > 1).map(|(t, _)| *t).collect();
+        let mut across: Vec<Option<u32>> = groups.iter().filter(|(g, _)| **g != group).flat_map(|(_, types)| types.keys().copied()).collect();
+        across.sort_unstable();
+        across.dedup();
+        let all: Vec<Option<u32>> = same.iter().chain(&across).copied().collect();
+        let Some(casts) = casts else { return all.into_iter().any(|to| to.is_none() || to != from) };
+        let scalar = || casts.0.may_convert(from, same.clone()) || casts.0.may_convert_elements(from, across.clone());
         match from {
-            Some(t) if is_array(t) => casts.0.may_convert_items(from, others(None)),
+            Some(t) if is_array(t) => casts.0.may_convert_items(from, all.clone()),
             Some(_) => scalar(),
-            None => scalar() || casts.0.may_convert_items(from, others(None)),
+            None => scalar() || casts.0.may_convert_items(from, all.clone()),
         }
     })
 }
@@ -1415,7 +1430,13 @@ fn converted_operand_items(operands: &[Expr], conversion: &Conversion, leaves: O
     }
     let array_conversion = Conversion { roles: arrays.iter().map(|(at, _)| conversion.roles.get(*at).copied().unwrap_or(Role::Converted)).collect(), fixed: Vec::new(), casts: conversion.casts.clone() };
     let array_types: Vec<Option<u32>> = arrays.iter().map(|(_, t)| *t).collect();
-    if (0..arrays.len()).any(|at| array_conversion.may_convert(at, &array_types, true)) {
+    if (0..arrays.len()).any(|at| array_conversion.may_convert(at, &array_types, true) || array_conversion.may_convert(at, &array_types, false)) {
+        return true;
+    }
+    // A cast of a user's from an array type converts an array whole, into whatever its function
+    // returns; one the statement builds is of a type the build does not name.
+    let arrays_convert = conversion.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays());
+    if arrays_convert && operands.iter().filter(|o| matches!(o, Expr::Array { .. })).count() + arrays.len() > 1 {
         return true;
     }
     let converted: Vec<Option<u32>> = elements.iter().filter(|e| e.role == Role::Converted).map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed)).collect();
@@ -1589,8 +1610,9 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
                 Expr::Call(call) => call.args.as_slice(),
                 _ => &[],
             };
-            let converted = converted_operand_items(operands, &c.conversion, leaves, is_array);
-            if converted {
+            // `array_remove(a, NULL)` removes every NULL the conversion makes.
+            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true));
+            if !removes_null && converted_operand_items(operands, &c.conversion, leaves, is_array) {
                 return Some(true);
             }
             items_nullable(&c.values, leaves, is_array)
@@ -5950,6 +5972,7 @@ mod tests {
         // is `text[]` before the outer one converts it.
         assert_eq!(items("SELECT array_remove(ARRAY[a], b) FROM t", &[source.clone(), target.clone()]), Some(true));
         assert_eq!(items("SELECT array_remove(ARRAY[b], b) FROM t", &[target.clone(), target.clone()]), Some(false));
+        assert_eq!(items("SELECT array_remove(ARRAY[a], NULL) FROM t", &[source.clone()]), Some(false));
         assert_eq!(items("SELECT ARRAY[b] || enum_range(NULL::e) FROM t", &[target.clone()]), Some(true));
         assert_eq!(items("SELECT ARRAY['x', 'y'] FROM t", &[]), Some(false));
         // Arrays of a type the build does not name may be converted element by element.

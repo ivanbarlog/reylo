@@ -1,0 +1,3 @@
+coalesce_arrays.sql: many () -> { v: public.target_value('b')?[]? }
+one_type.sql: many () -> { v: public.target_value('b')[] }
+union_arrays.sql: many () -> { v: public.target_value('b')?[]? }
