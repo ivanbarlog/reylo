@@ -484,6 +484,9 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let options: Vec<String> = db.rows("pragma compile_options")?.iter().map(|r| r.first().unwrap_or_default().to_string()).collect();
             Ok(format!("libsql {}\n\x1f{}", crate::libsql_local::version(), options.join("\n")))
         }
+        // Each shadow is a new cluster, which no copy of another can start as, and whose catalog a
+        // cached one may not stand for.
+        Server::Dsql { .. } => Err(Error("an Aurora DSQL shadow is never cached".into())),
         Server::Sqlite { libsql: false } => {
             let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error(e.to_string()))?;
             let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error(e.to_string()))?;

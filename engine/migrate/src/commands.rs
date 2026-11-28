@@ -11253,7 +11253,40 @@ fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_
 fn replay_problems(opts: &Options, files: &[Migration], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
     let mut problems: Vec<Problem> = files.iter().filter_map(|f| replay_problem(&format!("Migration {}", f.name), &f.sql, d)).collect();
     problems.extend(schema_sql.and_then(|sql| replay_problem(&shown(&opts.schema), sql, d)));
+    if d == Dialect::Postgres && crate::db::names_dsql(&opts.url) {
+        problems.extend(files.iter().flat_map(|f| dsql_problem(&format!("Migration {}", f.name), &f.sql)));
+        problems.extend(schema_sql.map(|sql| dsql_problem(&shown(&opts.schema), sql)).unwrap_or_default());
+    }
     problems
+}
+
+/// The refusals of a file's statements that Aurora DSQL refuses: one for each, with why and what
+/// to write instead.
+#[cfg(feature = "cli")]
+fn dsql_problem(file: &str, sql: &str) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = Vec::new();
+    let mut last = String::new();
+    for r in crate::dsql::refusals(sql) {
+        if r.statement != last {
+            problems.push(Problem::new("dsql-unsupported", format!("{file} holds a statement Aurora DSQL doesn't run")).sql(&r.statement));
+            last = r.statement.clone();
+        }
+        let mut why = r.why.clone();
+        if let Some(c) = why.get_mut(..1) {
+            c.make_ascii_uppercase();
+        }
+        let problem = problems.pop().expect("a problem").note(format!("{why}."));
+        problems.push(match r.instead {
+            Some(instead) => problem.fix("Write instead", &[instead]),
+            None => problem,
+        });
+    }
+    problems
+}
+
+#[cfg(not(feature = "cli"))]
+fn dsql_problem(_file: &str, _sql: &str) -> Vec<Problem> {
+    vec![]
 }
 
 /// The same of what a database ran, for a command that replays its history as it ran: a row whose

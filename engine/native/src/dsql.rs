@@ -88,6 +88,36 @@ fn presign(host: &str, region: &str, action: &str, credentials: &Credentials, no
     token
 }
 
+/// The headers that sign a request to DSQL's control plane (`dsql.<region>.api.aws`) at `now`: its
+/// `x-amz-date`, its session token where there is one, and its `authorization`.
+pub fn sign_request(method: &str, host: &str, path: &str, body: &str, region: &str, credentials: &Credentials, now: u64) -> Vec<(String, String)> {
+    let (date, stamp) = timestamp(now);
+    let scope = format!("{date}/{region}/dsql/aws4_request");
+    let payload = hex(digest::digest(&digest::SHA256, body.as_bytes()).as_ref());
+    let mut headers: BTreeMap<&str, String> = BTreeMap::new();
+    headers.insert("host", host.to_string());
+    headers.insert("x-amz-date", stamp.clone());
+    if let Some(session) = &credentials.session_token {
+        headers.insert("x-amz-security-token", session.clone());
+    }
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
+    let signed_headers = headers.keys().copied().collect::<Vec<_>>().join(";");
+    let path: String = path.split('/').map(encode).collect::<Vec<_>>().join("/");
+    let request = format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload}");
+    let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hex(digest::digest(&digest::SHA256, request.as_bytes()).as_ref()));
+    let mut key = hmac_of(format!("AWS4{}", credentials.secret_key).as_bytes(), date.as_bytes());
+    for part in [region, "dsql", "aws4_request"] {
+        key = hmac_of(&key, part.as_bytes());
+    }
+    let signature = hex(&hmac_of(&key, to_sign.as_bytes()));
+    let mut out = vec![("x-amz-date".to_string(), stamp)];
+    if let Some(session) = &credentials.session_token {
+        out.push(("x-amz-security-token".to_string(), session.clone()));
+    }
+    out.push(("authorization".to_string(), format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}", credentials.access_key)));
+    out
+}
+
 fn hmac_of(key: &[u8], data: &[u8]) -> Vec<u8> {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data).as_ref().to_vec()
 }
@@ -244,6 +274,16 @@ mod tests {
         assert_eq!(one, token(host, "us-east-1", "admin", &fixed(), 100));
         assert_ne!(one, token(host, "us-east-1", "admin", &fixed(), 101));
         assert_ne!(one, token(host, "us-east-1", "admin", &Credentials { secret_key: "other".into(), ..fixed() }, 100));
+    }
+
+    #[test]
+    fn a_control_plane_request_is_signed_in_its_headers() {
+        let headers = sign_request("GET", "dsql.eu-central-1.api.aws", "/cluster/abc", "", "eu-central-1", &fixed(), 1_795_901_267);
+        assert_eq!(headers[0], ("x-amz-date".to_string(), "20261128T212747Z".to_string()));
+        assert_eq!(
+            headers[1].1,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261128/eu-central-1/dsql/aws4_request, SignedHeaders=host;x-amz-date, Signature=b47f4eb0d07be652c006da891be84060d0f38b5d2e738d0b0650daf0cb49815e"
+        );
     }
 
     #[test]

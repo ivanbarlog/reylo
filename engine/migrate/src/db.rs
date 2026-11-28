@@ -556,6 +556,13 @@ impl Db {
     /// Runs a script of statements: on MySQL one at a time, since a server that takes several in
     /// one query reads them as one batch; elsewhere as written.
     pub async fn script(&mut self, sql: &str) -> Result<(), Error> {
+        // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is.
+        #[cfg(feature = "cli")]
+        if matches!(self, Db::Postgres(_)) && crate::sql::split_statements(sql, Dialect::Postgres).len() > 1 && self.is_dsql().await {
+            return crate::dsql::run_statements(self, sql).await.map_err(|ran| match ran {
+                Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
+            });
+        }
         if self.dialect() != Dialect::Mysql {
             return self.exec(sql).await;
         }
@@ -820,6 +827,28 @@ impl Db {
 }
 
 pub const SHADOW_PREFIX: &str = "reylo_shadow_";
+
+/// Whether a URL names an Aurora DSQL cluster by its endpoint, `<id>.dsql.<region>.on.aws`: what a
+/// check that runs before any connection knows of the target. Once connected, [`Db::is_dsql`] reads
+/// it off the server.
+#[cfg(feature = "cli")]
+pub fn names_dsql(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = &rest[host_start(rest)..];
+    let host = &rest[..rest.find([':', '/', '?', ',']).unwrap_or(rest.len())];
+    reylo_engine::dsql::region(host).is_some()
+}
+
+#[cfg(not(feature = "cli"))]
+pub fn names_dsql(_url: &str) -> bool {
+    false
+}
+
+/// A role's name as a URL's user: each byte but the unreserved ones escaped.
+#[cfg(feature = "cli")]
+fn literal_user(user: &str) -> String {
+    user.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
 
 /// Where the host starts in what follows a URL's `://`: past the credentials, whose password may
 /// hold a `#`. A `/` or `?` ends them, so an `@` in the path or the settings is no part of them.
@@ -1524,6 +1553,10 @@ pub enum Server {
     },
     /// Shadows in memory: on libSQL's engine for a libSQL database (Turso's), else Reylo's SQLite.
     Sqlite { libsql: bool },
+    /// Shadows of an Aurora DSQL database: each a cluster of its own, made for the run in the
+    /// target's region and deleted once it ends, since a DSQL cluster holds one database and makes
+    /// no other. `user` is the role each connects as, signed for as the target's is.
+    Dsql { plane: crate::dsql::ControlPlane, user: String },
 }
 
 #[cfg(feature = "cli")]
@@ -1535,6 +1568,16 @@ impl Server {
     /// target, which `target` is connected to.
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
+        if shadow_url.is_none() && target.is_dsql().await {
+            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let rest = &rest[host_start(rest)..];
+            let host = rest[..rest.find([':', '/', '?', ',']).unwrap_or(rest.len())].to_string();
+            let region = reylo_engine::dsql::region(&host).ok_or_else(|| {
+                Error(format!("this Aurora DSQL database is reached at {host}, which names no region: connect to the cluster's endpoint, <id>.dsql.<region>.on.aws, so that its shadows are made beside it"))
+            })?;
+            let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
+            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(region), user });
+        }
         match target.dialect() {
             Dialect::Postgres => {
                 // The maintenance connection: `postgres`, else `template1`, since `create database`
@@ -1698,7 +1741,7 @@ impl Server {
 
     pub fn dialect(&self) -> Dialect {
         match self {
-            Server::Postgres { .. } => Dialect::Postgres,
+            Server::Postgres { .. } | Server::Dsql { .. } => Dialect::Postgres,
             Server::Mysql { .. } => Dialect::Mysql,
             Server::Sqlite { .. } => Dialect::Sqlite,
         }
@@ -1741,6 +1784,16 @@ impl Server {
             // version of SQLite Turso Cloud runs.
             Server::Sqlite { libsql: true } => Ok(Shadow { db: Db::LibsqlLocal(crate::libsql_local::Local::memory()?), name: ":memory:".into() }),
             Server::Sqlite { libsql: false } => Ok(Shadow { db: Db::Sqlite(rusqlite::Connection::open_in_memory().map_err(sqlite_error)?), name: ":memory:".into() }),
+            Server::Dsql { plane, user } => {
+                let (id, endpoint) = plane.create().await?;
+                match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
+                    Ok(client) => Ok(Shadow { db: Db::Postgres(client), name: id }),
+                    Err(e) => {
+                        plane.delete(&id).await;
+                        Err(e)
+                    }
+                }
+            }
         }
     }
 
@@ -1885,6 +1938,7 @@ impl Server {
     pub(crate) async fn url_of(&self, shadow: &mut Shadow, file: &Path) -> Result<String, Error> {
         match self {
             Server::Postgres { url, .. } | Server::Mysql { url, .. } => Ok(with_database(url, &shadow.name)),
+            Server::Dsql { plane, user, .. } => Ok(format!("postgres://{}@{}.dsql.{}.on.aws/postgres", literal_user(user), shadow.name, plane.region())),
             // Copied as the replay cache copies a SQLite shadow, page by page.
             Server::Sqlite { .. } => {
                 match &mut shadow.db {
@@ -1907,7 +1961,7 @@ impl Server {
             Server::Mysql { admin, .. } => {
                 let _ = admin.query_drop("select 1").await;
             }
-            Server::Sqlite { .. } => {}
+            Server::Sqlite { .. } | Server::Dsql { .. } => {}
         }
     }
 
@@ -1926,6 +1980,10 @@ impl Server {
                 let _ = admin.query_drop(format!("select release_lock('{name}')")).await;
             }
             Server::Sqlite { .. } => {}
+            Server::Dsql { plane, .. } => {
+                db.close().await;
+                plane.delete(&name).await;
+            }
         }
     }
 
@@ -2160,7 +2218,8 @@ impl Server {
                     }
                 }
             }
-            Server::Sqlite { .. } => {}
+            // A cluster a run cut off before deleting it carries the shadow tag, for a person to delete.
+            Server::Sqlite { .. } | Server::Dsql { .. } => {}
         }
         // A shadow a run cut off while it went by pg_cron's name.
         if let Server::Postgres { admin, .. } = self {
