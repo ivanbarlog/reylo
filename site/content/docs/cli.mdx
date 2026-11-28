@@ -259,6 +259,12 @@ reylo migrate deploy
 reylo migrate deploy --dry-run
 ```
 
+On [Aurora DSQL](/docs/aurora-dsql#migrations), a `--url` with no password signs in with your AWS credentials:
+
+```sh
+reylo migrate deploy --url postgres://abc123.dsql.us-east-1.on.aws/postgres
+```
+
 ### `status`
 
 Checks that a database and your files are in step without changing anything ([details](/docs/migrate/cli#status)):
