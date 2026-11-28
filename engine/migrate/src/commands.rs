@@ -3551,7 +3551,8 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
 
 /// The refusal of what the project has that uses a table every comparison leaves out, a history table
 /// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
-/// default that takes one's sequence. init.sql makes none of what it uses, so it couldn't make them.
+/// default that takes one's sequence, each as the catalog reads it (an extension's or a platform's own
+/// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
 async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     let uses: Vec<(String, String)> = match db.dialect() {
@@ -3568,12 +3569,15 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                   left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid)
                   join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
                 where {} and dc.oid is distinct from hc.oid and {}
-                  and (dc.oid is null or not {}) and (pr.oid is null or {})
+                  and (dc.oid is null or (not {} and {} and {})) and (pr.oid is null or ({} and {}))
                 order by 1, 2",
                 crate::catalog::pg_left_out_relation("hc", "hn"),
                 crate::catalog::pg_user_ns("dn.nspname"),
                 crate::catalog::pg_left_out_relation("dc", "dn"),
-                crate::catalog::not_extension("pg_proc", "pr")
+                crate::catalog::not_extension("pg_class", "dc"),
+                crate::catalog::project_relation("dc", "dn"),
+                crate::catalog::not_extension("pg_proc", "pr"),
+                crate::catalog::not_platform("pr.proowner")
             ))
             .await?
             .iter()
@@ -3586,7 +3590,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             db.rows(&format!(
                 "select distinct concat('view ', view_name) as what, concat('table ', table_name) as uses from information_schema.view_table_usage
                   where view_schema = database() and table_schema = database() and {kept_view} and not ({gone_table})
-                union select distinct concat('constraint ', constraint_name, ' on table ', table_name), concat('table ', referenced_table_name) from information_schema.key_column_usage
+                union all select distinct concat('constraint ', constraint_name, ' on table ', table_name), concat('table ', referenced_table_name) from information_schema.key_column_usage
                   where table_schema = database() and referenced_table_schema = database() and referenced_table_name is not null and {kept_fk} and not ({gone_referenced})
                 order by 1, 2"
             ))
