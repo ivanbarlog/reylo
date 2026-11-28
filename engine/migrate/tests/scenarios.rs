@@ -10023,8 +10023,7 @@ async fn leaves_out_other_tools_objects(mut p: P, tools: &str, app: &str, gone: 
 
 /// On Postgres: Hasura's schema and its trigger on the project's table, AWS DMS's DDL capture
 /// (its table, function and event trigger), Bucardo's schema and trigger, a Slony cluster's and
-/// Zero's schemas with Zero's publications, a publication of Hasura's schema, and Neon's schema and
-/// health check. Estuary's watermarks,
+/// Zero's schemas with Zero's publications, and Neon's schema and health check. Estuary's watermarks,
 /// which its setup adds to a publication beside the project's tables, are the project's.
 #[tokio::test(flavor = "current_thread")]
 async fn init_leaves_out_other_tools_objects_on_postgres() {
@@ -10032,7 +10031,6 @@ async fn init_leaves_out_other_tools_objects_on_postgres() {
     let url = p.url.clone();
     let tools = r#"
         create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key);
-        create publication hasura_pub for table hdb_catalog.event_log, tables in schema hdb_catalog;
         create function hdb_catalog.notify_hasura_new_order_insert() returns trigger language plpgsql as $$begin return new; end$$;
         create trigger "notify_hasura_new_order_INSERT" after insert on orders for each row execute function hdb_catalog.notify_hasura_new_order_insert();
         create table awsdms_ddl_audit (c_key bigserial primary key, c_time timestamp, c_user varchar(64), c_txn varchar(16), c_tag varchar(24), c_oid integer, c_name varchar(64), c_schema varchar(64), c_ddlqry text);
@@ -10123,8 +10121,9 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
          create view audit_summary as select count(*) as n from awsdms_ddl_audit;
          create table _prisma_migrations (id text primary key); create table seen (migration text references _prisma_migrations (id));
          create extension hstore; create view diagnostic_summary as select count(*) as n from awsdms_ddl_audit; alter extension hstore add view diagnostic_summary;
-         create publication app_pub for table orders, awsdms_ddl_audit;",
-        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
+         create publication app_pub for table orders, awsdms_ddl_audit;
+         create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key); create publication hasura_pub for tables in schema hdb_catalog;",
+        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*publication hasura_pub uses schema hdb_catalog[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
         "diagnostic_summary",
     )
     .await;

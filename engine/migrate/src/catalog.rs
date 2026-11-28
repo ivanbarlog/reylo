@@ -256,29 +256,12 @@ pub(crate) fn pg_published(c: &str, n: &str) -> String {
     format!("({} and {})", pg_user_ns(&format!("{n}.nspname")), pg_not_history(c))
 }
 
-/// Whether the publication `p` (a `pg_publication` row) is another tool's: Zero's
-/// `_<app>_metadata_<n>` and `_<app>_public_<n>` beside its shard's schema `<app>_<n>`, or one that
-/// covers tables or schemas and none of the project's ([`pg_published`]), as one of a tool's own.
-/// `version` is the server's, whose schemas of a publication (15) it reads.
-pub(crate) fn pg_tool_publication(p: &str, version: i64) -> String {
-    // The schemas a publication covers are Postgres 15's: one covers something when it lists a table
-    // or a schema, and none of it is the project's when no table it lists is and no schema it covers
-    // is (another tool's schema is none of the project's).
-    let (any_schema, project_schema) = if version >= 150000 {
-        (
-            format!(" or exists (select 1 from pg_publication_namespace tps where tps.pnpubid = {p}.oid)"),
-            format!(" and not exists (select 1 from pg_publication_namespace tps join pg_namespace tsn on tsn.oid = tps.pnnspid where tps.pnpubid = {p}.oid and {})", pg_user_ns("tsn.nspname")),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-    format!(
-        "({}
-          or not {p}.puballtables and (exists (select 1 from pg_publication_rel tpr where tpr.prpubid = {p}.oid){any_schema})
-            and not exists (select 1 from pg_publication_rel tpr join pg_class tpc on tpc.oid = tpr.prrelid join pg_namespace tpn on tpn.oid = tpc.relnamespace where tpr.prpubid = {p}.oid and {}){project_schema})",
-        zero_publication(p),
-        pg_published("tpc", "tpn")
-    )
+/// Whether the publication `p` (a `pg_publication` row) is another tool's: Zero's, by its name
+/// ([`zero_publication`]). What a publication covers never makes it a tool's, so that one the project
+/// declares stays its own whatever a tool adds to it; one that lists another tool's table or covers
+/// its schema is refused by init instead.
+pub(crate) fn pg_tool_publication(p: &str) -> String {
+    zero_publication(p)
 }
 
 /// Whether the publication `p` (a `pg_publication` row) is one of Zero's: `_<app>_metadata_<n>` or
@@ -1227,7 +1210,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     let (kept_s, kept_sx, kept_x) = (on_no_temporary_table("s"), on_no_temporary_table("sx"), on_no_temporary_table("x"));
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
-    let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p", version), pg_tool_publication("pb", version));
+    let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
 
     for r in db
         .rows(&format!(
@@ -1848,7 +1831,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     let owner = format!(
         "case when k.classid = 'pg_namespace'::regclass and o.identity = 'public' and k.owner = {runner} and k.owner = (select datdba from pg_database where datname = current_database()) then coalesce(to_regrole('pg_database_owner')::oid, k.owner) else k.owner end"
     );
-    for r in db.rows(&format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects(version))).await? {
+    for r in db.rows(&format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects())).await? {
         lines.push(r.text("line").to_string());
     }
 
@@ -2038,8 +2021,8 @@ pub(crate) fn runner() -> String {
 /// The objects whose owner is compared, each `classid, objid, owner`: relations (but indexes, which
 /// take their table's), routines (but those made with a range type), types (but arrays and a
 /// relation's own row type), schemas, collations, publications and foreign servers; none an
-/// extension or a platform owns, and no history table's or another tool's. `version` is the server's.
-pub(crate) fn owned_objects(version: i64) -> String {
+/// extension or a platform owns, and no history table's or another tool's.
+pub(crate) fn owned_objects() -> String {
     let ns = PG_USER_NS;
     let kept_x = on_no_temporary_table("x");
     [
@@ -2050,7 +2033,7 @@ pub(crate) fn owned_objects(version: i64) -> String {
         format!("select 'pg_type'::regclass, t.oid, t.typowner from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype in ('b', 'd', 'e', 'r') and t.typcategory <> 'A' and {ns} and {} and {} and not exists (select 1 from pg_depend dep where dep.classid = 'pg_type'::regclass and dep.objid = t.oid and dep.deptype = 'i')", not_extension("pg_type", "t"), not_platform("t.typowner")),
         format!("select 'pg_namespace'::regclass, n.oid, n.nspowner from pg_namespace n where {ns} and {} and {} and {}", not_extension("pg_namespace", "n"), not_platform_schema("n"), pg_not_history_schema("n")),
         format!("select 'pg_collation'::regclass, c.oid, c.collowner from pg_collation c join pg_namespace n on n.oid = c.collnamespace where {ns} and {} and {}", not_extension("pg_collation", "c"), not_platform("c.collowner")),
-        format!("select 'pg_publication'::regclass, p.oid, p.pubowner from pg_publication p where {} and not {}", not_platform("p.pubowner"), pg_tool_publication("p", version)),
+        format!("select 'pg_publication'::regclass, p.oid, p.pubowner from pg_publication p where {} and not {}", not_platform("p.pubowner"), pg_tool_publication("p")),
         format!("select 'pg_foreign_server'::regclass, s.oid, s.srvowner from pg_foreign_server s where {}", not_platform("s.srvowner")),
         format!("select 'pg_foreign_data_wrapper'::regclass, w.oid, w.fdwowner from pg_foreign_data_wrapper w where {} and {}", not_extension("pg_foreign_data_wrapper", "w"), not_platform("w.fdwowner")),
         format!("select 'pg_event_trigger'::regclass, et.oid, et.evtowner from pg_event_trigger et where {} and {}", not_extension("pg_event_trigger", "et"), not_platform("et.evtowner")),

@@ -3551,14 +3551,27 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
 
 /// The refusal of what the project has that uses a table every comparison leaves out, a history table
 /// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
-/// default that takes one's sequence, a publication that lists one (whose next change would replace
-/// its list, and drop the table from it), each as the catalog reads it (an extension's or a platform's own
+/// default that takes one's sequence, a publication that lists one or covers another tool's schema
+/// (whose next change would replace its list, and drop them from it), each as the catalog reads it (an extension's or a platform's own
 /// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
 async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     let uses: Vec<(String, String)> = match db.dialect() {
         Dialect::Postgres => {
             let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
+            // A schema a publication covers, Postgres 15's, that another tool keeps.
+            let covered = if version >= 150000 {
+                format!(
+                    "union all select distinct pg_describe_object('pg_publication'::regclass, sb.oid, 0), 'schema ' || quote_ident(sn.nspname)
+                    from pg_publication_namespace sbn join pg_publication sb on sb.oid = sbn.pnpubid join pg_namespace sn on sn.oid = sbn.pnnspid
+                    where not ({}) and not {} and {}",
+                    crate::catalog::pg_user_ns("sn.nspname"),
+                    crate::catalog::pg_tool_publication("sb"),
+                    crate::catalog::not_platform("sb.pubowner")
+                )
+            } else {
+                String::new()
+            };
             db.rows(&format!(
                 "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
                   pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
@@ -3575,6 +3588,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                 union all select distinct pg_describe_object('pg_publication'::regclass, pb.oid, 0), pg_describe_object('pg_class'::regclass, pc.oid, 0)
                 from pg_publication_rel pbr join pg_publication pb on pb.oid = pbr.prpubid join pg_class pc on pc.oid = pbr.prrelid join pg_namespace pn on pn.oid = pc.relnamespace
                 where {} and coalesce((to_jsonb(pbr) ->> 'prexcept')::boolean, false) = false and not {} and {}
+                {covered}
                 order by 1, 2",
                 crate::catalog::pg_left_out_relation("hc", "hn"),
                 crate::catalog::pg_user_ns("dn.nspname"),
@@ -3584,7 +3598,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                 crate::catalog::not_extension("pg_proc", "pr"),
                 crate::catalog::not_platform("pr.proowner"),
                 crate::catalog::pg_left_out_relation("pc", "pn"),
-                crate::catalog::pg_tool_publication("pb", version),
+                crate::catalog::pg_tool_publication("pb"),
                 crate::catalog::not_platform("pb.pubowner")
             ))
             .await?
@@ -9593,7 +9607,7 @@ async fn published_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
             crate::catalog::not_platform("p.pubowner"),
             crate::catalog::platform_names(),
             crate::db::literal(crate::catalog::PLATFORM_PUBLICATION),
-            crate::catalog::pg_tool_publication("p", version),
+            crate::catalog::pg_tool_publication("p"),
             crate::catalog::PG_USER_NS
         ))
         .await?;
@@ -10260,7 +10274,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 ("''", "null")
             };
             let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {})", crate::catalog::PG_USER_NS));
-            let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p", version));
+            let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
             // Whether a publication publishes its tables' stored generated columns is Postgres 18's.
             let generated = if version >= 180000 { "case when p.pubgencols = 's' then ', publish_generated_columns = stored' else '' end" } else { "''" };
             // All sequences, and the tables all tables leave out, are Postgres 19's, written as pg_dump 19 writes them.

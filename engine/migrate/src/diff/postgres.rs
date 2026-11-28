@@ -2053,7 +2053,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     };
     // Another tool's schemas and tables are in no publication's list, and another tool's publication is read as none.
     let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {PG_USER_NS})"));
-    let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p", version));
+    let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
     // Postgres 18 publishes a table's stored generated columns where a publication says so.
     let generated = if version >= 180000 { "p.pubgencols = 's'" } else { "false" };
     // Postgres 19 publishes all sequences, and all tables but those an EXCEPT names, which it keeps among the publication's tables, marked.
@@ -2310,7 +2310,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select format('%s', k.classid::regclass) as cls, k.objid, o.type, o.identity, format('%I', pg_get_userbyid(k.owner)) as owner
             from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where k.owner <> {}",
-            crate::catalog::owned_objects(version),
+            crate::catalog::owned_objects(),
             crate::catalog::runner()
         ))
         .await?
