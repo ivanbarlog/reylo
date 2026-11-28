@@ -3551,13 +3551,15 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
 
 /// The refusal of what the project has that uses a table every comparison leaves out, a history table
 /// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
-/// default that takes one's sequence, each as the catalog reads it (an extension's or a platform's own
+/// default that takes one's sequence, a publication that lists one (whose next change would replace
+/// its list, and drop the table from it), each as the catalog reads it (an extension's or a platform's own
 /// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
 async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     let uses: Vec<(String, String)> = match db.dialect() {
-        Dialect::Postgres => db
-            .rows(&format!(
+        Dialect::Postgres => {
+            let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
+            db.rows(&format!(
                 "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
                   pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
                 from pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace
@@ -3570,6 +3572,9 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                   join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
                 where {} and dc.oid is distinct from hc.oid and {}
                   and (dc.oid is null or (not {} and {} and {})) and (pr.oid is null or ({} and {}))
+                union all select distinct pg_describe_object('pg_publication'::regclass, pb.oid, 0), pg_describe_object('pg_class'::regclass, pc.oid, 0)
+                from pg_publication_rel pbr join pg_publication pb on pb.oid = pbr.prpubid join pg_class pc on pc.oid = pbr.prrelid join pg_namespace pn on pn.oid = pc.relnamespace
+                where {} and coalesce((to_jsonb(pbr) ->> 'prexcept')::boolean, false) = false and not {} and {}
                 order by 1, 2",
                 crate::catalog::pg_left_out_relation("hc", "hn"),
                 crate::catalog::pg_user_ns("dn.nspname"),
@@ -3577,12 +3582,16 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                 crate::catalog::not_extension("pg_class", "dc"),
                 crate::catalog::project_relation("dc", "dn"),
                 crate::catalog::not_extension("pg_proc", "pr"),
-                crate::catalog::not_platform("pr.proowner")
+                crate::catalog::not_platform("pr.proowner"),
+                crate::catalog::pg_left_out_relation("pc", "pn"),
+                crate::catalog::pg_tool_publication("pb", version),
+                crate::catalog::not_platform("pb.pubowner")
             ))
             .await?
             .iter()
             .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
-            .collect(),
+            .collect()
+        }
         Dialect::Mysql => {
             let tools = crate::catalog::mysql_tool_tables(db).await?;
             let (kept_view, gone_table) = (crate::catalog::mysql_project("view_name", &tools), crate::catalog::mysql_project("table_name", &tools));

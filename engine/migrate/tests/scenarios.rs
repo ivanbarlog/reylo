@@ -10098,7 +10098,7 @@ async fn init_leaves_out_other_tools_objects_on_mysql() {
 }
 
 /// What of the project's uses a table every comparison leaves out (a view over another tool's table
-/// or over a history table, a foreign key to one) is refused by init, naming each, since init.sql
+/// or over a history table, a foreign key to one, a publication that lists one) is refused by init, naming each, since init.sql
 /// couldn't make it; and init writes nothing. An extension's view is none of the project's, and is
 /// not named (`unnamed`).
 async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &str, unnamed: &str) {
@@ -10120,8 +10120,9 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
         "create table orders (id integer primary key); create table awsdms_ddl_audit (c_key bigserial primary key, c_tag varchar(24));
          create view audit_summary as select count(*) as n from awsdms_ddl_audit;
          create table _prisma_migrations (id text primary key); create table seen (migration text references _prisma_migrations (id));
-         create extension hstore; create view diagnostic_summary as select count(*) as n from awsdms_ddl_audit; alter extension hstore add view diagnostic_summary;",
-        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
+         create extension hstore; create view diagnostic_summary as select count(*) as n from awsdms_ddl_audit; alter extension hstore add view diagnostic_summary;
+         create publication app_pub for table orders, awsdms_ddl_audit;",
+        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
         "diagnostic_summary",
     )
     .await;
