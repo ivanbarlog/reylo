@@ -119,15 +119,9 @@ impl Tables {
         syms.iter().take_while(|sym| self.takes(&mut states, **sym)).count()
     }
 
-    /// The parser's states after it reads `syms` from the start, or `None` where it refuses one.
-    pub fn read_from_start(&self, syms: impl IntoIterator<Item = u16>) -> Option<Vec<i32>> {
-        let mut states = vec![0];
-        for sym in syms {
-            if !self.takes(&mut states, sym as i32) {
-                return None;
-            }
-        }
-        Some(states)
+    /// Reads `sym` on the parser in `states`, or says it is refused.
+    pub fn read_on(&self, states: &mut Vec<i32>, sym: u16) -> bool {
+        self.takes(states, sym as i32)
     }
 
     /// How many of `syms` the parser in `states` reads, in order, before one is refused.

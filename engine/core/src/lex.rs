@@ -248,55 +248,80 @@ enum Colon {
     Opens,
 }
 
-/// What Postgres's grammar makes of the colon at `i`, before a name: the statement up to it as
-/// Postgres reads it ([`as_postgres`]), and up to 512 bytes after the name.
+/// Postgres's grammar over the statement the walk has read: what it makes of a colon before a
+/// name. It reads the text up to each colon it is asked about once, from where the last left off.
 #[cfg(feature = "postgres")]
-fn grammar_colon(sql: &str, i: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)]) -> Option<Colon> {
-    let name = dotted_name_end(sql.as_bytes(), i + 1);
-    let mut end = (name + 512).min(sql.len());
-    while !sql.is_char_boundary(end) {
-        end -= 1;
+struct Grammar {
+    reader: syntax::postgres::Reader,
+    /// How far into the statement the reader has read.
+    read: usize,
+}
+
+#[cfg(feature = "postgres")]
+impl Grammar {
+    fn new() -> Grammar {
+        Grammar { reader: syntax::postgres::Reader::new(), read: 0 }
     }
-    match syntax::postgres::colon(&as_postgres(sql, i, placeholders, opaque), &sql[i + 1..name], &sql[name..end])? {
-        syntax::postgres::Colon::Separator => Some(Colon::Separates),
-        syntax::postgres::Colon::Placeholder => Some(Colon::Opens),
+
+    /// What the grammar makes of the colon at `i`, with up to 512 bytes after the name read.
+    fn colon(&mut self, sql: &str, i: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)]) -> Option<Colon> {
+        self.read = as_postgres(sql, self.read, i, placeholders, opaque, |piece| self.reader.read(piece));
+        let name = dotted_name_end(sql.as_bytes(), i + 1);
+        let mut end = (name + 512).min(sql.len());
+        while !sql.is_char_boundary(end) {
+            end -= 1;
+        }
+        match self.reader.colon(&sql[i + 1..name], &sql[name..end])? {
+            syntax::postgres::Colon::Separator => Some(Colon::Separates),
+            syntax::postgres::Colon::Placeholder => Some(Colon::Opens),
+        }
     }
 }
 
 /// A build with no Postgres engine lexes no Postgres statement, so it goes without the grammar.
 #[cfg(not(feature = "postgres"))]
-fn grammar_colon(_: &str, _: usize, _: &[Placeholder], _: &[(usize, usize)]) -> Option<Colon> {
-    None
+struct Grammar;
+
+#[cfg(not(feature = "postgres"))]
+impl Grammar {
+    fn new() -> Grammar {
+        Grammar
+    }
+
+    fn colon(&mut self, _: &str, _: usize, _: &[Placeholder], _: &[(usize, usize)]) -> Option<Colon> {
+        None
+    }
 }
 
-/// `sql` up to `upto` as Postgres reads it: each placeholder before it written ` $1 `, which the
-/// grammar takes wherever a parameter stands, with Reylo's own cast after it (`::json('…')`,
-/// `::nullable(…)`), which Postgres's grammar may not take, and a structured parameter with its
-/// columns (`:p::rows(id int8)`) written ` (select 1) `, which it takes where a table, a query or
-/// a value stands, as the expansion of one does. The spaces keep a name before it apart (`and:b`).
+/// `sql` from `from` up to `upto` as Postgres reads it, handed to `read` a piece at a time: each
+/// placeholder in it written ` $1 `, which the grammar takes wherever a parameter stands, with
+/// Reylo's own cast after it (`::json('…')`, `::nullable(…)`), which Postgres's grammar may not
+/// take, and a structured parameter with its columns (`:p::rows(id int8)`) written ` (select 1) `,
+/// which it takes where a table, a query or a value stands, as the expansion of one does. The
+/// spaces keep a name before it apart (`and:b`). Returns `upto`, where the next piece starts.
 #[cfg(feature = "postgres")]
-fn as_postgres(sql: &str, upto: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)]) -> String {
-    let mut out = String::with_capacity(upto);
-    let mut at = 0;
-    for p in placeholders.iter().take_while(|p| p.end <= upto) {
-        if p.start < at {
-            continue;
-        }
-        out.push_str(&sql[at..p.start]);
+fn as_postgres(sql: &str, from: usize, upto: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)], mut read: impl FnMut(&str)) -> usize {
+    let mut at = from;
+    if upto <= at {
+        return at;
+    }
+    let first = placeholders.partition_point(|p| p.start < from);
+    for p in placeholders[first..].iter().take_while(|p| p.end <= upto) {
+        read(&sql[at..p.start]);
         let cast = crate::structured::reylo_cast_paren(sql, p.end).and_then(|(structured, open)| paren_close(sql.as_bytes(), open, opaque).map(|close| (structured, close))).filter(|&(_, close)| close < upto);
         match cast {
             Some((structured, close)) => {
-                out.push_str(if structured { " (select 1) " } else { " $1 " });
+                read(if structured { " (select 1) " } else { " $1 " });
                 at = close + 1;
             }
             None => {
-                out.push_str(" $1 ");
+                read(" $1 ");
                 at = p.end;
             }
         }
     }
-    out.push_str(&sql[at..upto]);
-    out
+    read(&sql[at..upto]);
+    upto
 }
 
 /// The `)` that closes the `(` at `open`, past the strings and comments in `opaque`.
@@ -468,6 +493,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     let b = sql.as_bytes();
     let mut i = 0usize;
     let mut last = Last::Other;
+    let mut grammar = Grammar::new();
     // Per open parenthesis, what opened it: its `)` ends no operand after a [`Last::Clause`], and
     // a cast's type after a [`Last::Type`].
     let mut parens: Vec<Last> = Vec::new();
@@ -628,7 +654,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 // keyword or end a clause (a name, a quoted name, a `)`), or right after a name.
                 let unsure = matches!(last, Last::Word | Last::Clause) || (i > 0 && rules.name_part(b[i - 1]));
                 let grammar = if dialect == Dialect::Postgres && !structured && unsure && last != Last::Subscript && b.get(i + 1).is_some_and(|&n| is_name_start(n)) {
-                    grammar_colon(sql, i, &placeholders, &opaque)
+                    grammar.colon(sql, i, &placeholders, &opaque)
                 } else {
                     None
                 };
@@ -1002,6 +1028,7 @@ pub fn rewrite(sql: &str, lexed: &Lexed, target: Target) -> Rewritten {
 pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(&str, &str) -> String) -> Rewritten {
     let mut out = String::with_capacity(sql.len());
     let mut spans = Vec::with_capacity(lexed.placeholders.len());
+    let mut inserted = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut last = 0;
     for p in &lexed.placeholders {
@@ -1019,6 +1046,12 @@ pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(
         };
         let rendered = decorate(&p.name, &rendered);
         out.push_str(&sql[last..p.start]);
+        // A placeholder right after a name (Postgres's `limit:n`) is written apart from it, which
+        // the name would otherwise take as its own (`limit$1`).
+        if p.start > 0 && matches!(sql.as_bytes()[p.start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | 0x80..) {
+            inserted.push((p.start, out.len(), out.len() + 1));
+            out.push(' ');
+        }
         let rs = out.len();
         out.push_str(&rendered);
         spans.push((p.start, p.end, rs, out.len()));
@@ -1031,7 +1064,7 @@ pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(
     if target != Target::Question {
         order = lexed.params.clone();
     }
-    Rewritten { sql: out, order, spans, inserted: Vec::new() }
+    Rewritten { sql: out, order, spans, inserted }
 }
 
 /// The first keywords of the statements SQLite and MySQL know that are not queries: DDL,
@@ -1429,27 +1462,6 @@ mod tests {
             }
         };
         ends(&["'x'", "E'x'", "$$x$$", "$t$x$t$", "1", "1.", "1.5", "1.5e-3", "a[1]", "x::text", "x::text[]", "1:: int", "1::pg_catalog.int4", "1::\"MyType\"", "1::numeric(4, 2)", "1::numeric(4, 2)[]"], &["", " ", "\n", " /* c */ ", "-- c\n"]);
-        // After a name, a quoted name or a `)`, which may also end a clause a parameter follows,
-        // Postgres's grammar tells the two apart, whitespace or not: a column's name is followed
-        // by a separator, a keyword's by a parameter.
-        ends(&["k", "\"k\"", "f(x)", "(a)", "f(x)::text", "public.operator(1)", "t.on", "t.with", "value", "name", "first"], &["", " ", "\n", " /* c */ "]);
-        assert_eq!(names("insert into \"T\" (a) :p::rows(a int)", Dialect::Postgres), ["p"]);
-        assert_eq!(names("select json_object('k' value :a), x from t where y between :b and :c order by z limit :d", Dialect::Postgres), ["a", "b", "c", "d"]);
-        assert_eq!(names("select substring(x from :a for :b), x at time zone :c from t where x like :d escape :e", Dialect::Postgres), ["a", "b", "c", "d", "e"]);
-        // A structured parameter before the colon is read as the table or query it expands to.
-        assert_eq!(names("insert into t :p::rows(a int, b text default 'x') returning json_object(k :v), :w", Dialect::Postgres), ["p", "w"]);
-        // Where the grammar refuses the text before the colon, a name with whitespace after it
-        // may be a keyword, so the colon opens a placeholder.
-        assert_eq!(names("select ) json_object(k :v)", Dialect::Postgres), ["v"]);
-        // Reylo's own casts before the colon are read as the parameter they cast.
-        assert_eq!(names("update posts set meta = :meta::json('{\"type\": \"object\"}') returning json_object(title :body)", Dialect::Postgres), ["meta"]);
-        assert_eq!(names("select coalesce(:at::nullable(timestamp with time zone), at), json_object(k :v) from t", Dialect::Postgres), ["at"]);
-        // A parameter right after a keyword, which the grammar reads as one, keeps the next colon's reading.
-        assert_eq!(names("select * from t where a = 1 and:b and json_object(k :v) is not null limit:n", Dialect::Postgres), ["b", "n"]);
-        // Where neither reading gets past the colon, the rules decide: a parameter after `=`, a
-        // slice after a subscript's `[`, whatever the name.
-        assert_eq!(names("set statement_timeout = :ms", Dialect::Postgres), ["ms"]);
-        assert!(names("select tags[:end], tags[:limit] from t", Dialect::Postgres).is_empty());
         // A structured parameter's cast, which no column takes, makes a parameter of the name
         // before it, even right after a name, a quoted name or a `)`. Any other cast is a
         // column's there, a type of Postgres's own that shares a name with Reylo's
@@ -1471,6 +1483,53 @@ mod tests {
         assert_eq!(names("update t set done = true where id = :id returning with (old as o):tag as tag, o.title", Dialect::Postgres), ["id", "tag"]);
         // SQLite reads a colon after a string as a parameter's, as SQLite itself does.
         assert_eq!(names("select json_object('x':v)", Dialect::Sqlite), ["v"]);
+    }
+
+    /// What only Postgres's grammar tells apart: a name before the colon that is a column's, or a
+    /// keyword's that a parameter follows, whitespace or not.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_grammar_reads_a_colon_after_a_name() {
+        let ends = |operands: &[&str], gaps: &[&str]| {
+            for operand in operands {
+                for gap in gaps {
+                    for value in ["v", "TRUE", "t.c", "_v"] {
+                        for sql in [format!("select json_object({operand}{gap}:{value}) from t"), format!("select x[{operand}{gap}:{value}] from t")] {
+                            assert_eq!(lex(&sql, Dialect::Postgres).map(|l| l.params), Ok(Vec::new()), "{sql}");
+                        }
+                    }
+                }
+            }
+        };
+        // After a name, a quoted name or a `)`, which may also end a clause a parameter follows,
+        // Postgres's grammar tells the two apart, whitespace or not: a column's name is followed
+        // by a separator, a keyword's by a parameter.
+        ends(&["k", "\"k\"", "f(x)", "(a)", "f(x)::text", "public.operator(1)", "t.on", "t.with", "value", "name", "first"], &["", " ", "\n", " /* c */ "]);
+        assert_eq!(names("insert into \"T\" (a) :p::rows(a int)", Dialect::Postgres), ["p"]);
+        assert_eq!(names("select json_object('k' value :a), x from t where y between :b and :c order by z limit :d", Dialect::Postgres), ["a", "b", "c", "d"]);
+        assert_eq!(names("select substring(x from :a for :b), x at time zone :c from t where x like :d escape :e", Dialect::Postgres), ["a", "b", "c", "d", "e"]);
+        // A structured parameter before the colon is read as the table or query it expands to.
+        assert_eq!(names("insert into t :p::rows(a int, b text default 'x') returning json_object(k :v), :w", Dialect::Postgres), ["p", "w"]);
+        // Where the grammar refuses the text before the colon, a name with whitespace after it
+        // may be a keyword, so the colon opens a placeholder.
+        assert_eq!(names("select ) json_object(k :v)", Dialect::Postgres), ["v"]);
+        // Reylo's own casts before the colon are read as the parameter they cast.
+        assert_eq!(names("update posts set meta = :meta::json('{\"type\": \"object\"}') returning json_object(title :body)", Dialect::Postgres), ["meta"]);
+        assert_eq!(names("select coalesce(:at::nullable(timestamp with time zone), at), json_object(k :v) from t", Dialect::Postgres), ["at"]);
+        // A parameter right after a keyword, which the grammar reads as one, keeps the next colon's reading.
+        assert_eq!(names("select * from t where a = 1 and:b and json_object(k :v) is not null limit:n", Dialect::Postgres), ["b", "n"]);
+        // Where neither reading gets past the colon, the rules decide: a parameter after `=`, a
+        // slice after a subscript's `[`, whatever the name.
+        assert_eq!(names("set statement_timeout = :ms", Dialect::Postgres), ["ms"]);
+        assert!(names("select tags[:end], tags[:limit] from t", Dialect::Postgres).is_empty());
+        // A parameter right after a name is written apart from it, which the name would otherwise take.
+        let sql = "select generate_series(1, 3) limit:n";
+        assert_eq!(rewrite(sql, &lex(sql, Dialect::Postgres).unwrap(), Target::Dollar).sql, "select generate_series(1, 3) limit $1");
+        // Each colon is read from where the last one left off, so a statement of many reads in time.
+        let many = format!("select json_object({}) from t", vec!["k:v"; 4000].join(", "));
+        let started = std::time::Instant::now();
+        assert!(lex(&many, Dialect::Postgres).unwrap().params.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
