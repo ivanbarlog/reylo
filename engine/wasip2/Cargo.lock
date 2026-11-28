@@ -1270,6 +1270,7 @@ version = "0.9.0"
 dependencies = [
  "libc",
  "reylo-engine-build",
+ "reylo-sql",
  "serde",
  "serde_json",
  "serde_yaml",

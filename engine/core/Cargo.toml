@@ -15,9 +15,17 @@ name = "reylo_engine_core"
 reylo-engine-build.workspace = true
 
 [dependencies]
+# Postgres's grammar, which says whether a colon before a name separates or opens a placeholder.
+syntax = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 serde_yaml = "0.9"
+
+[features]
+default = ["postgres"]
+# The lexer reads a Postgres statement's colons with Postgres's grammar. A build with no Postgres
+# engine, which lexes no Postgres statement, goes without it.
+postgres = ["dep:syntax"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

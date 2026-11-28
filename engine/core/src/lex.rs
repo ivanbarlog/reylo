@@ -14,10 +14,11 @@
 //! needed twice is selected once in a `with` and read from there, and every later use of a name
 //! is an error at its place ([`repeated`]); a bare `?` is a parameter of its own. A name may be
 //! dotted (`:auth.user_id`): each `.segment` starts like a name, so `arr[1:2]` and `:t.*` end
-//! where they should. On Postgres a colon after an operand separates a slice's bounds or a JSON
-//! key from its value (`json_object('k' :v)`, `arr[f(x):n]`) and opens nothing, since no operand
-//! follows another; after a name, a quoted name or a `)` only with nothing between, since each may
-//! also end a clause a placeholder follows (`select :a`, `insert into "T" (a) :p::rows(…)`). The engine rewrites placeholders to whatever the
+//! where they should. On Postgres a colon before a name opens a placeholder where Postgres's own
+//! grammar takes a parameter there, and separates a slice's bounds or a JSON key from its value
+//! where it takes a `:` (`json_object(k :v)`, `arr[f(x):n]`), whatever whitespace stands around
+//! it; where the grammar takes both (`tags[:n]`) or refuses the text before it, rules of the
+//! lexer's own decide. The engine rewrites placeholders to whatever the
 //! database binds by position (`$n` on Postgres, `?` on MySQL, `?n` for the SQLite prepare, where
 //! SQLite's own `:name` would end at the first dot) and keeps a map back to the author's text, so
 //! a server error at a rewritten position lands on the right characters of the `.sql` file.
@@ -237,6 +238,91 @@ fn word_end(b: &[u8], start: usize, rules: &Rules) -> usize {
 /// ClickHouse's rules, which its conditional's operand is read by.
 const CLICKHOUSE: Rules = Rules::of(Dialect::Clickhouse);
 
+/// What Postgres's grammar makes of a colon before a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+enum Colon {
+    /// A JSON key's or a slice's separator.
+    Separates,
+    /// A placeholder's prefix.
+    Opens,
+}
+
+/// What Postgres's grammar makes of the colon at `i`, before a name: the statement up to it as
+/// Postgres reads it ([`as_postgres`]), and up to 512 bytes after the name.
+#[cfg(feature = "postgres")]
+fn grammar_colon(sql: &str, i: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)]) -> Option<Colon> {
+    let name = dotted_name_end(sql.as_bytes(), i + 1);
+    let mut end = (name + 512).min(sql.len());
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    match syntax::postgres::colon(&as_postgres(sql, i, placeholders, opaque), &sql[i + 1..name], &sql[name..end])? {
+        syntax::postgres::Colon::Separator => Some(Colon::Separates),
+        syntax::postgres::Colon::Placeholder => Some(Colon::Opens),
+    }
+}
+
+/// A build with no Postgres engine lexes no Postgres statement, so it goes without the grammar.
+#[cfg(not(feature = "postgres"))]
+fn grammar_colon(_: &str, _: usize, _: &[Placeholder], _: &[(usize, usize)]) -> Option<Colon> {
+    None
+}
+
+/// `sql` up to `upto` as Postgres reads it: each placeholder before it written ` $1 `, which the
+/// grammar takes wherever a parameter stands, with Reylo's own cast after it (`::json('…')`,
+/// `::nullable(…)`), which Postgres's grammar may not take, and a structured parameter with its
+/// columns (`:p::rows(id int8)`) written ` (select 1) `, which it takes where a table, a query or
+/// a value stands, as the expansion of one does. The spaces keep a name before it apart (`and:b`).
+#[cfg(feature = "postgres")]
+fn as_postgres(sql: &str, upto: usize, placeholders: &[Placeholder], opaque: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(upto);
+    let mut at = 0;
+    for p in placeholders.iter().take_while(|p| p.end <= upto) {
+        if p.start < at {
+            continue;
+        }
+        out.push_str(&sql[at..p.start]);
+        let cast = crate::structured::reylo_cast_paren(sql, p.end).and_then(|(structured, open)| paren_close(sql.as_bytes(), open, opaque).map(|close| (structured, close))).filter(|&(_, close)| close < upto);
+        match cast {
+            Some((structured, close)) => {
+                out.push_str(if structured { " (select 1) " } else { " $1 " });
+                at = close + 1;
+            }
+            None => {
+                out.push_str(" $1 ");
+                at = p.end;
+            }
+        }
+    }
+    out.push_str(&sql[at..upto]);
+    out
+}
+
+/// The `)` that closes the `(` at `open`, past the strings and comments in `opaque`.
+#[cfg(feature = "postgres")]
+fn paren_close(b: &[u8], open: usize, opaque: &[(usize, usize)]) -> Option<usize> {
+    let (mut depth, mut j) = (0usize, open);
+    while j < b.len() {
+        if let Ok(k) = opaque.binary_search_by_key(&j, |&(start, _)| start) {
+            j = opaque[k].1;
+            continue;
+        }
+        match b[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
 /// The end of the named placeholder whose prefix (`:`, or SQLite's `@` and `$`) stands at `i`
 /// ([`dotted_name_end`]). A byte the database reads as more of the same name may not follow it
 /// (`:a$b`, `:aé`): the database reads one longer name there, a parameter Reylo never binds, or
@@ -394,7 +480,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     let mut first_named: Option<(usize, usize)> = None;
     // Where each `?` of a ClickHouse conditional that has not met its `:` ends.
     let mut conditionals: Vec<usize> = Vec::new();
-    let mut push = |name: String, start: usize, end: usize, params: &mut Vec<String>| {
+    let push = |name: String, start: usize, end: usize, params: &mut Vec<String>, placeholders: &mut Vec<Placeholder>| {
         if !params.contains(&name) {
             params.push(name.clone());
         }
@@ -533,24 +619,42 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 // A structured parameter (`:p::rows(…)`, `:p::row(…)`), whose cast no column
                 // takes, opens a parameter wherever it stands on Postgres (`insert into "T":p::rows(…)`).
                 let structured = dialect == Dialect::Postgres && b.get(i + 1).is_some_and(|&n| is_name_start(n)) && crate::structured::structured_cast_at(sql, dotted_name_end(b, i + 1));
+                // Otherwise Postgres's own grammar says what a colon before a name is: a
+                // separator where reading it so takes the statement further (`json_object(k :v)`),
+                // a placeholder where reading a parameter does (`select :v`). Where both go as far
+                // (`tags[:n]`), or the grammar refuses the text before the colon, the rules below
+                // decide.
+                // It is asked only where the rules below can't be sure: after what may be a
+                // keyword or end a clause (a name, a quoted name, a `)`), or right after a name.
+                let unsure = matches!(last, Last::Word | Last::Clause) || (i > 0 && rules.name_part(b[i - 1]));
+                let grammar = if dialect == Dialect::Postgres && !structured && unsure && last != Last::Subscript && b.get(i + 1).is_some_and(|&n| is_name_start(n)) {
+                    grammar_colon(sql, i, &placeholders, &opaque)
+                } else {
+                    None
+                };
                 match b.get(i + 1) {
+                    _ if grammar == Some(Colon::Separates) => {
+                        i += 1;
+                        last = Last::Other;
+                    }
                     // A colon that opens a Postgres subscript is a slice with no lower bound
                     // (`tags[:n]` is `tags[1:n]`), since no expression starts with a colon there,
                     // so the name after it is a column's; a parameter as the subscript is written
                     // `tags[(:n)]`. An array constructor's `[` (`array[:a, :b]`) follows `array`
                     // or another `[`, not an operand.
-                    _ if last == Last::Subscript && dialect == Dialect::Postgres => {
+                    _ if last == Last::Subscript && dialect == Dialect::Postgres && grammar.is_none() => {
                         i += 1;
                         last = Last::Other;
                     }
-                    // A colon after an operand separates, a slice's bounds (`arr[lo:hi]`,
-                    // `arr[f(x):hi]`) or a JSON key from its value (`json_object('k':v)`), and
-                    // opens nothing, since no operand follows another. Whitespace and comments may
-                    // stand between, but not after what may also end a clause an operand follows:
-                    // a colon separates only right after a name, which may be a keyword
-                    // (`select :a`), a quoted name or a `)` (`insert into "T" (a) :p::rows(…)`). A
-                    // Postgres name may end in `$` or a byte past ASCII (`x[café:fin]`).
-                    _ if dialect == Dialect::Postgres && !structured && (matches!(last, Last::Operand | Last::Type) || (i > 0 && (rules.name_part(b[i - 1]) || (last == Last::Word && matches!(b[i - 1], b'"' | b')'))))) => {
+                    // Where the grammar can't say, a colon after an operand separates, a slice's
+                    // bounds (`arr[lo:hi]`, `arr[f(x):hi]`) or a JSON key from its value
+                    // (`json_object('k':v)`), and opens nothing, since no operand follows another.
+                    // Whitespace and comments may stand between, but not after what may also end a
+                    // clause an operand follows: a colon separates only right after a name, which
+                    // may be a keyword (`select :a`), a quoted name or a `)` (`insert into "T" (a)
+                    // :p::rows(…)`). A Postgres name may end in `$` or a byte past ASCII
+                    // (`x[café:fin]`).
+                    _ if dialect == Dialect::Postgres && !structured && grammar.is_none() && (matches!(last, Last::Operand | Last::Type) || (i > 0 && (rules.name_part(b[i - 1]) || (last == Last::Word && matches!(b[i - 1], b'"' | b')'))))) => {
                         i += 1;
                         last = Last::Other;
                     }
@@ -562,7 +666,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                         let cast = b.get(end) == Some(&b':') && b.get(end + 1) == Some(&b':') && b.get(end + 2).is_some_and(|&c| is_name_start(c));
                         if cast && (i == 0 || b[i - 1] != b'.') {
                             one_prefix(sql, &mut first_named, i, end)?;
-                            push(sql[i + 1..end].to_string(), i, end, &mut params);
+                            push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
                             i = end;
                             last = Last::Operand;
                         } else {
@@ -570,10 +674,10 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                             last = Last::Other;
                         }
                     }
-                    Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || structured) => {
+                    Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || structured || grammar == Some(Colon::Opens)) => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params);
+                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -596,7 +700,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 match close {
                     Some(close) if !sql[colon + 1..close].trim().is_empty() => {
                         one_prefix(sql, &mut first_named, i, close + 1)?;
-                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut params);
+                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut params, &mut placeholders);
                         i = close + 1;
                         last = Last::Operand;
                     }
@@ -633,14 +737,14 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     }
                     Some(&n) if n.is_ascii_digit() && dialect == Dialect::Postgres => {
                         let end = digits_end(b, i + 1);
-                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut params);
+                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
                     Some(&n) if is_name_start(n) && sqlite_named => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params);
+                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -657,7 +761,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 Some(&n) if is_name_start(n) && !prev_is_name_char(b, i) && sqlite_named => {
                     let end = placeholder_end(sql, i, &rules)?;
                     one_prefix(sql, &mut first_named, i, end)?;
-                    push(sql[i + 1..end].to_string(), i, end, &mut params);
+                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
                     i = end;
                     last = Last::Operand;
                 }
@@ -683,11 +787,11 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     // SQLite's `?NNN` names position NNN, as `$NNN` does, so it takes that name.
                     let end = digits_end(b, i + 1);
-                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut params);
+                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
                     i = end;
                 } else {
                     largest = largest.saturating_add(1);
-                    push(largest.to_string(), i, i + 1, &mut params);
+                    push(largest.to_string(), i, i + 1, &mut params, &mut placeholders);
                     i += 1;
                 }
                 last = Last::Operand;
@@ -1325,11 +1429,27 @@ mod tests {
             }
         };
         ends(&["'x'", "E'x'", "$$x$$", "$t$x$t$", "1", "1.", "1.5", "1.5e-3", "a[1]", "x::text", "x::text[]", "1:: int", "1::pg_catalog.int4", "1::\"MyType\"", "1::numeric(4, 2)", "1::numeric(4, 2)[]"], &["", " ", "\n", " /* c */ ", "-- c\n"]);
-        // After what may also end a clause an operand follows, a name, a quoted name or a `)`,
-        // only right after it: with whitespace between, the colon opens a placeholder.
-        ends(&["k", "\"k\"", "f(x)", "(a)", "f(x)::text", "public.operator(1)", "t.on", "t.with"], &[""]);
-        assert_eq!(names("select json_object(k :a), json_object(\"k\" :b), json_object(f(x) /* c */ :c) from t", Dialect::Postgres), ["a", "b", "c"]);
+        // After a name, a quoted name or a `)`, which may also end a clause a parameter follows,
+        // Postgres's grammar tells the two apart, whitespace or not: a column's name is followed
+        // by a separator, a keyword's by a parameter.
+        ends(&["k", "\"k\"", "f(x)", "(a)", "f(x)::text", "public.operator(1)", "t.on", "t.with", "value", "name", "first"], &["", " ", "\n", " /* c */ "]);
         assert_eq!(names("insert into \"T\" (a) :p::rows(a int)", Dialect::Postgres), ["p"]);
+        assert_eq!(names("select json_object('k' value :a), x from t where y between :b and :c order by z limit :d", Dialect::Postgres), ["a", "b", "c", "d"]);
+        assert_eq!(names("select substring(x from :a for :b), x at time zone :c from t where x like :d escape :e", Dialect::Postgres), ["a", "b", "c", "d", "e"]);
+        // A structured parameter before the colon is read as the table or query it expands to.
+        assert_eq!(names("insert into t :p::rows(a int, b text default 'x') returning json_object(k :v), :w", Dialect::Postgres), ["p", "w"]);
+        // Where the grammar refuses the text before the colon, a name with whitespace after it
+        // may be a keyword, so the colon opens a placeholder.
+        assert_eq!(names("select ) json_object(k :v)", Dialect::Postgres), ["v"]);
+        // Reylo's own casts before the colon are read as the parameter they cast.
+        assert_eq!(names("update posts set meta = :meta::json('{\"type\": \"object\"}') returning json_object(title :body)", Dialect::Postgres), ["meta"]);
+        assert_eq!(names("select coalesce(:at::nullable(timestamp with time zone), at), json_object(k :v) from t", Dialect::Postgres), ["at"]);
+        // A parameter right after a keyword, which the grammar reads as one, keeps the next colon's reading.
+        assert_eq!(names("select * from t where a = 1 and:b and json_object(k :v) is not null limit:n", Dialect::Postgres), ["b", "n"]);
+        // Where neither reading gets past the colon, the rules decide: a parameter after `=`, a
+        // slice after a subscript's `[`, whatever the name.
+        assert_eq!(names("set statement_timeout = :ms", Dialect::Postgres), ["ms"]);
+        assert!(names("select tags[:end], tags[:limit] from t", Dialect::Postgres).is_empty());
         // A structured parameter's cast, which no column takes, makes a parameter of the name
         // before it, even right after a name, a quoted name or a `)`. Any other cast is a
         // column's there, a type of Postgres's own that shares a name with Reylo's
@@ -1381,7 +1501,7 @@ mod tests {
     fn each_dialect_reads_its_own_text() {
         // A vertical tab is whitespace to Postgres, so `tags\v[:n]` is a slice, as with a space.
         assert!(names("select tags\u{b}[:n] as s from (select array[1,2,3] as tags, 2 as n) t", Dialect::Postgres).is_empty());
-        assert_eq!(names("select x\u{b}:y", Dialect::Postgres), ["y"]);
+        assert_eq!(names("select\u{b}:y", Dialect::Postgres), ["y"]);
         // A no-break space is a character of a Postgres name, and whitespace to ClickHouse.
         assert!(names("select x\u{a0}[:n] from t", Dialect::Postgres).is_empty());
         assert_eq!(names("SELECT\u{a0}{a:UInt8},\u{3000}{\u{a0}b\u{a0}:\u{a0}UInt8}", Dialect::Clickhouse), ["a", "b"]);

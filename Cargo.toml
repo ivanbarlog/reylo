@@ -51,7 +51,7 @@ homepage = "https://reylo.dev"
 # of upstream crates keep their own versions, which change only with what they copy.
 [workspace.dependencies]
 reylo-engine-build = { path = "engine/build-support", version = "=0.9.0" }
-reylo-engine-core = { path = "engine/core", version = "=0.9.0" }
+reylo-engine-core = { path = "engine/core", version = "=0.9.0", default-features = false }
 reylo-engine-postgres = { path = "engine/postgres", version = "=0.9.0" }
 reylo-engine-sqlite = { path = "engine/sqlite", version = "=0.9.0" }
 reylo-engine-mysql = { path = "engine/mysql", version = "=0.9.0" }
