@@ -221,10 +221,70 @@ pub fn refused_by_generated(columns: &[String], generated: &[(String, bool, Prob
     refused
 }
 
+/// A parameter's value as a [`Probe`] reads it, by a name no column has: a write lowered with its
+/// parameters as these and each column it reads as the value the statement wrote there before is
+/// what the column holds, so [`carries`] says whether a NULL passed for the parameter lands in it.
+pub fn param(name: &str) -> Probe {
+    Probe::Column(format!("\0{name}"))
+}
+
+/// Whether `value`, written to a column, is NULL wherever parameter `name` is ([`param`]): the
+/// parameter itself, a column the statement wrote it to before, or an expression NULL wherever one
+/// of those is (`n + 0`, not `coalesce(n, 0)`). A column that refuses NULL then refuses the
+/// parameter's NULL too.
+pub fn carries(value: &Probe, name: &str) -> bool {
+    with_null(value, &format!("\0{name}")) == Known::Null
+}
+
+/// A value as small as what a later read of it needs: NULL wherever one of `names` it carries is;
+/// otherwise never NULL, where it is so whatever the row holds; else unknown. Which value
+/// it is past that is not kept, since the column it is written to may change it (`1` stored in a
+/// `numeric(2,-1)` is `0`), while no column's type turns NULL into a value or a value into NULL. A
+/// statement that reads a column again stores this in its place, so a chain of copies
+/// (`c2 = c1 + c1, c3 = c2 + c2`) stays as small as its parameters, never twice the size at each
+/// step.
+pub fn compact<'a>(value: &Probe, names: impl IntoIterator<Item = &'a str>) -> Probe {
+    let carried: Vec<Probe> = names.into_iter().filter(|name| carries(value, name)).map(param).collect();
+    if !carried.is_empty() {
+        return Probe::Strict(carried);
+    }
+    // No column is named by the empty name, so this is the value wherever every one is unknown.
+    match with_null(value, "") {
+        Known::Int(_) | Known::Value => Probe::Value,
+        Known::Null => Probe::Null,
+        Known::Unknown => Probe::Unknown,
+    }
+}
+
+/// Whether a condition a write is made under keeps parameter `name`'s NULL from it: it is false or
+/// NULL wherever the parameter is, as an upsert's `WHERE excluded.n IS NOT NULL` is.
+pub fn keeps_out(condition: &Probe, name: &str) -> bool {
+    matches!(with_null(condition, &format!("\0{name}")), Known::Null | Known::Int(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Probe::*;
+
+    #[test]
+    fn a_parameter_reaches_a_column_its_null_lands_in() {
+        // `nn = n` after `n = :n`, `nn = n + 0`, and not `nn = coalesce(n, 0)`.
+        assert!(carries(&param("n"), "n"));
+        assert!(carries(&Strict(vec![param("n"), Int(0)]), "n"));
+        assert!(!carries(&Coalesce(vec![param("n"), Int(0)]), "n"));
+        assert!(!carries(&param("m"), "n"));
+        assert!(keeps_out(&IsNull { arg: Box::new(param("n")), not: true }, "n"));
+        assert!(keeps_out(&Compare { op: Cmp::Gt, left: Box::new(param("n")), right: int(0), exact: true }, "n"));
+        assert!(!keeps_out(&IsNull { arg: Box::new(param("n")), not: false }, "n"));
+        assert!(!keeps_out(&Column("x".into()), "n"));
+        // Kept small, a value keeps whose NULL it carries, and whether it is never NULL.
+        let names = ["n", "m"];
+        assert_eq!(compact(&Strict(vec![Strict(vec![param("n"), param("n")]), param("n")]), names), Strict(vec![param("n")]));
+        assert_eq!(compact(&Int(1), names), Value);
+        assert_eq!(compact(&Coalesce(vec![param("m"), Value]), names), Value);
+        assert_eq!(compact(&Column("x".into()), names), Unknown);
+    }
 
     fn col(name: &str) -> Box<Probe> {
         Box::new(Column(name.into()))

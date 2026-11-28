@@ -1875,7 +1875,7 @@ async fn leftovers(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Leftover>,
         let Some(statement) = split_statements(&m.sql, Dialect::Postgres).into_iter().next() else { continue };
         let Some(found) = leftover_filter(&statement.text) else { continue };
         for r in db
-            .rows(&format!("select format('%I.%I', n.nspname, c.relname) as qualified, pg_get_indexdef(c.oid) as def from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and {found}"))
+            .rows(&format!("select format('%I.%I', n.nspname, c.relname) as qualified, pg_get_indexdef(c.oid) as def from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()) and {found}"))
             .await?
         {
             out.push(Leftover { migration: m.name.clone(), index: r.text("qualified").to_string(), line: format!("index {} (invalid)", r.text("def")) });
@@ -1888,18 +1888,22 @@ async fn leftovers(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Leftover>,
 /// that builds, drops or rebuilds one concurrently leaves invalid when it is cut off. Spacing is
 /// ASCII's, as Postgres reads it: a U+3000 or a U+00A0 is part of a name there. The server resolves
 /// each name, since how it folds an unquoted one to lower case turns on its encoding and locale.
+/// What it can't tie to the statement it leaves out: an invalid index it doesn't select is a change
+/// deploy refuses to run past, where one it selects wrongly is dropped.
 fn leftover_filter(statement: &str) -> Option<String> {
     const S: &str = r"[ \t\n\r\x0B\x0C]";
     static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
-        let part = r#"(?:"(?:[^"]|"")*"|[^ \t\n\r\x0B\x0C(".;]+)"#;
+        let part = r#"(?:"(?:[^"]|"")*"|[^ \t\n\r\x0B\x0C(".;*]+)"#;
         // A dotted name, the dots with or without spacing around them, ending where a word does.
         let name = format!(r"{part}(?:\s*\.\s*{part})*");
         let end = r"(?:\s|[,;(]|$)";
+        // A parenthesized option list, whose quoted values may hold a `)`.
+        let options = r#"\(((?:"(?:[^"]|"")*"|'(?:[^']|'')*'|[^)"'])*)\)"#;
         let re = |p: String| Regex::new(&p.replace("\\s", S)).expect("a valid pattern");
         [
-            re(format!(r"(?i)^create\s+(?:unique\s+)?index\s+concurrently\s+(?:if\s+not\s+exists\s+)?(?:({name})\s+)?on\s+(?:only\s+)?({name}){end}")),
+            re(format!(r"(?i)^create\s+(?:unique\s+)?index\s+concurrently\s+(?:if\s+not\s+exists\s+)?(?:({name})\s+)?on\s+(?:only\s*\(\s*({name})\s*\)|(?:only\s+)?({name})(?:\s*\*)?){end}")),
             re(format!(r"(?i)^drop\s+index\s+concurrently\s+(?:if\s+exists\s+)?({name}){end}")),
-            re(format!(r"(?i)^reindex\s+(?:\([^)]*\)\s*)?(index|table)\s+concurrently\s+({name}){end}")),
+            re(format!(r"(?i)^reindex\s+(?:{options}\s*)?(index|table|schema|database)\s+(concurrently(?:\s+|$))?({name})?{end}")),
         ]
     });
     let [create, drop, reindex] = &*PATTERNS;
@@ -1920,30 +1924,161 @@ fn leftover_filter(statement: &str) -> Option<String> {
     if let Some(c) = create.captures(sql) {
         // An index is made in its table's schema, and named without one. The server keeps a name's
         // first 63 bytes, as `name` does.
-        let on = format!("i.indrelid = to_regclass({})", literal(&c[2]));
+        let table = c.get(2).or(c.get(3))?.as_str();
+        let on = format!("i.indrelid = to_regclass({})", literal(table));
         return match c.get(1).map(|m| m.as_str()) {
             Some(name) if name.starts_with(|c: char| c == '"' || c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()) => Some(format!("{on} and c.relname = ((parse_ident({}, false))[1])::name", literal(name))),
             // No name the server would have taken, so no index it built.
             Some(_) => None,
-            None => Some(on),
+            // Unnamed, the index takes the name the server chooses: the table's, its columns', then
+            // `idx` and a number where that is taken, cut to fit 63 bytes. Only an invalid index
+            // named so, as unique as the statement's and on exactly its columns, is its build's; one
+            // over expressions is tied to nothing, and deploy refuses to run past it.
+            None => {
+                static USING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^using[ \t\n\r\x0B\x0C]+[^ \t\n\r\x0B\x0C(]+[ \t\n\r\x0B\x0C]*").expect("a valid pattern"));
+                static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[ \t\n\r\x0B\x0C]*include[ \t\n\r\x0B\x0C]*\(").expect("a valid pattern"));
+                let m = c.get(0)?;
+                // What follows the table: an optional `using <method>`, then the parenthesized columns.
+                let mut after = sql[m.end() - usize::from(m.as_str().ends_with('('))..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(u) = USING.find(after) {
+                    after = &after[u.end()..];
+                }
+                let (keys, rest) = parenthesized(after)?;
+                let (included, rest) = match INCLUDE.find(rest) {
+                    Some(i) => parenthesized(&rest[i.end() - 1..])?,
+                    None => (vec![], rest),
+                };
+                // The clauses after the columns, in the grammar's order: `nulls [not] distinct`,
+                // then `with (…)`, `tablespace` and `where`, read as the server's tokens, so that a
+                // word inside a string, a dollar quote or a quoted name is none of them. A partial
+                // index's predicate can't be read off the statement as the server writes it, so an
+                // unnamed one is tied to nothing.
+                let words: Vec<String> = crate::sql::tokenize(rest, Dialect::Postgres).into_iter().map(|t| t.text.to_ascii_lowercase()).collect();
+                let mut depth = 0usize;
+                for w in &words {
+                    match w.as_str() {
+                        "(" => depth += 1,
+                        ")" => depth = depth.saturating_sub(1),
+                        "where" if depth == 0 => return None,
+                        _ => {}
+                    }
+                }
+                let distinct = words.starts_with(&["nulls".to_string(), "not".to_string(), "distinct".to_string()]);
+                let picked = keys.iter().chain(&included).map(|item| Some(format!("(select a.attnum from pg_attribute a where a.attrelid = i.indrelid and a.attname = ((parse_ident({}, false))[1])::name)", literal(index_column(item)?)))).collect::<Option<Vec<_>>>()?;
+                let unique = sql.get(..13).is_some_and(|w| w.eq_ignore_ascii_case("create unique"));
+                Some(format!(r"{on} and c.relname ~ '_idx[0-9]*$' and (starts_with(c.relname, (select t.relname from pg_class t where t.oid = i.indrelid) || '_') or octet_length(c.relname) >= 56) and i.indisunique = {unique} and coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false) = {distinct} and i.indpred is null and i.indnkeyatts = {} and i.indexprs is null and string_to_array(i.indkey::text, ' ')::int2[] = array[{}]::int2[]", keys.len(), picked.join(", ")))
+            }
         };
     }
     if let Some(c) = drop.captures(sql) {
         return Some(format!("c.oid = to_regclass({})", literal(&c[1])));
     }
     let c = reindex.captures(sql)?;
-    // A concurrent reindex builds <index>_ccnew beside each index, and swaps the old one to <index>_ccold.
-    Some(if c[1].eq_ignore_ascii_case("index") {
-        let index = format!("to_regclass({})", literal(&c[2]));
-        let base = format!("(select x.relname from pg_class x where x.oid = {index})");
-        format!("i.indrelid = (select x.indrelid from pg_index x where x.indexrelid = {index}) and (starts_with(c.relname, {base} || '_ccnew') or starts_with(c.relname, {base} || '_ccold'))")
-    } else {
-        format!(r"i.indrelid = to_regclass({}) and (c.relname like '%\_ccnew%' or c.relname like '%\_ccold%')", literal(&c[2]))
-    })
+    // Concurrently as a keyword, or as an option that isn't turned off.
+    let option = c.get(1).is_some_and(|o| {
+        o.as_str().split(',').any(|o| {
+            let words: Vec<String> = o.split_ascii_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+            words.first().is_some_and(|w| w == "concurrently") && !words.get(1).is_some_and(|v| matches!(v.trim_matches(|c| c == '\'' || c == '"'), "false" | "off" | "0"))
+        })
+    });
+    if c.get(3).is_none() && !option {
+        return None;
+    }
+    let target = c.get(4).map(|m| literal(m.as_str()));
+    // The indexes the reindex rebuilds, as the tables they are on, a partitioned one's partitions included.
+    let originals = match (c[2].to_ascii_lowercase().as_str(), target) {
+        ("index", Some(t)) => format!("o.indexrelid in (select to_regclass({t}) union select relid from pg_partition_tree(to_regclass({t})))"),
+        ("table", Some(t)) => format!("o.indrelid in (select to_regclass({t}) union select relid from pg_partition_tree(to_regclass({t})))"),
+        ("schema", Some(t)) => format!("o.indrelid in (select x.oid from pg_class x where x.relnamespace = to_regnamespace({t}))"),
+        ("database", _) => "true".to_string(),
+        _ => return None,
+    };
+    // A concurrent reindex builds <index>_ccnew beside each index, and swaps the old one to
+    // <index>_ccold, a number added where the name is taken: a copy is on the same table as an index
+    // of its definition whose name is the copy's base, or starts with it where the server cut a long
+    // name to fit 63 bytes.
+    let base = r"regexp_replace(c.relname, '_cc(new|old)[0-9]*$', '')";
+    Some(format!(
+        r"c.relname ~ '_cc(new|old)[0-9]*$' and exists (select 1 from pg_index o join pg_class oc on oc.oid = o.indexrelid where o.indrelid = i.indrelid and oc.oid <> c.oid and {originals} and {base} <> '' and (oc.relname = {base} or (starts_with(oc.relname, {base}) and octet_length(c.relname) >= 60)) and o.indkey = i.indkey and o.indclass = i.indclass and o.indcollation = i.indcollation and o.indoption = i.indoption and o.indisunique = i.indisunique and coalesce((to_jsonb(o) ->> 'indnullsnotdistinct')::boolean, false) = coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false) and oc.relam = c.relam and o.indnkeyatts = i.indnkeyatts and coalesce(pg_get_expr(o.indexprs, o.indrelid), '') = coalesce(pg_get_expr(i.indexprs, i.indrelid), '') and coalesce(pg_get_expr(o.indpred, o.indrelid), '') = coalesce(pg_get_expr(i.indpred, i.indrelid), ''))"
+    ))
+}
+
+/// The comma-separated items of the parenthesized list `text` starts with, each quote and nested
+/// parenthesis kept whole, and the text after the list.
+fn parenthesized(text: &str) -> Option<(Vec<String>, &str)> {
+    let body = text.strip_prefix('(')?;
+    let (mut depth, mut quote, mut item, mut items) = (0usize, None, String::new(), Vec::new());
+    for (k, ch) in body.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                item.push(ch);
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    item.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    item.push(ch);
+                }
+                ')' if depth == 0 => {
+                    items.push(item.trim().to_string());
+                    return Some((items, &body[k + 1..]));
+                }
+                ')' => {
+                    depth -= 1;
+                    item.push(ch);
+                }
+                ',' if depth == 0 => items.push(std::mem::take(&mut item).trim().to_string()),
+                _ => item.push(ch),
+            },
+        }
+    }
+    None
+}
+
+/// The column an index's item names, ahead of its collation, operator class and order, or none for
+/// an expression.
+fn index_column(item: &str) -> Option<&str> {
+    let end = match item.strip_prefix('"') {
+        Some(inner) => {
+            let mut k = 0;
+            loop {
+                let at = k + inner[k..].find('"')?;
+                if inner[at + 1..].starts_with('"') {
+                    k = at + 2;
+                } else {
+                    break at + 2;
+                }
+            }
+        }
+        None if item.starts_with('(') => return None,
+        None => item.find(|c: char| c.is_ascii_whitespace() || c == '(').unwrap_or(item.len()),
+    };
+    // An unquoted name holds identifier characters alone: `U&"col"` is read as no name at all.
+    if !item.starts_with('"') && !item[..end].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()) {
+        return None;
+    }
+    // A name followed by a parenthesis is a function's call.
+    (!item[..end].is_empty() && !item[end..].trim_start().starts_with('(')).then(|| &item[..end])
 }
 
 async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Result<(), Error> {
     for x in leftovers {
+        // Still invalid, and no session's build on its table since the plan read it: a concurrent
+        // build holds a share update exclusive lock on its table, which every role sees, with the
+        // role that holds it (an autovacuum worker has none). Where either has changed, the plan no
+        // longer holds, so the run stops and its migration stays to run again.
+        let index = format!("'{}'", x.index.replace('\'', "''"));
+        let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()))::text as free from pg_index i where i.indexrelid = to_regclass({index})")).await?;
+        let Some(row) = now.first() else { continue };
+        if row.text("valid") == "true" || row.text("free") != "true" {
+            return Err(Error(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
+        }
         db.exec(&format!("drop index concurrently if exists {}", x.index)).await?;
         log(&note(format!("Dropped {}, which {} left invalid when it was cut off", x.index, x.migration)));
     }
@@ -2590,6 +2725,9 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         problems.extend(stamped.clone());
         problems
     };
+    // Whether another run holds a MySQL database, asked before its history is read: a dry run takes no
+    // lock, so a row marked started may be a deploy's still running ([`cut_off_problem`]).
+    let running = server.is_some() && d == Dialect::Mysql && deploy_running(db).await;
     let history = read_history(db).await?;
     // A migrations directory that isn't there, on a database that ran migrations, is one refusal: a
     // typo in dir, not every migration taken away.
@@ -2660,6 +2798,14 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     }
     if !problems.is_empty() {
         return Ok(Plan { problems: with_stamp(problems), ..Plan::default() });
+    }
+    // MySQL commits a migration's DDL before its row is finished, so a row marked started may be one
+    // whose change is in place, and the schema can't always say: a truncate, or a swap of two names,
+    // leaves it as it was. Nothing runs until someone says which: a deploy refuses here, and the dry
+    // run says so beside whatever else it finds.
+    let cut_off = history.iter().find(|r| !r.applied).filter(|_| d == Dialect::Mysql).map(|r| cut_off_problem(r, &files, &dir, running, d));
+    if let (Some(problem), None) = (&cut_off, &server) {
+        return Ok(Plan { problems: with_stamp(vec![problem.clone()]), ..Plan::default() });
     }
 
     // An index a cut-off `create index concurrently` left invalid is dropped before its migration
@@ -2732,7 +2878,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: shown(&opts.schema), applied_files: &applied_files, records, pending, started, landed: vec![], d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
-        let problems = result?;
+        let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
         Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys })
     }
 }
@@ -4563,6 +4709,49 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         .fix("If another database already ran it, write a new migration instead", &["reylo migrate new <name>"])
 }
 
+/// The file a cut-off run of `row` started from: the one of its name, where it still reads as the
+/// row does, or, where no file has that name, the one file renamed since that reads so. None where it
+/// was edited, deleted, or several files read so: its text has to go back under its name first.
+fn started_file<'a>(row: &HistoryRow, files: &'a [Migration], d: Dialect) -> Option<&'a Migration> {
+    match files.iter().find(|f| f.name == row.name) {
+        Some(f) => same_statements(&f.sql, &row.sql, d).then_some(f),
+        None => match files.iter().filter(|f| same_statements(&f.sql, &row.sql, d)).collect::<Vec<_>>().as_slice() {
+            [one] => Some(one),
+            _ => None,
+        },
+    }
+}
+
+/// The refusal for a MySQL database a run of `row` was cut off on before its row was finished, or
+/// where another run holds it. A change the schema can't show, such as a truncate, that didn't run
+/// is run by hand first, while the row still holds every deploy back, so nothing the migrations run
+/// after it runs before it. Then history push settles it: it records the migration where its change
+/// is in place, or the schema can't show it, and takes it out to run again where it never ran.
+fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, d: Dialect) -> Problem {
+    if running {
+        return Problem::new("migrate-running", "Another run of reylo migrate holds this database").note(format!("It may be a deploy running {} now: look again once it finishes.", row.name));
+    }
+    let file = started_file(row, files, d);
+    let path = file.map(|f| shown(&f.path)).unwrap_or_else(|| format!("{dir}/{}", row.name));
+    let mut problem = Problem::new("cut-off-unsettled", format!("A deploy was cut off while it ran {}", row.name)).note("MySQL commits a migration's change before its history row is finished, so it may have run.");
+    if file.is_none() {
+        problem = problem.note(format!("No file reads as it did when it started. Write this back to {path} first:")).sql(&row.sql);
+    }
+    problem
+        .fix("If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
+        .fix("Then settle it from the schema, running nothing", &["reylo migrate history push --url <url>"])
+        .note("That records it where its change is in place, or the schema can't show it, and takes it out to run again where it never ran.")
+}
+
+/// Whether another session holds this MySQL database's migration lock: a deploy running now.
+async fn deploy_running(db: &mut Db) -> bool {
+    if db.dialect() != Dialect::Mysql {
+        return false;
+    }
+    let rows = db.rows("select coalesce(is_used_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32))) <> connection_id(), 0)").await;
+    rows.ok().and_then(|r| r.first().and_then(|r| r.first().map(|v| v == "1"))).unwrap_or(false)
+}
+
 /// What a command says where the fingerprint its last run stored can't be compared.
 fn uncompared_line() -> String {
     then(note("This database can't be compared here with what its last migration left"), &[("To compare it with a dry run", &["reylo migrate deploy --dry-run"])])
@@ -4611,7 +4800,8 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     let unmodeled = crate::catalog::unmodeled(&mut db, false).await;
     let result = check(&mut db, Some(&mut server), opts).await;
     let result = match result {
-        Ok(mut plan) if plan.ok() && lock_free(opts) => {
+        // A MySQL run cut off is said beside what the late check finds, which it doesn't touch.
+        Ok(mut plan) if plan.problems.iter().all(|p| matches!(p.code, "cut-off-unsettled" | "migrate-running")) && lock_free(opts) => {
             let (files, _) = opts.migrations()?;
             // Read again since the check: what changed meanwhile is held to a shadow as well.
             let unreplayable = replay_problems(opts, &files, None, db.dialect());
@@ -5080,6 +5270,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     // read for a check only where none of it reaches the columns the check reads, and a check one
     // reaches is said to be left unchecked.
     let mut writes: Vec<Write> = Vec::new();
+    // The MySQL columns, `(table, column)`, whose type, generation or character set a pending
+    // migration so far changes, whose values then reach a later migration converted.
+    let mut converted: BTreeSet<(String, String)> = BTreeSet::new();
     // The tables and columns a pending statement drops or renames, so that one made again under the
     // name holds none of the target's values: MySQL's catalog can show a column dropped and added
     // again as it was.
@@ -5137,6 +5330,10 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         for (table, was) in &tables_before {
             let Some(is) = tables_now.get(table).filter(|is| oid(is) == oid(was) && !gone_tables.contains(&bare(table))) else { continue };
             let retyped: Vec<String> = was.columns.iter().filter(|(c, t)| is.columns.get(*c).is_some_and(|n| n != *t)).map(|(c, _)| c.clone()).collect();
+            if d == Dialect::Mysql {
+                let charset = |identity: &str| mysql_column(identity).1.split('_').next().unwrap_or_default().to_string();
+                converted.extend(retyped.iter().filter(|c| is.columns.get(*c).zip(was.columns.get(*c)).is_some_and(|(n, t)| mysql_column(n).0 != mysql_column(t).0 || charset(n) != charset(t))).map(|c| (table.clone(), c.clone())));
+            }
             if !retyped.is_empty() {
                 writes.push(Write { by: m.name.clone(), table: Some(table.clone()), oid: Some(oid(is)).filter(|o| !o.is_empty()), columns: Some(retyped), retyped: true, reads: true });
             }
@@ -5200,6 +5397,31 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let unchecked = |check: &RowCheck, why: &str| Finding::said(format!("holds rows to {}, which can't be checked here: {why}", check.subject()));
         for (key, check) in &now {
             let reached = writes.iter().find(|w| w.reaches(check));
+            let own = standing(&check.ident, check.columns.as_deref());
+            let parent = check.parent.as_ref().map(|(p, refs)| standing(p, Some(refs)));
+            // A MySQL foreign key or unique key whose columns the pending migrations change in
+            // collation alone, on rows nothing else writes, compares the target's values under the
+            // new collation once it holds them again: read so here, once, its rows say what the
+            // deploy meets. A foreign key is read where a migration adds it back: one in place can't
+            // have had its columns re-collated under key checks, which MySQL refuses, so nothing
+            // checks it then. A unique key is read too where this migration's change rebuilds it.
+            // A key dropped and added again in one file (under `lock tables`) is read only where the
+            // file changes each of its columns once: one changed twice may have passed through
+            // another type, which the file's ends don't show.
+            let readded = || drops_foreign_key(&m.sql, &check.ident, &check.name) && check.columns.iter().flatten().all(|c| changes_of(&m.sql, &check.ident, c) <= 1) && check.parent.as_ref().is_some_and(|(p, refs)| refs.iter().all(|r| changes_of(&m.sql, p, r) <= 1));
+            let added = !checks.contains_key(key) || (d == Dialect::Mysql && check.parent.is_some() && readded());
+            let rebuilt = matches!(check.kind, RowCheckKind::Keys(_)) && writes.iter().any(|w| w.by == m.name && w.retyped && w.reaches(check));
+            let recollated = (d == Dialect::Mysql && (added || rebuilt) && own == Standing::Held && parent.is_none_or(|p| p == Standing::Held) && reached.is_some() && writes.iter().filter(|w| w.reaches(check)).all(|w| w.retyped))
+                .then(|| recollated_rows(check, &tables_here, &tables_now, &converted))
+                .flatten();
+            if let Some((query, repeats)) = recollated {
+                match read_rows(target, query, repeats).await {
+                    RowRead::Clean => {}
+                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query) })),
+                    RowRead::Unread(why) => out.push((m.name.clone(), unchecked(check, &why))),
+                }
+                continue;
+            }
             // A check already in place is checked again where the migration converts the values it
             // reads, as a change of type or collation rebuilds what holds them.
             if checks.contains_key(key) {
@@ -5208,8 +5430,6 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                 }
                 continue;
             }
-            let own = standing(&check.ident, check.columns.as_deref());
-            let parent = check.parent.as_ref().map(|(p, refs)| standing(p, Some(refs)));
             let why: Option<String> = match own {
                 // A table the target doesn't have holds none of its rows but those a pending
                 // statement writes to it.
@@ -5802,6 +6022,8 @@ async fn row_checks(db: &mut Db) -> BTreeMap<String, RowCheck> {
                      group_concat(k.column_name order by k.ordinal_position separator '\u{1f}') as def,
                      group_concat(k.referenced_column_name order by k.ordinal_position separator '\u{1f}') as refs
                    from information_schema.key_column_usage k where k.table_schema = database() and k.referenced_table_name is not null
+                     -- A key to another database's table: its parent is none of this database's tables.
+                     and k.referenced_table_schema = k.table_schema
                    group by k.table_name, k.constraint_name, k.referenced_table_name",
             ];
             for (n, sql) in reads.iter().enumerate() {
@@ -5870,7 +6092,9 @@ async fn table_identities(db: &mut Db) -> BTreeMap<String, TableIdentity> {
         }
         Dialect::Mysql => (
             "select table_name as t, '' as i from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'".to_string(),
-            "select table_name as t, lower(column_name) as c, concat(column_type, ' ', coalesce(collation_name, '')) as i from information_schema.columns where table_schema = database()".to_string(),
+            // A generated column's expression too, as a digest with no space in it: a new one writes
+            // its values again.
+            "select table_name as t, lower(column_name) as c, concat(column_type, if(generation_expression <> '', concat(' generated ', md5(generation_expression)), ''), ' ', coalesce(collation_name, '')) as i from information_schema.columns where table_schema = database()".to_string(),
         ),
         Dialect::Sqlite => return BTreeMap::new(),
     };
@@ -5930,12 +6154,107 @@ fn broke(check: &RowCheck, n: u64, repeats: bool, named: bool) -> String {
 #[cfg(feature = "cli")]
 async fn broken_rows(target: &mut Db, lane: &mut Db, check: &RowCheck) -> RowRead {
     let Some((query, repeats)) = row_query(lane, check).await else { return RowRead::Unread("no query can list the rows that break it".to_string()) };
+    read_rows(target, query, repeats).await
+}
+
+/// What `query`, which lists the rows that break a check, says of the target's rows.
+#[cfg(feature = "cli")]
+async fn read_rows(target: &mut Db, query: String, repeats: bool) -> RowRead {
     match try_count(target, &query, 1000).await {
         Ok(0) => RowRead::Clean,
         Ok(n) => RowRead::Broken { n, query, repeats },
         Err(e) if timed_out(&e) => RowRead::Unread(format!("reading the rows ran past {} s", READ_MS / 1000)),
         Err(e) if e.contains("read-only transaction") => RowRead::Unread("reading the rows would write to this database".to_string()),
         Err(_) => RowRead::Unread("the read failed on this database".to_string()),
+    }
+}
+
+/// Whether a MySQL migration drops the foreign key `name` of `table`, as one that drops and adds it
+/// again in one file (under `lock tables`) does, leaving the key as it was at the file's ends.
+#[cfg(feature = "cli")]
+fn drops_foreign_key(sql: &str, table: &str, name: &str) -> bool {
+    split_statements(sql, Dialect::Mysql).iter().any(|s| {
+        let t = &s.tokens;
+        let named = |k: usize, n: &str| t.get(k).is_some_and(|w| unquoted(&crate::sql::last_written(&w.text), Dialect::Mysql).eq_ignore_ascii_case(n));
+        t.len() > 2 && t[0].upper() == "ALTER" && t[1].upper() == "TABLE" && named(2, table) && t.windows(3).enumerate().any(|(k, w)| w[0].upper() == "DROP" && w[1].upper() == "FOREIGN" && w[2].upper() == "KEY" && named(k + 3, name))
+    })
+}
+
+/// How many clauses of a MySQL migration's statements change the column `column` of `table`
+/// (`modify` or `change`, with or without `column`), as named before the clause.
+#[cfg(feature = "cli")]
+fn changes_of(sql: &str, table: &str, column: &str) -> usize {
+    let named = |w: Option<&crate::sql::Token>, n: &str| w.is_some_and(|w| unquoted(&crate::sql::last_written(&w.text), Dialect::Mysql).eq_ignore_ascii_case(n));
+    split_statements(sql, Dialect::Mysql)
+        .iter()
+        .filter(|s| s.tokens.len() > 2 && s.tokens[0].upper() == "ALTER" && s.tokens[1].upper() == "TABLE" && named(s.tokens.get(2), table))
+        .map(|s| {
+            let t = &s.tokens;
+            (0..t.len())
+                .filter(|&k| matches!(t[k].upper().as_str(), "MODIFY" | "CHANGE") && (k == 0 || t[k - 1].text == "," || k == 3))
+                .filter(|&k| {
+                    let at = if t.get(k + 1).is_some_and(|w| w.upper() == "COLUMN") { k + 2 } else { k + 1 };
+                    named(t.get(at), column)
+                })
+                .count()
+        })
+        .sum()
+}
+
+/// A MySQL column's identity ([`table_identities`]) in its parts: its type (with a digest of its
+/// generation where it has one) and its collation, empty for a type without one.
+#[cfg(feature = "cli")]
+fn mysql_column(identity: &str) -> (&str, &str) {
+    identity.rsplit_once(' ').unwrap_or((identity, ""))
+}
+
+/// The rows of the target a MySQL foreign key or unique key would refuse once its columns, as
+/// `before` has them, take the collation `after` gives them, their types unchanged: [`orphans_of`], or
+/// the values that repeat, with each column compared under its new collation, and whether they are
+/// values that repeat. None for any other check, for a column whose type a pending migration changes
+/// (`converted`) or whose character set changes, or for a key whose columns keep their collations,
+/// whose own query reads it.
+#[cfg(feature = "cli")]
+fn recollated_rows(check: &RowCheck, before: &BTreeMap<String, TableIdentity>, after: &BTreeMap<String, TableIdentity>, converted: &BTreeSet<(String, String)>) -> Option<(String, bool)> {
+    let columns = check.columns.as_ref()?;
+    // The collations a column has before and after, where its values reach the key as they are: its
+    // type kept at every step, and its character set, whose change converts them (a character the
+    // new one lacks fails the change, where a read would take it as `?`).
+    let charset = |collation: &str| collation.split('_').next().unwrap_or_default().to_string();
+    let pair = |table: &str, column: &str| -> Option<(String, String)> {
+        let (was, is) = (mysql_column(before.get(table)?.columns.get(column)?), mysql_column(after.get(table)?.columns.get(column)?));
+        (was.0 == is.0 && charset(was.1) == charset(is.1) && !converted.contains(&(table.to_string(), column.to_string()))).then(|| (was.1.to_string(), is.1.to_string()))
+    };
+    let bt = |s: &str| format!("`{}`", s.replace('`', "``"));
+    let under = |side: &str, column: &str, collation: &str| match collation {
+        "" => format!("{side}{}", bt(column)),
+        collation => format!("{side}{} collate {collation}", bt(column)),
+    };
+    let mut changed = false;
+    let set: Vec<String> = columns.iter().map(|c| format!("c.{} is not null", bt(c))).collect();
+    match (&check.kind, &check.parent) {
+        (RowCheckKind::Rows(_), Some((parent, refs))) => {
+            let mut on = Vec::new();
+            for (c, r) in columns.iter().zip(refs) {
+                let (own_was, own_is) = pair(&check.ident, c)?;
+                let (ref_was, ref_is) = pair(parent, r)?;
+                changed |= own_was != own_is || ref_was != ref_is;
+                // Both sides under the referencing column's collation, which the key needs the other's to match.
+                on.push(format!("{} = {}", under("p.", r, &own_is), under("c.", c, &own_is)));
+            }
+            changed.then(|| (format!("select c.* from {} as c where {} and not exists (select 1 from {} as p where {});", check.table, set.join(" and "), bt(parent), on.join(" and ")), false))
+        }
+        (RowCheckKind::Keys(_), None) => {
+            let mut keys = Vec::new();
+            for c in columns {
+                let (was, is) = pair(&check.ident, c)?;
+                changed |= was != is;
+                keys.push(under("c.", c, &is));
+            }
+            let keys = keys.join(", ");
+            changed.then(|| (format!("select {keys}, count(*) from {} as c where {} group by {keys} having count(*) > 1;", check.table, set.join(" and ")), true))
+        }
+        _ => None,
     }
 }
 
@@ -6560,6 +6879,22 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     }
     let l = read_lock(opts).unwrap_or_default();
     let order: Vec<Migration> = if lock_free(opts) { files.clone() } else { l.entries.iter().filter_map(|e| files.iter().find(|f| f.name == e.name).cloned()).collect() };
+    // A MySQL row a cut-off run started is the only record that its change may be in place: one that
+    // no migration this command records reads as isn't taken out, which would let the next deploy
+    // run it again. That is a file edited, deleted or renamed into several, or one the lock doesn't
+    // list yet.
+    // The file is found among every migration file, so that one an earlier migration reads the same
+    // as is no match, and must be one the lock lists.
+    let listed = |f: &Migration| order.iter().any(|o| o.name == f.name);
+    if d == Dialect::Mysql {
+        if let Some(r) = before_rows.iter().find(|r| !r.applied && !started_file(r, &files, d).is_some_and(listed)) {
+            let problem = match started_file(r, &files, d) {
+                Some(f) => Problem::new("cut-off-unlocked", format!("The lock doesn't list {}, which a deploy cut off here started", f.name)).note("History push records only what the lock lists, so it keeps the run's row until the lock lists that file."),
+                None => cut_off_problem(r, &files, &shown(&opts.dir), false, d),
+            };
+            return Ok(refuse(&[problem], log));
+        }
+    }
     let live = crate::catalog::without_comments(&catalog(db).await?);
     // On Supabase, the settings the database began under, which the migrations it ran may have
     // changed before any was recorded: the one a replay reaches it from, where its privileges can't
@@ -6655,8 +6990,10 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     };
     // A migration at the end of the run that changes data and nothing a schema shows can't be told
     // to have run: it stays pending, to run.
-    // One the history says ran, as written, stays recorded.
-    let ran = |m: &Migration| before_rows.iter().any(|r| r.applied && r.name == m.name && same_statements(&r.sql, &m.sql, d));
+    // One the history says ran, as written, stays recorded, and so does one a cut-off run started,
+    // under its name or renamed since: where its change is in place, or the schema can't say, a
+    // deploy refused to run it again, and this command is how it is recorded as run.
+    let ran = |m: &Migration| before_rows.iter().any(|r| if r.applied { r.name == m.name && same_statements(&r.sql, &m.sql, d) } else { started_file(r, &files, d).is_some_and(|f| f.name == m.name) });
     let matched = matches.last().copied().map(|mut n| {
         while n > 0 && !data_statements(&order[n - 1].sql, d).is_empty() && matches.contains(&(n - 1)) && !ran(&order[n - 1]) {
             n -= 1;
@@ -6669,7 +7006,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // where it can't be). It is looked for too where a run that changes data also matches, which
     // can't be recorded by its schema alone. Where it can't move, the change is undone instead, for
     // deploy to run the migrations in their order.
-    let unproven = |n: usize| history_run.is_some_and(|h| order[h.min(n)..n].iter().any(|m| !data_statements(&m.sql, d).is_empty()));
+    let unproven = |n: usize| history_run.is_some_and(|h| order[h.min(n)..n].iter().any(|m| !data_statements(&m.sql, d).is_empty() && !ran(m)));
     let mut moved: Option<(Vec<Migration>, usize, String, String)> = None;
     let mut unskipped: Option<String> = None;
     if let Some(h) = history_run.filter(|&h| !init && h < order.len() && matched.is_none_or(unproven)) {
@@ -6972,6 +7309,9 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
     let schema_sql = opts.schema_text();
+    // A row marked started on MySQL while another run holds the migration lock may be a deploy's
+    // now: asked before the history is read.
+    let running = deploy_running(db).await;
     let history = if has_history(db).await? { read_history(db).await? } else { vec![] };
     let times = applied_times(db).await?;
     let order = run_order(opts, &files);
@@ -6987,9 +7327,16 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         let at = times.get(&r.name).map(|t| format!("applied {} {} UTC", &t[..10], &t[11..16])).unwrap_or_else(|| "applied".into());
         let wrong = |rows: &mut Rows, log: Log<'_>, what: &str| rows.row(log, &paint("bold red", "✗"), &r.name, what);
         let state = match (r.applied, files.iter().find(|f| f.name == r.name)) {
+            (false, _) if running => {
+                rows.row(log, &paint("yellow", "!"), &r.name, "started, while another run holds this database");
+                "running"
+            }
             (false, _) => {
                 wrong(&mut rows, log, "cut off before it finished");
-                log(&steps(6, &[("See whether it landed", &["reylo migrate deploy --dry-run"])]));
+                // On MySQL the dry run gives the whole refusal: the text it started with where its file
+                // changed, and the order to settle it in.
+                let lead = if d == Dialect::Mysql { "See how to settle it" } else { "See whether it landed" };
+                log(&steps(6, &[(lead, &["reylo migrate deploy --dry-run"])]));
                 "cut-off"
             }
             (true, None) => {
@@ -7214,8 +7561,13 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
     let history = if has_history(db).await? { read_history(db).await? } else { vec![] };
     let schema_sql = opts.schema_text();
     let mut problems = applied_unlike(opts, &history, &files, d);
-    if history.iter().any(|r| !r.applied) {
-        problems.push(Problem::new("run-cut-off", "A run on this database was cut off before it finished").fix("Finish it first", &["reylo migrate dev"]));
+    if let Some(r) = history.iter().find(|r| !r.applied) {
+        // On MySQL, dev would run it again whether or not its change is in place.
+        problems.push(if d == Dialect::Mysql {
+            cut_off_problem(r, &files, &shown(&opts.dir), false, d)
+        } else {
+            Problem::new("run-cut-off", "A run on this database was cut off before it finished").fix("Finish it first", &["reylo migrate dev"])
+        });
     }
     problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), d));
     if !problems.is_empty() {
@@ -12021,21 +12373,60 @@ mod tests {
         // Postgres reads a U+3000 as part of an unquoted name; the server folds the name itself.
         assert_eq!(f("create unique index concurrently users_email\u{3000} on users (email);"), "i.indrelid = to_regclass('users') and c.relname = ((parse_ident('users_email\u{3000}', false))[1])::name");
         // A comment between the words is no name.
-        assert_eq!(f("CREATE INDEX CONCURRENTLY /*review*/ ON app.t (x)"), "i.indrelid = to_regclass('app.t')");
+        assert!(f("CREATE INDEX CONCURRENTLY /*review*/ ON app.t (x)").starts_with("i.indrelid = to_regclass('app.t') and c.relname ~ '_idx[0-9]*$'"));
         assert_eq!(f("drop index concurrently a\u{a0}b;"), "c.oid = to_regclass('a\u{a0}b')");
-        assert_eq!(f("create index concurrently on \"T\"\n  (x)"), "i.indrelid = to_regclass('\"T\"')");
-        assert!(f("reindex index concurrently Édition_IDX").contains("x.oid = to_regclass('Édition_IDX')) || '_ccnew')"));
+        assert!(f("create index concurrently on \"T\"\n  (x)").starts_with("i.indrelid = to_regclass('\"T\"') and"));
         assert_eq!(super::leftover_filter("create index i on t (x)"), None);
         // A name read only in part would name another index: nothing is matched.
         assert_eq!(super::leftover_filter("drop index concurrently U&\"actual_idx\""), None);
         assert_eq!(super::leftover_filter("create index concurrently i on U&\"t\" (x)"), None);
         assert_eq!(f("drop index concurrently app . idx;"), "c.oid = to_regclass('app . idx')");
+        // Unnamed, the build is tied to an index as unique as it and on exactly its columns, and an
+        // expression ties it to nothing.
+        let unnamed = f("create unique index concurrently on t using btree (a, \"B\" desc nulls last) include (c)");
+        assert!(unnamed.contains("i.indisunique = true") && unnamed.contains("parse_ident('a', false)") && unnamed.contains("parse_ident('\"B\"', false)") && unnamed.contains("parse_ident('c', false)"), "{unnamed}");
+        assert!(f("create index concurrently on t(a)").contains("i.indisunique = false"));
+        assert_eq!(super::leftover_filter("create index concurrently on t (lower(email))"), None);
+        assert_eq!(super::leftover_filter("create index concurrently on t ((a + 1))"), None);
+        assert_eq!(super::leftover_filter("create index concurrently on t (U&\"col\")"), None);
+        assert_eq!(super::leftover_filter("create index concurrently on t (a) where a > 0"), None);
+        assert!(f("create index concurrently on t (a, b) include (c)").contains("i.indnkeyatts = 2"));
+        assert!(f("create unique index concurrently on t (a) nulls not distinct").contains("'indnullsnotdistinct')::boolean, false) = true"));
+        // Only the clause counts, never the words inside a quoted name.
+        assert!(f("create unique index concurrently on t (id) include (\"payload nulls not distinct text\")").contains("'indnullsnotdistinct')::boolean, false) = false"));
+        assert!(f("create index concurrently on t (a) tablespace \"where\"").contains("i.indpred is null"));
+        // A dollar quote in a storage option hides no clause.
+        assert_eq!(super::leftover_filter("create index concurrently on t using rum (a, \"d'\") with (attach = $$d'$$) where id > 0"), None);
+        // A `where` inside `with (…)` is an option's value, not the predicate.
+        assert!(f("create index concurrently on t using rum (a) with (attach = p.where)").contains("i.indpred is null"));
+        // The table as `only (t)` and `t*` write it.
+        assert!(f("create index concurrently i on only (orders) (x)").starts_with("i.indrelid = to_regclass('orders') and"));
+        assert!(f("create index concurrently i on orders* (x)").starts_with("i.indrelid = to_regclass('orders') and"));
     }
 
     #[test]
-    fn a_space_beyond_ascii_ending_a_file_is_kept() {
-        assert_eq!(super::normalized("select 1 as x\u{3000}\r\n \n"), "select 1 as x\u{3000}");
-        assert_eq!(super::normalized("select 1 as x\u{a0}"), "select 1 as x\u{a0}");
+    fn a_reindex_cut_off_is_found_by_its_copies_alone() {
+        let f = super::leftover_filter;
+        let copies = |sql: &str| f(sql).unwrap_or_else(|| panic!("{sql}"));
+        assert!(copies("reindex index concurrently Édition_IDX").contains("o.indexrelid in (select to_regclass('Édition_IDX') union"));
+        // Concurrently as an option, whose quoted values may hold a `)`, and not when it is off.
+        assert!(copies("reindex (concurrently) index users_n").contains("to_regclass('users_n')"));
+        assert!(copies("reindex (tablespace \"a)b\", concurrently true) table users").contains("o.indrelid in (select to_regclass('users') union"));
+        assert_eq!(f("reindex (concurrently false) index users_n"), None);
+        assert_eq!(f("reindex (concurrently 'off') index users_n"), None);
+        assert_eq!(f("reindex (concurrently \"off\") index users_n"), None);
+        assert_eq!(f("reindex index users_n"), None);
+        assert!(copies("reindex schema concurrently app").contains("to_regnamespace('app')"));
+        assert!(copies("reindex database concurrently").contains("and true and"));
+        // A copy's name ends in the suffix, whatever the name holds before it.
+        assert!(copies("reindex table concurrently events").starts_with(r"c.relname ~ '_cc(new|old)[0-9]*$'"));
+    }
+
+    #[test]
+    fn line_endings_and_trailing_spacing_read_as_the_shared_cases_say() {
+        for c in crate::lock::tests::shared_cases()["normalized"].as_array().unwrap() {
+            assert_eq!(super::normalized(c["sql"].as_str().unwrap()), c["normalized"].as_str().unwrap(), "{c}");
+        }
     }
 
     #[cfg(feature = "cli")]
@@ -12134,6 +12525,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn counts_each_change_a_mysql_file_makes_to_a_column() {
+        let sql = "lock tables c write, p write;\nalter table c drop foreign key c_code;\nalter table c modify column code char(10);\nalter table c modify `code` varchar(10) collate utf8mb4_bin, change column other other int;\nalter table p modify column code varchar(10) collate utf8mb4_bin not null;\nalter table c add constraint c_code foreign key (code) references p (code);\nunlock tables;\n";
+        assert!(drops_foreign_key(sql, "c", "c_code"));
+        assert!(!drops_foreign_key(sql, "p", "c_code"));
+        assert_eq!(changes_of(sql, "c", "code"), 2);
+        assert_eq!(changes_of(sql, "c", "other"), 1);
+        assert_eq!(changes_of(sql, "p", "code"), 1);
+        assert_eq!(changes_of(sql, "c", "id"), 0);
+    }
 
     #[test]
     fn several_lossy_columns_name_their_flags_and_one_command() {

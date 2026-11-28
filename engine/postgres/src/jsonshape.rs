@@ -247,9 +247,18 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
     let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
+}
+
+/// A resolved type as JSON holds its values, at any depth: each struct with the last of two
+/// fields of one name, a type with a cast of its own to JSON as the JSON that cast writes, and a
+/// slot that may hold JSON's null nullable. Applied once a whole type is resolved, to a document
+/// and to each item of a tuple, whose JSON Schema is written from it.
+fn as_json_holds(mut ty: Type, registry: &TypeRegistry) -> Type {
+    last_of_each_name_within(&mut ty);
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
-    Resolved { ty: document(ty), non_null, unresolved }
+    ty
 }
 
 /// Make every slot inside a document's content, at any depth, that may hold JSON's null nullable:
@@ -530,7 +539,7 @@ impl Builder<'_> {
                     // One inside any other subquery may be the outer query's ([`crate::levels`]),
                     // which says nothing of its rows, and the windows are the top statement's.
                     let has_a_row = match f.over.as_deref() {
-                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
                         None => self.plain_group(),
                     };
                     let grouped = self.dialect == Dialect::Postgres && has_a_row && f.agg_filter.is_none();
@@ -779,7 +788,7 @@ impl Builder<'_> {
                 // that holds the current row, has a row, as does one of a scalar subquery that
                 // groups ([`Builder::plain_group`]); anywhere else it may be NULL.
                 let has_a_row = match inner.over.as_deref() {
-                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
                     None => self.plain_group(),
                 };
                 let non_null = has_a_row && inner.agg_filter.is_none();
@@ -1673,7 +1682,8 @@ struct ResolveCtx<'a> {
     registry: &'a TypeRegistry,
     param_oids: &'a [u32],
     /// Whether the shape is read as JSON, where a row is an object, which keeps the last of two
-    /// fields of one name; a row at a SQL position is read by position, every field in its place.
+    /// fields of one name ([`last_of_each_name_within`], once the type is resolved); a row at a SQL
+    /// position is read by position, every field in its place.
     document: bool,
 }
 
@@ -1681,6 +1691,26 @@ struct ResolveCtx<'a> {
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
+}
+
+/// `ty` as a document holds it, at any depth: each struct with the last of each name, where the
+/// first of it stood, as JSON reads an object.
+fn last_of_each_name_within(ty: &mut Type) {
+    match &mut ty.kind {
+        Kind::Struct(record) => {
+            record.fields = last_of_each_name(std::mem::take(&mut record.fields));
+            for field in &mut record.fields {
+                last_of_each_name_within(&mut field.ty);
+            }
+            if let Some(extra) = record.extra.as_mut() {
+                last_of_each_name_within(&mut extra.ty);
+            }
+        }
+        Kind::Array(array) => last_of_each_name_within(&mut array.element.ty),
+        Kind::Map(map) => last_of_each_name_within(&mut map.value.ty),
+        Kind::Json(JsonType { content: Some(content), .. }) => last_of_each_name_within(&mut content.ty),
+        _ => {}
+    }
 }
 
 /// `fields` with the last of each name, where the first of it stood.
@@ -1725,7 +1755,7 @@ impl ResolveCtx<'_> {
         let ty = if col.whole_row { self.registry.render_row(col.type_oid) } else { crate::postgres::nest(col, self.registry) };
         // A built array of arrays carries its elements' nullability at its innermost level, as a result column does.
         let items = if col.nested.is_some() { None } else { col.nullable_items };
-        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items, true), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
+        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
     }
 
     /// One shape as (type, whether the value can never be null).
@@ -1743,7 +1773,7 @@ impl ResolveCtx<'_> {
             }
             Shape::Array { items, non_null, distinct } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
-                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct, true), *non_null)
+                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct), *non_null)
             }
             // A tuple is the JSON Schema of an array of exactly its items, each as the database
             // writes it inside a document. Where NULL items are left out and one may be NULL,
@@ -1755,6 +1785,7 @@ impl ResolveCtx<'_> {
                     .iter()
                     .map(|item| {
                         let (ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
+                        let ty = as_json_holds(ty, self.registry);
                         let bases = self.registry.domain_bases(&ty.names());
                         (ty.renamed(&|name| bases.get(name).cloned()), non_null)
                     })
@@ -1832,7 +1863,6 @@ impl ResolveCtx<'_> {
                             Field::new(col.name.clone(), ty, (col.nullable && present) || json_null)
                         })
                         .collect();
-                    let fields = if self.document { last_of_each_name(fields) } else { fields };
                     // An outer join can null the whole row, which is then every column NULL: a
                     // column the probe proved non-null says the row is there.
                     (Type::structure(fields), !outcome.outer_join || outcome.columns.iter().any(|c| !c.nullable))
@@ -1848,7 +1878,7 @@ impl ResolveCtx<'_> {
                 Some((true, Some(names))) => match self.node(&Shape::Row { probe: *row }, path, unresolved) {
                     (Type { kind: Kind::Struct(record), .. }, non_null) if record.fields.len() == names.len() => {
                         let fields = record.fields.into_iter().zip(names).map(|(field, name)| Field { name, ..field }).collect();
-                        (Type::structure(if self.document { last_of_each_name(fields) } else { fields }), non_null)
+                        (Type::structure(fields), non_null)
                     }
                     (Type { kind: Kind::Struct(_), .. }, _) => {
                         unresolved.push(display_path(path));

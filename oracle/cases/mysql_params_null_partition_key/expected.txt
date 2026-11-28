@@ -1,0 +1,5 @@
+list_columns_insert.sql: none (k: int, v: int?) -> {  }
+list_insert.sql: none (k: int, v: int?) -> {  }
+list_null_listed.sql: none (k: int?, v: int?) -> {  }
+list_update.sql: none (k: int) -> {  }
+range_insert.sql: none (k: int?, v: int?) -> {  }

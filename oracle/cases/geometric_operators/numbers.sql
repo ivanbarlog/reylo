@@ -1,0 +1,1 @@
+select n + 1 as plus, (n * 2) + (n * 3) as products, (n + 1) + (n + 2) as nested, '5' + n as untyped, n + :p as param, abs(n) + abs(id) as functions, coalesce(sum(n) over (), 0) + coalesce(sum(id) over (), 0) as windowed, case when n > 0 then n else 0 end + n as branches from shapes

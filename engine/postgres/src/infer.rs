@@ -47,6 +47,7 @@
 //! describes into answers. The describer owns the round trips.
 
 use crate::dialect::Dialect;
+use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use crate::types::DescribedColumn;
 use crate::jsonshape::{as_select, last_string, select_text, single_target, target_named_by_with, top_context};
 use crate::levels::{Columns, Level, Withs};
@@ -63,7 +64,10 @@ use std::collections::{HashMap, HashSet};
 /// shift operators, the containment and overlap of arrays, ranges, geometry, JSON and text
 /// search, JSON's key tests and path deletion, and the prefix `|/`, `||/`, `@` and `~`. Not `#`,
 /// whose geometric overloads (`line_interpt`, `lseg_interpt`, `box_intersect`) are NULL where
-/// nothing intersects, nor `->`, `->>` and `#>>`, NULL for a missing key.
+/// nothing intersects, nor `->`, `->>` and `#>>`, NULL for a missing key. One overload of `+` is
+/// NULL for non-null operands: `path + path` (`path_add`) where either path is closed, which
+/// [`Ty::Add`] stands down for. Of the built-in overloads of these names, it is the only one whose
+/// routine the PostgreSQL 18 sources let return NULL for non-null input.
 pub const POSTGRES_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "%", "||", "=", "<>", "<", ">", "<=", ">=",
     "~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*",
@@ -153,7 +157,8 @@ const POSTGRES_SET_RETURNING: &[&str] = &["generate_series", "generate_subscript
 /// Built-in types none of which is an array: the cast targets [`POSTGRES_CASTS`] names.
 const POSTGRES_SCALARS: &[u32] = &[
     oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC, oid::FLOAT4, oid::FLOAT8, oid::BOOL,
-    oid::UUID, oid::BYTEA, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSON, oid::JSONB,
+    oid::UUID, oid::BYTEA, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSON, oid::JSONB, MONEY, 600, 601, PATH, 603, 604,
+    628, 718,
 ];
 /// Postgres built-ins that are [`POSTGRES_TOTAL`] only for some types of their first argument:
 /// `lower` and `upper` of an empty or unbounded range are NULL, and so is `to_char` of an
@@ -347,6 +352,15 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("interval", oid::INTERVAL),
     ("json", oid::JSON),
     ("jsonb", oid::JSONB),
+    ("money", MONEY),
+    // The geometric types, whose casts a `+` reads ([`May::path`]).
+    ("point", 600),
+    ("lseg", 601),
+    ("path", PATH),
+    ("box", 603),
+    ("polygon", 604),
+    ("line", 628),
+    ("circle", 718),
 ];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
@@ -413,6 +427,10 @@ pub enum Expr {
     /// `then` where every check of one of the sets in `when` holds, `otherwise` elsewhere: a
     /// column a strict test narrows, where the test calls a name a user also defined.
     Trusted(Box<Trusted>),
+    /// An operand of a `+`, which may be a path where its type is one of these, which a user's
+    /// implicit cast converts to `path` ([`Trust::paths_cast_from`]), or where the rules name no
+    /// type for it. Its fact is the inner one's.
+    CastsToPath(Box<Expr>, Vec<u32>),
 }
 
 /// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where the
@@ -565,9 +583,18 @@ pub enum Ty {
     /// operator of that type for (`int4 + int4` is `int4`), `%` having none for a float: an
     /// arithmetic operator over two values of one type, or a prefix sign.
     Arith { modulo: bool },
+    /// An infix `+`: typed as [`Ty::Arith`], and NULL where every operand may be a path, since
+    /// `path + path` is NULL where either path is closed ([`May::path`]).
+    Add,
     /// Nothing the build can name.
     Unknown,
+    /// Nothing the build can name, of a value that may be of any type whatever its operands are: a
+    /// cast to a type the build does not name ([`May::path`]).
+    Opaque,
 }
+
+/// `path`, the one type a built-in `+` over non-null operands answers NULL for ([`Ty::Add`]).
+const PATH: u32 = 602;
 
 /// The two arms of a set operation at the top of a statement, as statements of their own.
 #[derive(Debug, Clone, PartialEq)]
@@ -650,6 +677,11 @@ pub struct Trust {
     /// Whether the database holds no nondeterministic collation, so no value can bring one to a
     /// comparison. A host that did not ask leaves it unset.
     pub deterministic_only: bool,
+    /// The types a user's implicit cast converts to `path`, of any method, so that a `+` of a path
+    /// and a value of one of them may be `path + path`, which is NULL where either path is closed
+    /// ([`Expr::CastsToPath`]). A host that did not ask leaves it empty, as it trusts every cast
+    /// target.
+    pub paths_cast_from: Vec<u32>,
     /// Whether the statement compares a value with a bare NULL by `=` ([`compares_with_null`]),
     /// which `transform_null_equals` turns into `IS NULL`: no such comparison is then a strict
     /// test, which a probe's NULL in place of a parameter stands for otherwise.
@@ -1015,6 +1047,7 @@ fn unsure_elements(expr: Expr) -> Expr {
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(unsure_elements(*inner))),
         Expr::NotJsonbItems(inner) => Expr::NotJsonbItems(Box::new(unsure_elements(*inner))),
         Expr::NotRow(inner, shared) => Expr::NotRow(Box::new(unsure_elements(*inner)), shared),
+        Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(unsure_elements(*inner)), types),
         Expr::Every(operands, ty) => Expr::Every(each(operands), ty),
         Expr::Any(operands, ty) => Expr::Any(each(operands), ty),
         Expr::Call(_) | Expr::Trusted(_) => Expr::Unknown,
@@ -1054,75 +1087,132 @@ impl Plan {
 
 /// One expression's answer, given the leaf probe's described columns.
 pub fn resolve(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Fact {
-    resolve_jsonb(expr, leaves).0
+    resolve_may(expr, leaves).0
 }
 
-/// One expression's answer, and whether it may hold a `jsonb` value, which [`Expr::NotJsonb`]
-/// asks of its operand: its type is `jsonb`, or one a database defined, which may be a domain
-/// over it; or the rules name no type for it and one of the values it is made of may hold one. A
-/// parameter under a cast takes the cast's type, and a function the rules read without a type
-/// returns none that is `jsonb` ([`POSTGRES_JSONB`] names the ones that do). Both come of one
-/// walk: asked apart, each cast in a chain of casts would walk the chain below it twice.
-fn resolve_jsonb(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, bool) {
+/// What a value may be where the rules name no type for it, which one walk over an expression
+/// answers beside its [`Fact`] ([`resolve_may`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct May {
+    /// Whether it may hold a `jsonb` value, which [`Expr::NotJsonb`] asks of its operand: its type
+    /// is `jsonb`, or one a database defined, which may be a domain over it; or the rules name no
+    /// type for it and one of the values it is made of may hold one. A parameter under a cast takes
+    /// the cast's type, and a function the rules read without a type returns none that is `jsonb`
+    /// ([`POSTGRES_JSONB`] names the ones that do).
+    jsonb: bool,
+    /// Whether it may be a path, which [`Ty::Add`] asks of its operands: its type is `path`, or one
+    /// a database defined; or the rules name no type for it and it may be of any type, as a value
+    /// the rules do not read and a cast to a type they do not name ([`Ty::Opaque`]) may; or it is
+    /// made of values that may be ([`may_be_path`]). No function the rules read returns a path but
+    /// of an argument that is one, and every built-in operator that returns a path takes one.
+    path: bool,
+}
+
+impl May {
+    const ANYTHING: May = May { jsonb: true, path: true };
+
+    fn any(mays: &[May]) -> May {
+        May { jsonb: mays.iter().any(|m| m.jsonb), path: mays.iter().any(|m| m.path) }
+    }
+}
+
+/// Whether a `+` of operands that may be these is `path + path`, NULL where either path is closed.
+fn adds_paths(ty: Ty, mays: &[May]) -> bool {
+    ty == Ty::Add && mays.iter().all(|m| m.path)
+}
+
+/// Whether a value the rules name no type for, made of operands with these facts, may be a path
+/// ([`May::path`]). Operands Postgres resolves to one type (`coalesce`, a `CASE`'s results) are no
+/// path where one of them is of another type for certain, but for a string literal, which the rules
+/// read as `text` and which takes the others' type; anything else may be a path where an operand
+/// may.
+fn may_be_path(ty: Ty, facts: &[Fact], mays: &[May]) -> bool {
+    match ty {
+        Ty::Opaque => true,
+        Ty::Shared | Ty::Common => mays.iter().zip(facts).all(|(m, f)| m.path || f.type_oid == Some(oid::TEXT)),
+        _ => mays.iter().any(|m| m.path),
+    }
+}
+
+/// One expression's answer, and what it may be ([`May`]). Both come of one walk: asked apart, each
+/// cast in a chain of casts, and each `+` in a chain of sums, would walk the chain below it again.
+fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
     const NOTHING: Fact = Fact { non_null: false, type_oid: None };
-    // The fact, and whether the value may be `jsonb` where the rules name no type for it.
+    // The fact, and what the value may be where the rules name no type for it.
     let (fact, untyped) = match expr {
-        Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, false),
-        Expr::Unknown | Expr::Unread(_) => (NOTHING, true),
+        Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, May { jsonb: false, path: true }),
+        Expr::Unknown | Expr::Unread(_) => (NOTHING, May::ANYTHING),
         Expr::Nullable(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: false, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: false, ..fact }, may)
         }
         Expr::Leaf(i) => match leaves.and_then(|l| l.get(*i)) {
-            Some(col) => (Fact { non_null: !col.nullable, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, true),
-            None => (NOTHING, true),
+            Some(col) => (Fact { non_null: !col.nullable, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, May::ANYTHING),
+            None => (NOTHING, May::ANYTHING),
         },
         Expr::Row(i, _) => match leaves.and_then(|l| l.get(*i)) {
-            Some(col) => (Fact { non_null: !col.nullable || col.own_row, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, true),
-            None => (NOTHING, true),
+            Some(col) => (Fact { non_null: !col.nullable || col.own_row, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, May::ANYTHING),
+            None => (NOTHING, May::ANYTHING),
         },
         Expr::Every(operands, ty) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = operands.iter().map(|o| resolve_jsonb(o, leaves)).unzip();
-            (Fact { non_null: !facts.is_empty() && facts.iter().all(|f| f.non_null), type_oid: ty.of(&facts) }, jsonb.contains(&true))
+            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
+            let non_null = !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(*ty, &mays);
+            (Fact { non_null, type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
         }
         Expr::Any(operands, ty) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = operands.iter().map(|o| resolve_jsonb(o, leaves)).unzip();
-            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, jsonb.contains(&true))
+            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
+            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
         }
         Expr::Guarded(inner, types) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, may)
         }
-        Expr::Array { non_null, .. } => (Fact { non_null: *non_null, type_oid: None }, false),
+        Expr::Array { non_null, .. } => (Fact { non_null: *non_null, type_oid: None }, May { jsonb: false, path: false }),
         Expr::NotJsonb(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && !jsonb, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && !may.jsonb, ..fact }, may)
         }
         Expr::Narrowed(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: true, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: true, ..fact }, may)
         }
-        Expr::NotJsonbItems(inner) => resolve_jsonb(inner, leaves),
+        Expr::NotJsonbItems(inner) => resolve_may(inner, leaves),
+        Expr::CastsToPath(inner, types) => {
+            let (fact, may) = resolve_may(inner, leaves);
+            // A value the rules name no type for may be of one of them.
+            return (fact, May { path: may.path || fact.type_oid.is_none_or(|t| types.contains(&t)), ..may });
+        }
         // `->` and `#>` give the column's own JSON; `->>` and `#>>` text.
         Expr::JsonPath { text, .. } => match json_read(expr, leaves) {
-            Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, !text),
-            None => (NOTHING, !text),
+            Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, May { jsonb: !text, path: false }),
+            None => (NOTHING, May { jsonb: !text, path: false }),
         },
         Expr::Call(call) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = call.args.iter().map(|a| resolve_jsonb(a, leaves)).unzip();
+            let (facts, mays): (Vec<Fact>, Vec<May>) = call.args.iter().map(|a| resolve_may(a, leaves)).unzip();
             match call.over(&facts, leaves) {
-                Some(fact) => (fact, matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && jsonb.contains(&true)),
+                Some(fact) => {
+                    let may = May::any(&mays);
+                    let (non_null, path) = match call.claim {
+                        Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may_be_path(ty, &facts, &mays)),
+                        _ => (fact.non_null, true),
+                    };
+                    (Fact { non_null, ..fact }, May { jsonb: matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && may.jsonb, path })
+                }
                 // A user's overload may return anything.
-                None => (NOTHING, true),
+                None => (NOTHING, May::ANYTHING),
             }
         }
-        Expr::Trusted(t) => resolve_jsonb(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
+        Expr::Trusted(t) => resolve_may(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
         Expr::NotRow(inner, overloads) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| is_scalar(t, overloads.as_ref())), ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| is_scalar(t, overloads.as_ref())), ..fact }, may)
         }
     };
-    (fact, fact.type_oid.map_or(untyped, |ty| ty == oid::JSONB || ty >= FIRST_USER_OID))
+    let may = match fact.type_oid {
+        Some(ty) => May { jsonb: ty == oid::JSONB || ty >= FIRST_USER_OID, path: ty == PATH || ty >= FIRST_USER_OID },
+        None => untyped,
+    };
+    (fact, may)
 }
 
 /// The row types below `FirstGenbkiObjectId`, the same on PostgreSQL 14 to 18: `pg_type`,
@@ -1241,7 +1331,7 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
 pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> Option<bool> {
     match expr {
         Expr::Array { items, .. } => array_items(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => items_nullable(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
         // A JSON null among the elements becomes NULL in the cast, which a CHECK that keeps out
         // SQL NULL lets through.
         Expr::NotJsonbItems(inner) => match items_nullable(inner, leaves, is_array) {
@@ -1292,7 +1382,7 @@ impl Nesting {
 pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> Option<bool>) -> Option<Nesting> {
     let nested = match expr {
         Expr::Array { items, .. } => items_nesting(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => nesting(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
             (Some(_), Claim::Array(_)) => items_nesting(&call.args, leaves, is_array),
             _ => None,
@@ -1356,7 +1446,7 @@ fn array_items(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &dy
 fn reads_unread(expr: &Expr) -> bool {
     match expr {
         Expr::Unread(_) => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => reads_unread(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
         Expr::JsonPath { base, .. } => reads_unread(base),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_unread),
         Expr::Array { items, .. } => items.iter().any(reads_unread),
@@ -1402,7 +1492,7 @@ fn spelled_array(expr: &Expr) -> bool {
 fn builds_array(expr: &Expr) -> bool {
     match expr {
         Expr::Array { .. } => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => builds_array(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
         Expr::Call(call) => matches!(call.claim, Claim::Array(_)),
         _ => false,
     }
@@ -1653,6 +1743,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(elements_not_jsonb(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(elements_not_jsonb(*inner))),
         Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
+        Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
         Expr::Call(mut call) => {
             call.args = match call.claim {
                 Claim::Array(_) => call.args.into_iter().map(|item| match item {
@@ -1833,7 +1924,7 @@ impl Ty {
     fn of(self, facts: &[Fact]) -> Option<u32> {
         match self {
             Ty::Is(o) => Some(o),
-            Ty::Unknown | Ty::Appends => None,
+            Ty::Unknown | Ty::Opaque | Ty::Appends => None,
             Ty::Shared => {
                 let first = facts.first()?.type_oid?;
                 facts.iter().all(|f| f.type_oid == Some(first)).then_some(first)
@@ -1860,6 +1951,7 @@ impl Ty {
                 _ => None,
             },
             Ty::Concat => (!facts.is_empty() && facts.iter().all(|f| f.type_oid.is_some_and(|t| TEXT_TYPES.contains(&t)))).then_some(oid::TEXT),
+            Ty::Add => Ty::Arith { modulo: false }.of(facts),
             Ty::Arith { modulo } => {
                 let first = facts.first()?.type_oid?;
                 let numbers: &[u32] = if modulo { &[oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC] } else { NUMBER_TYPES };
@@ -2010,13 +2102,16 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o)))
+                        // A cast to a built-in type the rules do not name is no path, where a
+                        // catalog says the name is a built-in's.
+                        let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
+                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(unnamed, |(_, o)| Ty::Is(*o)))
                     }
                     // A type a user's cast function targets: the cast is a built-in one where the
                     // operand's type is none of that function's sources.
                     Dialect::Postgres => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Unknown))
+                        self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                     }
                     Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
                         let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
@@ -2092,20 +2187,34 @@ impl Reader<'_> {
                     "||" => Ty::Concat,
                     "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => bool_ty,
                     m if self.dialect == Dialect::Postgres && left.is_some() && POSTGRES_MATCH_OPERATORS.contains(&m) => Ty::Is(oid::BOOL),
+                    "+" if self.dialect == Dialect::Postgres && left.is_some() => Ty::Add,
                     "+" | "-" | "*" | "/" if self.dialect == Dialect::Postgres => Ty::Arith { modulo: false },
                     "%" if self.dialect == Dialect::Postgres && left.is_some() => Ty::Arith { modulo: true },
                     _ => Ty::Unknown,
                 };
+                // A string literal beside `+` takes the other operand's type, a path's among them
+                // (`'((0,0))' + p`), so it names none of its own here.
                 let mut operands: Vec<Expr> = left.into_iter().map(|l| self.read(l)).collect();
                 operands.push(self.read(right));
+                if ty == Ty::Add {
+                    for (operand, node) in operands.iter_mut().zip(left.into_iter().chain([right])) {
+                        if fixed_operand(node, self.trust) == Some(Operand::Unknown) {
+                            *operand = Expr::NonNull(None);
+                        } else if !self.trust.paths_cast_from.is_empty() {
+                            *operand = Expr::CastsToPath(Box::new(std::mem::replace(operand, Expr::Unknown)), self.trust.paths_cast_from.clone());
+                        }
+                    }
+                }
                 // A user's operator of the name proves nothing, unless the operands' types
                 // resolve the call to the built-in.
-                if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
+                let sum = if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
                     let nodes: Vec<&Node> = left.into_iter().chain([right]).collect();
                     let kind = if left.is_some() { Kind::Infix } else { Kind::Prefix };
-                    return self.shadowed_call(kind, &op, &nodes, operands, Claim::Every(None, ty));
-                }
-                Expr::Every(operands, ty)
+                    self.shadowed_call(kind, &op, &nodes, operands, Claim::Every(None, ty))
+                } else {
+                    Expr::Every(operands, ty)
+                };
+                sum
             }
             Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.read(a)).collect(), bool_ty),
             Some(NodeEnum::NullTest(_)) | Some(NodeEnum::BooleanTest(_)) => Expr::NonNull(Some(oid::BOOL)),
@@ -2363,7 +2472,7 @@ impl Reader<'_> {
     /// ([`frame_holds_current_row`]).
     fn has_a_row(&self, f: &protobuf::FuncCall) -> bool {
         match f.over.as_deref() {
-            Some(over) => frame_holds_current_row(over, self.windows),
+            Some(over) => frame_holds_current_row(over, self.windows, self.trust),
             None => self.grouped,
         }
     }
@@ -2442,7 +2551,7 @@ impl Reader<'_> {
             (n, 2..) if POSTGRES_SERIES.contains(&n) => (Claim::NonNull(None), None),
             (n, 2) if POSTGRES_DATE_PARTS.contains(&n) => (Claim::Every(None, Ty::Unknown), (!monotonic_field(&f.args[0])).then_some((1, TIMES_OF_DAY))),
             ("substring", 2 | 3) => (Claim::Every(None, Ty::Unknown), Some((1, INTEGER_TYPES))),
-            (n, 1) if POSTGRES_FRAME_VALUES.contains(&n) && f.over.as_deref().is_some_and(|over| frame_holds_current_row(over, self.windows)) => (Claim::Every(None, Ty::Unknown), None),
+            (n, 1) if POSTGRES_FRAME_VALUES.contains(&n) && f.over.as_deref().is_some_and(|over| frame_holds_current_row(over, self.windows, self.trust)) => (Claim::Every(None, Ty::Unknown), None),
             (n, 1..) if POSTGRES_FIRST_ARG.contains(&n) => (Claim::Every(Some(1), Ty::Is(oid::TEXT)), None),
             (n, 1..) if POSTGRES_TOTAL_FOR.iter().any(|(name, _)| *name == n) => (Claim::Every(None, Ty::Unknown), POSTGRES_TOTAL_FOR.iter().find(|(name, _)| *name == n).map(|(_, t)| (0, *t))),
             ("array_append" | "array_prepend", 2) => (Claim::Every(None, Ty::Appends), None),
@@ -3815,43 +3924,160 @@ fn nulls_with(node: &Node) -> Vec<Strict> {
     }
 }
 
-/// Whether the frame of an `OVER` clause always holds the current row ([`holds_current_row`]),
-/// given the `WINDOW` clause of the SELECT it stands in. `OVER w` takes the frame of the window
-/// `w` that clause defines, and nothing where it defines none; `OVER (w …)` copies `w`'s
-/// partitioning and ordering but "always uses its own frame clause" (the server refuses to copy a
-/// window that has one), as a window defined `AS (w …)` does.
-pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Node]) -> bool {
-    let frame = if over.name.is_empty() {
-        Some(over.frame_options)
+/// Whether the frame of an `OVER` clause always holds the current row ([`frame`]), given the
+/// `WINDOW` clause of the SELECT it stands in. `OVER w` takes the frame of the window `w` that
+/// clause defines, and nothing where it defines none; `OVER (w …)` copies `w`'s partitioning and
+/// ordering but "always uses its own frame clause" (the server refuses to copy a window that has
+/// one), as a window defined `AS (w …)` does.
+pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Node], trust: &Trust) -> bool {
+    let window = if over.name.is_empty() {
+        Some(over)
     } else {
         windows.iter().find_map(|w| match w.node.as_ref() {
-            Some(NodeEnum::WindowDef(w)) if w.name == over.name => Some(w.frame_options),
+            Some(NodeEnum::WindowDef(w)) if w.name == over.name => Some(&**w),
             _ => None,
         })
     };
-    frame.is_some_and(holds_current_row)
+    window.and_then(|w| frame(w, trust)).is_some_and(|f| f.holds_current_row())
 }
 
-/// Whether a window frame, as the parser's `frameOptions` bits spell it (`FRAMEOPTION_*` in
-/// `parsenodes.h`), holds the current row of every row it is computed for. The default frame,
-/// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, runs through the current row's last peer,
-/// and the whole partition without `ORDER BY`. A frame that starts `UNBOUNDED PRECEDING`, `n
-/// PRECEDING` or at `CURRENT ROW` and ends at `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED
-/// FOLLOWING` holds it in every mode: an offset "must be non-null and non-negative" (or the
-/// statement fails), and in RANGE mode the current row's value is no distance from itself: a
-/// NULL is a peer of the NULLs, and a NaN or an infinity, an infinite offset from it included,
-/// reaches its own peers (measured on PostgreSQL 18 over float8, numeric and timestamptz). A start
-/// `n FOLLOWING` or an end `n PRECEDING` can leave the row out, and `EXCLUDE CURRENT ROW` and
-/// `EXCLUDE GROUP` do; `EXCLUDE TIES` keeps it. The two bounds the parser refuses (a start
-/// `UNBOUNDED FOLLOWING`, an end `UNBOUNDED PRECEDING`) are refused here too.
-fn holds_current_row(options: i32) -> bool {
-    const START_OFFSET_FOLLOWING: i32 = 0x02000;
-    const END_OFFSET_PRECEDING: i32 = 0x01000;
-    const START_UNBOUNDED_FOLLOWING: i32 = 0x00080;
+/// A window's frame, as the parser's `frameOptions` bits spell it (`FRAMEOPTION_*` in
+/// `parsenodes.h`; no frame clause sets the default's), with its offsets. An offset "must be
+/// non-null and non-negative" (or the statement fails), so a ROWS or GROUPS offset, a count,
+/// always reaches the current row; a RANGE offset reaches it where [`range_offset_reaches`] says.
+fn frame(w: &protobuf::WindowDef, trust: &Trust) -> Option<Frame> {
+    const RANGE: i32 = 0x00002;
+    const START_UNBOUNDED_PRECEDING: i32 = 0x00020;
     const END_UNBOUNDED_PRECEDING: i32 = 0x00040;
+    const START_UNBOUNDED_FOLLOWING: i32 = 0x00080;
+    const END_UNBOUNDED_FOLLOWING: i32 = 0x00100;
+    const START_CURRENT_ROW: i32 = 0x00200;
+    const END_CURRENT_ROW: i32 = 0x00400;
+    const START_OFFSET_PRECEDING: i32 = 0x00800;
+    const END_OFFSET_PRECEDING: i32 = 0x01000;
+    const START_OFFSET_FOLLOWING: i32 = 0x02000;
+    const END_OFFSET_FOLLOWING: i32 = 0x04000;
     const EXCLUDE_CURRENT_ROW: i32 = 0x08000;
     const EXCLUDE_GROUP: i32 = 0x10000;
-    options & (START_OFFSET_FOLLOWING | END_OFFSET_PRECEDING | START_UNBOUNDED_FOLLOWING | END_UNBOUNDED_PRECEDING | EXCLUDE_CURRENT_ROW | EXCLUDE_GROUP) == 0
+    const EXCLUDE_TIES: i32 = 0x20000;
+    let o = w.frame_options;
+    let reach = |offset: &Option<Box<Node>>| if o & RANGE == 0 || offset.as_deref().is_some_and(|offset| range_offset_reaches(offset, trust)) { Reach::Always } else { Reach::Unknown };
+    let bound = |unbounded_preceding: i32, offset_preceding: i32, current_row: i32, offset_following: i32, unbounded_following: i32, offset: &Option<Box<Node>>| match () {
+        _ if o & unbounded_preceding != 0 => Some(Bound::UnboundedPreceding),
+        _ if o & offset_preceding != 0 => Some(Bound::Preceding(reach(offset))),
+        _ if o & current_row != 0 => Some(Bound::CurrentRow),
+        _ if o & offset_following != 0 => Some(Bound::Following(reach(offset))),
+        _ if o & unbounded_following != 0 => Some(Bound::UnboundedFollowing),
+        _ => None,
+    };
+    let start = bound(START_UNBOUNDED_PRECEDING, START_OFFSET_PRECEDING, START_CURRENT_ROW, START_OFFSET_FOLLOWING, START_UNBOUNDED_FOLLOWING, &w.start_offset)?;
+    let end = bound(END_UNBOUNDED_PRECEDING, END_OFFSET_PRECEDING, END_CURRENT_ROW, END_OFFSET_FOLLOWING, END_UNBOUNDED_FOLLOWING, &w.end_offset)?;
+    let exclude = match () {
+        _ if o & EXCLUDE_CURRENT_ROW != 0 => Exclude::CurrentRow,
+        _ if o & EXCLUDE_GROUP != 0 => Exclude::Group,
+        _ if o & EXCLUDE_TIES != 0 => Exclude::Ties,
+        _ => Exclude::NoOthers,
+    };
+    Some(Frame { start, end, exclude })
+}
+
+/// Whether a RANGE offset, added to or taken from the current row's value, is known to leave the
+/// bound on the far side of it. Over a number it always is: the current row's value is no
+/// distance from itself, a NULL is a peer of the NULLs, and a NaN or an infinity, an infinite
+/// offset from it included, reaches its own peers (measured on PostgreSQL 18 over float8, numeric
+/// and timestamptz). Over a date or a timestamp an interval offset is "non-negative" when its
+/// months count as 30 days and its days as 24 hours, but it is applied field by field on the
+/// calendar: `'1 month -29 days'` is one day by that measure, yet March 1 less a month and plus 29
+/// days is March 2, past the row, and a day across a change to daylight saving time is 23 or 25
+/// hours. A field that is not negative can only move the bound away from the row, so an interval
+/// whose every field is a plain count reaches it ([`counts_only`]).
+///
+/// So the offsets that reach are a number literal, a cast to a number type, a parameter the
+/// describe types a number, and a string, bare or cast to `interval`, that [`counts_only`]
+/// accepts. A string cast to any other type may reach `interval` through a user's implicit cast,
+/// and any other parameter or expression may be an interval with a negative field.
+fn range_offset_reaches(offset: &Node, trust: &Trust) -> bool {
+    const NUMBER_TYPES: &[&str] = &["int2", "int4", "int8", "numeric", "float4", "float8"];
+    let string = |n: &Node| match n.node.as_ref() {
+        Some(NodeEnum::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => Some(s.sval.clone()),
+        _ => None,
+    };
+    match offset.node.as_ref() {
+        Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
+            Some(protobuf::a_const::Val::Ival(_) | protobuf::a_const::Val::Fval(_)) => true,
+            Some(protobuf::a_const::Val::Sval(s)) => counts_only(&s.sval),
+            _ => false,
+        },
+        Some(NodeEnum::ParamRef(p)) => matches!(trust.param(p.number), Operand::Param(Some(oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC | oid::FLOAT4 | oid::FLOAT8))),
+        Some(NodeEnum::TypeCast(t)) => {
+            // The grammar writes `interval`, `int`, `numeric` and `double precision` as
+            // `pg_catalog`'s; a bare name may be a type of a schema searched before it.
+            let Some(target) = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && n.names.len() == 2 && last_string(&n.names[..1]).as_deref() == Some("pg_catalog")).and_then(|n| last_string(&n.names)) else { return false };
+            NUMBER_TYPES.contains(&target.as_str()) || (target == "interval" && t.arg.as_deref().and_then(string).is_some_and(|s| counts_only(&s)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a string, read as a number or an interval, is a value every field of which is a plain
+/// count that cannot be negative: `infinity`, a number, `[@] <number> <unit> …` with units of
+/// PostgreSQL's own (`'1 month 2 days'`), or ISO 8601 designators (`'P1M2DT3H'`). Each number is
+/// at most six digits, with at most six after a point: PostgreSQL 14 adds the fields without
+/// checking for overflow, so `'4294967 millennia'` wraps to a negative month and `'613566752
+/// weeks'` to a negative day, and its ISO numbers take an exponent (`'P61356675.2e1W'`), while the
+/// largest six-digit fields together stay within range. A minus sign, `ago`, a backslash (a minus
+/// sign where `standard_conforming_strings` is off spells `'\055'`), a `:` time and any other
+/// spelling are refused.
+fn counts_only(text: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "microsecond", "microseconds", "us", "usec", "usecs", "millisecond", "milliseconds", "ms", "msec", "msecs", "second", "seconds", "s", "sec", "secs", "minute", "minutes", "m", "min", "mins",
+        "hour", "hours", "h", "hr", "hrs", "day", "days", "d", "week", "weeks", "w", "month", "months", "mon", "mons", "year", "years", "y", "yr", "yrs", "decade", "decades", "dec", "decs", "century",
+        "centuries", "c", "cent", "millennium", "millennia", "mil", "mils",
+    ];
+    // A number of at most six digits, with at most six after a point, at the start of `s`, and
+    // what follows it.
+    fn number(s: &str) -> Option<&str> {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let whole = digits(s);
+        let rest = &s[whole..];
+        let (fraction, rest) = match rest.strip_prefix('.') {
+            Some(after) => (digits(after), &after[digits(after)..]),
+            None => (0, rest),
+        };
+        (whole + fraction > 0 && whole <= 6 && fraction <= 6).then_some(rest)
+    }
+    let text = text.trim().to_ascii_lowercase();
+    if text == "infinity" || text == "+infinity" || number(&text) == Some("") {
+        return true;
+    }
+    if let Some(mut rest) = text.strip_prefix('p') {
+        let (mut designators, mut time) = ("ymwd", false);
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix('t').filter(|_| !time) {
+                (designators, time) = ("hms", true);
+                rest = after;
+                continue;
+            }
+            let Some(after) = number(rest) else { return false };
+            let Some(d) = after.chars().next().filter(|d| designators.contains(*d)) else { return false };
+            designators = &designators[designators.find(d).unwrap_or_default() + 1..];
+            rest = &after[1..];
+        }
+        return true;
+    }
+    let mut rest = text.strip_prefix('@').unwrap_or(&text).trim_start();
+    let mut fields = 0;
+    while !rest.is_empty() {
+        let Some(after) = number(rest) else { return false };
+        let after = after.trim_start();
+        let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if !UNITS.contains(&&after[..unit_len]) {
+            return false;
+        }
+        rest = after[unit_len..].trim_start();
+        fields += 1;
+    }
+    fields > 0
 }
 
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
@@ -4535,7 +4761,7 @@ fn reads_leaf(expr: &Expr) -> bool {
         Expr::Leaf(_) | Expr::Row(..) => true,
         Expr::Nullable(inner) => reads_leaf(inner),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_leaf),
-        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => reads_leaf(inner),
+        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_leaf(inner),
         Expr::JsonPath { base, .. } => reads_leaf(base),
         Expr::Array { items, .. } => items.iter().any(reads_leaf),
         Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) => false,
@@ -5251,6 +5477,48 @@ mod tests {
     }
 
     #[test]
+    fn a_sum_that_may_add_two_paths_is_nullable() {
+        const POINT: u32 = 600;
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
+            pg(sql).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        let (path, point, int8) = (col(false, PATH), col(false, POINT), col(false, oid::INT8));
+        // `path + path` is NULL where either path is closed, and a string literal or a typed path
+        // literal beside a path may be one.
+        assert_eq!(non_null("SELECT a + b FROM t", &[path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT a + '((0,0))' FROM t", &[path.clone()]), [false]);
+        assert_eq!(non_null("SELECT path '((0,0))' + path '[(1,1)]'", &[]), [false]);
+        // A path plus a point is a path, so adding a path to that sum may be `path + path`.
+        assert_eq!(non_null("SELECT (a + b) + c FROM t", &[path.clone(), point.clone(), path.clone()]), [false]);
+        // Any other built-in `+` answers for every pair of non-null operands.
+        assert_eq!(non_null("SELECT a + b FROM t", &[path, point.clone()]), [true]);
+        assert_eq!(non_null("SELECT a + b FROM t", &[point.clone(), point]), [true]);
+        assert_eq!(non_null("SELECT '5' + a, a + 1 FROM t", &[int8.clone(), int8.clone()]), [true, true]);
+        // Arithmetic over numbers is no path, whatever type the rules name for it.
+        assert_eq!(non_null("SELECT (a * 2) + (b * 3), (a + 1) + (b + 2) FROM t", &[int8.clone(), int8.clone(), int8.clone(), int8.clone()]), [true, true]);
+        // Nor is a function the rules read of values that are none, nor a `coalesce` with a number.
+        let text = col(false, oid::TEXT);
+        assert_eq!(non_null("SELECT length(a) + length(b) FROM t", &[text.clone(), text]), [true]);
+        assert_eq!(non_null("SELECT coalesce(sum(a), 0) + coalesce(sum(b), 0) FROM t", &[int8.clone(), int8]), [true]);
+        // A `coalesce` or a `CASE` of paths may be one, a string literal among them taking their
+        // type, and so may a cast to a type the rules do not name.
+        let path = col(false, PATH);
+        assert_eq!(non_null("SELECT coalesce(a, '((0,0))') + b FROM t", &[path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT CASE WHEN true THEN a ELSE b END + c FROM t", &[path.clone(), path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT a::path + b FROM t", &[col(false, 604), path.clone()]), [false]);
+        // Where the catalog names the built-in cast targets, a cast to one other than `path` is no
+        // path; and where a user's implicit cast converts some type to `path`, no `+` is non-null.
+        let named = Trust { cast_targets: Some(["point".to_string(), "path".to_string()].into_iter().collect()), ..Trust::default() };
+        let under = |sql: &str, trust: &Trust, leaves: &[DescribedColumn]| -> Vec<bool> {
+            plan(sql, Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        assert_eq!(under("SELECT a + point '(1,2)', a + b::path FROM t", &named, &[path.clone(), path.clone(), col(false, 604)]), [true, false]);
+        let casts = Trust { paths_cast_from: vec![oid::TEXT], ..Trust::default() };
+        assert_eq!(under("SELECT a + b FROM t", &Trust::default(), &[path.clone(), col(false, oid::TEXT)]), [true]);
+        assert_eq!(under("SELECT a + b, c + 1, a + d, a + lower(b) FROM t", &casts, &[path.clone(), col(false, oid::TEXT), col(false, oid::INT4), path.clone(), col(false, POINT), path, col(false, oid::TEXT)]), [false, true, true, false]);
+    }
+
+    #[test]
     fn a_cast_to_a_type_a_user_casts_to_keeps_nullability_from_any_other_source() {
         use crate::resolution::{Overloads, Shared};
         use serde_json::{json, Value};
@@ -5633,6 +5901,59 @@ mod tests {
         assert!(!first(&pg("SELECT sum(views) AS total FROM posts")).non_null);
         assert!(!resolve(pg("SELECT sum(views) AS total FROM posts GROUP BY ROLLUP (user_id)").head[0].as_ref().unwrap(), Some(&views)).non_null);
         assert!(!resolve(lite("SELECT sum(views) AS total FROM posts GROUP BY user_id").head[0].as_ref().unwrap(), Some(&views)).non_null);
+    }
+
+    #[test]
+    fn a_range_offset_holds_the_current_row_only_where_it_cannot_pass_it() {
+        let holds = |frame: &str| first(&pg(&format!("SELECT first_value(1) OVER (ORDER BY d {frame}) FROM t"))).non_null;
+        for frame in [
+            "",
+            "ROWS BETWEEN $1 PRECEDING AND $2 FOLLOWING",
+            "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN 1 PRECEDING AND 2.5 FOLLOWING",
+            "RANGE BETWEEN 'infinity' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN $1::numeric PRECEDING AND CAST($2 AS double precision) FOLLOWING",
+            "RANGE BETWEEN INTERVAL '1 month 2 days' PRECEDING AND '3 hours'::interval FOLLOWING",
+            "RANGE BETWEEN '1 day' PRECEDING AND INTERVAL '1' DAY FOLLOWING",
+            "RANGE INTERVAL 'P1M' PRECEDING",
+            "RANGE BETWEEN INTERVAL 'P1Y2M3W4DT5H6M7.5S' PRECEDING AND '@ 999999 millennia 999999.999999 weeks' FOLLOWING",
+            "RANGE BETWEEN '2 Days 3 HRS' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CAST('1.5' AS interval) PRECEDING AND CURRENT ROW",
+        ] {
+            assert!(holds(frame), "{frame}");
+        }
+        // A month taken from March 1 and 29 days added back is March 2: an interval with a
+        // negative field can carry either bound past the row, and a parameter or an expression
+        // may be such an interval.
+        for frame in [
+            "RANGE BETWEEN INTERVAL '1 month -29 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CURRENT ROW AND '1 month -29 days'::interval FOLLOWING",
+            "RANGE BETWEEN '-29 days 1 month' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '29 days 1 month AGO' FOLLOWING",
+            "RANGE BETWEEN $1 PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CURRENT ROW AND $1::interval FOLLOWING",
+            "RANGE BETWEEN make_interval(months => 1, days => -29) PRECEDING AND CURRENT ROW",
+            "RANGE INTERVAL '1 month -29 days' PRECEDING",
+            "RANGE BETWEEN INTERVAL '1 month \\05529 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL '1 month 613566752 weeks 3 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL '4294967 millennia 3551 months 30 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL 'P1M61356675.2e1W3D' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL 'P1M613566.2e3W3D' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN 'one month'::frame_step PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day'::public.interval PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day'::\"interval\" PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN 'one month'::int4 PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day 1:00' PRECEDING AND CURRENT ROW",
+        ] {
+            assert!(!holds(frame), "{frame}");
+        }
+        // A parameter the describe types a number reaches the row; one it types an interval may not.
+        let typed = |param: u32| first(&plan("SELECT first_value(1) OVER (ORDER BY d RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM t", Dialect::Postgres, &Trust { param_types: vec![param], ..Trust::default() })).non_null;
+        assert!(typed(oid::INT4) && typed(oid::NUMERIC) && typed(oid::FLOAT8));
+        assert!(!typed(oid::INTERVAL));
+        // A named window lends its frame, offsets included.
+        assert!(!first(&pg("SELECT sum(1) OVER w FROM t WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL '1 month -29 days' PRECEDING AND CURRENT ROW)")).non_null);
+        assert!(first(&pg("SELECT sum(1) OVER w FROM t WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW)")).non_null);
     }
 
     #[test]

@@ -1,0 +1,3 @@
+-- Every built-in overload over the geometric types of the operators the inference rules read as total. One is not: a sum of two paths is NULL where either path is closed, so it stays nullable, and so does a sum whose operands may be paths, while arithmetic over numbers keeps its non-null type.
+create table shapes (id int primary key, pt point not null, ls lseg not null, ln line not null, bx box not null, pa path not null, pg polygon not null, ci circle not null, n bigint not null);
+insert into shapes values (1, '(1,2)', '[(0,0),(1,1)]', '{1,-1,0}', '(1,1),(0,0)', '((0,0),(1,1),(1,0))', '((0,0),(1,1),(1,0))', '<(0,0),1>', 7);

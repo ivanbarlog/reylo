@@ -6,8 +6,8 @@
 //!
 //! It holds the server's settings that change how a statement reads; the columns with their full
 //! types and defaults, indexes, views and what each reads, routines with their arguments,
-//! triggers, foreign keys and constraints, each CHECK with its expression and whether it is
-//! enforced, which a JSON column is typed by; and the session's account's privileges, which the
+//! triggers, foreign keys, partitions and constraints, each CHECK with its expression and
+//! whether it is enforced, which a JSON column is typed by; and the session's account's privileges, which the
 //! server checks a statement against and the errors a write may raise read
 //! (`errors::ERRORS_QUERY`). A statement may read a table, a view or a function of any
 //! database on the server (`other.t`, `other.f()`), so each database's are in it but the server's
@@ -79,6 +79,9 @@ fn query() -> String {
         format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
         format!("select {} from information_schema.table_constraints where {}", line("k", &[&within("table_schema"), "table_name", "constraint_name", "constraint_type", "enforced"]), own("table_schema")),
         format!("select {} from information_schema.check_constraints where {}", line("h", &[&within("constraint_schema"), "constraint_name", "sha2(check_clause, 256)"]), own("constraint_schema")),
+        // Each partition, by the method and expression a row is routed by and the values it takes,
+        // which say whether a NULL key reaches any.
+        format!("select {} from information_schema.partitions where {} and partition_name is not null", line("p", &[&within("table_schema"), "table_name", "partition_name", "coalesce(subpartition_name, '')", "partition_method", "coalesce(partition_expression, '')", "coalesce(partition_description, '')"]), own("table_schema")),
         // The session's account's privileges, its own and its roles', which the server checks a
         // statement against when it prepares it, and without TRIGGER on a written table hides the
         // table's triggers.

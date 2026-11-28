@@ -1,0 +1,1 @@
+select bx << bx as boxes_left, ci << ci as circles_left, pt << pt as points_left, pg << pg as polygons_left, bx >> bx as boxes_right, ci >> ci as circles_right, pt >> pt as points_right, pg >> pg as polygons_right, bx && bx as boxes_overlap, ci && ci as circles_overlap, pg && pg as polygons_overlap, pt ?| pt as vertical from shapes

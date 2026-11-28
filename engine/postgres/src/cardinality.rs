@@ -2571,32 +2571,27 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
 
 /// The keys of a set operation's rows. Without ALL every operator returns distinct rows, so the
 /// whole row is a key, where each column passes one table column through on both sides and the
-/// two are of one type, whose equality the row's columns then compare under. INTERSECT returns only
-/// rows of its left side, and EXCEPT a subset of them, with ALL or without, so those keep its keys.
-/// UNION ALL has none.
+/// two are of one type ([`passed_through`]): the rows are distinct under the operation's collation,
+/// and so under any as strict. INTERSECT returns only rows of its left side, and EXCEPT a subset of
+/// them, with ALL or without, so those keep its keys, where each of their columns is its left
+/// side's column unchanged ([`unchanged`]). UNION ALL has none.
 fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
     use protobuf::SetOperation as Op;
     let mut keys = Vec::new();
+    let names = output_names(left);
     if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-        let names = output_names(left).unwrap_or_default();
-        let unconverted = |p: &Part| names.iter().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unconverted(left, right, at, dialect, trust, catalog));
-        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(unconverted)));
+        let kept = |p: &Part| names.iter().flatten().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unchanged(left, right, at, dialect, trust, catalog));
+        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(kept)));
     }
     if !s.all {
         let whole = || -> Option<Key> {
-            let (names, others) = (output_names(left)?, output_names(right)?);
-            if names.len() != others.len() {
-                return None;
-            }
             names
+                .as_ref()?
                 .iter()
-                .zip(&others)
-                .map(|(name, other)| {
-                    let (name, other) = (name.as_deref()?, other.as_deref()?);
-                    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
-                    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
-                    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
-                    (ty(&relation, &column).is_some() && ty(&relation, &column) == ty(&other_relation, &other_column)).then(|| Part { name: name.to_string(), relation, column })
+                .enumerate()
+                .map(|(at, name)| {
+                    let ((relation, column), _) = passed_through(left, right, at, dialect, trust, catalog)?;
+                    Some(Part { name: name.clone()?, relation, column })
                 })
                 .collect()
         };
@@ -2605,16 +2600,33 @@ fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dial
     keys
 }
 
-/// Whether output column `at` of a set operation is its left side's column unconverted: each side
-/// passes one table column through, both of one type. Otherwise the operation may convert the left
-/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), and
-/// the left side's keys hold no more.
-fn unconverted(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
-    let (Some(names), Some(others)) = (output_names(left), output_names(right)) else { return false };
-    let (Some(Some(name)), Some(Some(other))) = (names.get(at), others.get(at)) else { return false };
-    let ty = |s: &SelectStmt, name: &str| output_base(s, name, dialect, trust, catalog).and_then(|(r, c)| catalog.column_types.get(&r).and_then(|t| t.get(&c)).copied());
-    let left_type = ty(left, name);
-    names.len() == others.len() && left_type.is_some() && left_type == ty(right, other)
+/// The table columns behind output column `at` of a set operation, the left side's and the right
+/// side's, where each side passes one table column through, both of one type.
+fn passed_through(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<((String, String), (String, String))> {
+    let (names, others) = (output_names(left)?, output_names(right)?);
+    if names.len() != others.len() {
+        return None;
+    }
+    let (name, other) = (names.get(at)?.as_deref()?, others.get(at)?.as_deref()?);
+    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
+    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
+    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
+    let left_type = ty(&relation, &column);
+    (left_type.is_some() && left_type == ty(&other_relation, &other_column)).then_some(((relation, column), (other_relation, other_column)))
+}
+
+/// Whether output column `at` of a set operation is its left side's column unchanged: both sides
+/// pass a column of one type through ([`passed_through`]), and the right side's brings no
+/// nondeterministic collation the left side's lacks. Otherwise the operation may convert the left
+/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), or
+/// compare them under the right side's collation, which an implicit one takes over the default and
+/// under which two of them may be equal ('a' and 'A' under a case-insensitive one), and the left
+/// side's keys hold no more.
+fn unchanged(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
+    passed_through(left, right, at, dialect, trust, catalog).is_some_and(|((relation, column), (other_relation, other_column))| {
+        let deterministic = |r: &str, c: &str| relation_column_is_deterministic(catalog, r, c);
+        deterministic(&other_relation, &other_column) || !deterministic(&relation, &column)
+    })
 }
 
 /// The result keys of one rewritten SELECT: each set of output columns, by name, no two of its rows
@@ -2675,11 +2687,11 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
         if !s.all {
             keys.push(whole);
         }
-        // A set operation's columns are its left side's, by position and by name, where neither
-        // side's values are converted to a common type.
+        // A set operation's columns are its left side's, by position and by name, where each is
+        // the left side's column unchanged ([`unchanged`]).
         if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
             let scoped = catalog.scoped(s.with_clause.as_ref(), None);
-            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unconverted(left, right, at, Dialect::Postgres, trust, &scoped)));
+            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unchanged(left, right, at, Dialect::Postgres, trust, &scoped)));
             keys.extend(kept.collect::<Vec<_>>());
         }
         return keys;
@@ -2753,22 +2765,17 @@ fn named_entry<'a>(s: &'a SelectStmt, name: &str) -> Named<'a> {
     for t in &s.target_list {
         let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Named::Unknown };
         let Some(value) = r.val.as_deref() else { return Named::Unknown };
-        if expands(value) {
-            if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) {
-                return Named::Unknown;
-            }
-            continue;
-        }
-        let own = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        match own {
-            Some(own) if own == name => {
+        match entry_name(r) {
+            EntryName::Expands if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) => return Named::Unknown,
+            EntryName::Expands => {}
+            EntryName::Named(own) if own == name => {
                 if !matches!(found, Named::None) {
                     return Named::Unknown;
                 }
                 found = Named::One(r);
             }
-            Some(_) => {}
-            None => return Named::Unknown,
+            EntryName::Named(_) => {}
+            EntryName::Unread => return Named::Unknown,
         }
     }
     found
@@ -2816,6 +2823,27 @@ fn expands(node: &protobuf::Node) -> bool {
         Some(NodeEnum::ColumnRef(c)) => last_is_star(&c.fields),
         Some(NodeEnum::AIndirection(i)) => last_is_star(&i.indirection),
         _ => false,
+    }
+}
+
+/// The name an entry of a select list gives its output column, as Postgres names it.
+enum EntryName {
+    /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
+    /// ignored (`t.* as x`).
+    Expands,
+    /// An alias, or the name Postgres gives an entry without one ([`implicit_name`]).
+    Named(String),
+    /// An expression whose name the engine does not read, which may be any.
+    Unread,
+}
+
+/// The name entry `r` of a select list gives its output column ([`EntryName`]).
+fn entry_name(r: &protobuf::ResTarget) -> EntryName {
+    match r.val.as_deref() {
+        Some(value) if expands(value) => EntryName::Expands,
+        _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
+        Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
+        None => EntryName::Unread,
     }
 }
 
@@ -3321,7 +3349,7 @@ pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<
 
 /// The names of a SELECT's output columns by position: an alias, or a column's own name, and
 /// `None` for an entry the engine does not name. `None` for the whole where the list holds `*`,
-/// whose width the statement does not say. A set operation's are its first arm's.
+/// `t.*` or `(composite).*`, whose width the statement does not say. A set operation's are its first arm's.
 fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
     if let Some(left) = s.larg.as_deref() {
         return output_names(left);
@@ -3330,12 +3358,10 @@ fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
         .iter()
         .map(|t| {
             let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Some(None) };
-            if !r.name.is_empty() {
-                return Some(Some(r.name.clone()));
-            }
-            match r.val.as_deref().and_then(|v| v.node.as_ref()) {
-                Some(NodeEnum::ColumnRef(c)) if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                Some(NodeEnum::ColumnRef(c)) => Some(c.fields.iter().filter_map(field_name).last().map(String::from)),
+            let column = matches!(r.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
+            match entry_name(r) {
+                EntryName::Expands => None,
+                EntryName::Named(name) if column || !r.name.is_empty() => Some(Some(name)),
                 _ => Some(None),
             }
         })
@@ -3422,19 +3448,19 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> boo
     s.target_list.iter().any(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return false };
         let Some(value) = r.val.as_deref() else { return false };
-        if let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() {
-            if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
+        match (entry_name(r), value.node.as_ref()) {
+            (EntryName::Expands, Some(NodeEnum::ColumnRef(c))) => {
                 // `*` over one item, or `q.*`, keeps that item's column of the name.
                 let i = match c.fields.len() {
                     1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
                     2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
                     _ => None,
                 };
-                return i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog));
+                i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog))
             }
+            (EntryName::Named(out), _) => out == name && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog)),
+            _ => false,
         }
-        let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        out.as_deref() == Some(name) && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog))
     })
 }
 
@@ -3443,7 +3469,9 @@ fn relation_column_is_deterministic(catalog: &Catalog, relation: &str, column: &
     catalog.column_types.get(relation).is_some_and(|types| types.contains_key(column)) && !catalog.nondeterministic.get(relation).is_some_and(|n| n.contains(column))
 }
 
-/// The table column behind output column `name` of a SELECT, passed through unchanged.
+/// The table column behind output column `name` of a SELECT, passed through unchanged. A name two
+/// entries of the select list may give is refused, as a reader of it gets one of them and which is
+/// not certain: `select p.code, m.c as code` has a `code` under each side's collation.
 fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<(String, String)> {
     if s.larg.is_some() || s.rarg.is_some() || !s.values_lists.is_empty() {
         return None;
@@ -3452,22 +3480,38 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
     if from.refused.is_some() {
         return None;
     }
-    s.target_list.iter().find_map(|target| {
-        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return None };
-        let Some(NodeEnum::ColumnRef(c)) = r.val.as_deref().and_then(|v| v.node.as_ref()) else { return None };
-        if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            // `*` over one item, or `q.*`, keeps that item's column of the name.
-            let i = match c.fields.len() {
-                1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => 0,
-                2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name))?,
-                _ => return None,
-            };
-            return from.base(i, name, dialect, trust, catalog);
+    // Each entry that may give the name, with the table column it passes through, if one.
+    let mut giving = s.target_list.iter().filter_map(|target| {
+        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return Some(None) };
+        let column = match r.val.as_deref().and_then(|v| v.node.as_ref()) {
+            Some(NodeEnum::ColumnRef(c)) => Some(c),
+            _ => None,
+        };
+        match (entry_name(r), column) {
+            (EntryName::Named(out), Some(c)) if out == name => Some(from.place_column(c, catalog).and_then(|(i, column)| from.base(i, &column, dialect, trust, catalog))),
+            (EntryName::Named(out), _) if out == name => Some(None),
+            (EntryName::Named(_), _) => None,
+            // `(composite).*`, and an expression the engine does not name, may give any name.
+            (EntryName::Unread, _) | (EntryName::Expands, None) => Some(None),
+            (EntryName::Expands, Some(c)) => {
+                // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
+                let i = match c.fields.len() {
+                    1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                    2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
+                    _ => None,
+                };
+                match i {
+                    Some(i) if from.columns_known(i, catalog) && !from.has_column(i, name, catalog) => None,
+                    Some(i) => Some(from.base(i, name, dialect, trust, catalog)),
+                    None => Some(None),
+                }
+            }
         }
-        let (i, column) = from.place_column(c, catalog)?;
-        let out = if r.name.is_empty() { column.as_str() } else { r.name.as_str() };
-        (out == name).then(|| from.base(i, &column, dialect, trust, catalog)).flatten()
-    })
+    });
+    match (giving.next(), giving.next()) {
+        (Some(base), None) => base,
+        _ => None,
+    }
 }
 
 fn not_key_shaped(s: &SelectStmt) -> Option<&'static str> {
@@ -4753,6 +4797,47 @@ mod tests {
         c.nondeterministic.clear();
         c.deterministic_only = true;
         assert_eq!(at("select id from ck_u where code = my_value()", &c), Ok(()));
+    }
+
+    #[test]
+    fn a_set_operation_keeps_no_key_its_right_side_compares_under_a_nondeterministic_collation() {
+        let mut c = catalog();
+        c.unique_keys.insert("ck_u".into(), vec![vec!["code".into()], vec!["id".into()]]);
+        c.unique_keys.insert("ck_t".into(), vec![vec!["id".into()], vec!["ci".into()]]);
+        let columns = |cols: &[(&str, u32)]| cols.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        c.column_types.insert("ck_u".into(), columns(&[("id", oid::INT4), ("code", oid::TEXT)]));
+        c.column_types.insert("ck_t".into(), columns(&[("id", oid::INT4), ("ci", oid::TEXT), ("plain", oid::TEXT)]));
+        c.nondeterministic.insert("ck_t".into(), ["ci".to_string()].into_iter().collect());
+        c.functions.insert("upper".to_string());
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        // The right side's case-insensitive collation is the operation's, so 'a' and 'A', two keys
+        // of `code`, both come through and both equal 'a'.
+        for sql in [
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u intersect all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select s.ci from (select t.ci from ck_t t) s) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q join ck_u u on u.code = q.code where u.id = 1",
+            // The right side's second `ci` compares under the collation; its first does not.
+            "select q.code from (select upper(u.code) as c, u.code from ck_u u except all select t.plain as ci, t.ci from ck_t t) q where q.code = 'a'",
+            // `(composite).*` gives columns the statement does not name, and shifts those after it.
+            "select q.code from (select u.id, u.code, (row('x', 'y')::plain_pair).* from ck_u u except all select (row(1, 'a')::ci_pair).*, t.plain, t.plain as tail from ck_t t) q where q.code = 'a'",
+            // A column list renames the second `code` alone, which a lookup by name would read as the first.
+            "select q.code from (select u.code from ck_u u except all select s.chosen from (select t.plain as code, t.ci as code from ck_t t) s (plain, chosen)) q where q.code = 'a'",
+        ] {
+            refused(at(sql), "", sql);
+        }
+        for sql in [
+            // Without ALL the rows are distinct under the right side's collation, and so bytewise.
+            "select q.code from (select u.code from ck_u u except select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select t.plain from ck_t t) q where q.code = 'a'",
+            // A key under the collation itself holds under it, beside a side under the default.
+            "select q.ci from (select t.ci from ck_t t except all select u.code from ck_u u) q where q.ci = 'a'",
+        ] {
+            assert_eq!(at(sql), Ok(()), "{sql}");
+        }
+        let key_of = |sql: &str| result_keys(sql, &Trust::default(), &c, &[("code".to_string(), false)], &[true]);
+        assert_eq!(key_of("select u.code from ck_u u except all select t.ci from ck_t t"), Vec::<Vec<String>>::new());
+        assert_eq!(key_of("select u.code from ck_u u except all select t.plain from ck_t t"), vec![vec!["code".to_string()]]);
     }
 
     fn at_most(sql: &str) -> Result<(), String> {

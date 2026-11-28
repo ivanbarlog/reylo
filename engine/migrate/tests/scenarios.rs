@@ -543,6 +543,7 @@ for_each_dialect!(
     files_that_cannot_run_atomically_are_refused,
     a_lone_statement_cut_off_that_landed,
     a_lone_statement_cut_off_that_did_not_land,
+    an_unnamed_index_cut_off_drops_only_its_own,
     a_lone_statement_cut_off_with_no_fingerprint_to_compare,
     a_shadow_left_by_a_killed_run_is_swept,
     a_rebuilt_table_does_not_cascade,
@@ -2472,7 +2473,24 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
     }
     db.close().await;
     p.output();
-    if landed {
+    if p.d == Dialect::Mysql {
+        // MySQL commits the statement before its row is finished, and a statement may leave nothing in
+        // the schema to say it ran: deploy and the dry run refuse, running nothing, and history push
+        // settles it from the schema where it can.
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_index\.sql\n[\s\S]*  If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first:\n    reylo run --url <url> --file \S*20261027110000_index\.sql\n  Then settle it from the schema, running nothing:\n    reylo migrate history push --url <url>");
+        assert_eq!(p.dry_run().await, 1);
+        assert_has!(p.output(), r"A deploy was cut off while it ran 20261027110000_index\.sql");
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        if landed {
+            assert_has!(&out, r"\+ 20261027110000_index\.sql +recorded");
+        } else {
+            assert_has!(&out, r"20261027110000_index\.sql +taken out of the history");
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert_has!(p.output(), r"✓ 20261027110000_index\.sql +applied");
+        }
+    } else if landed {
         // Its change is in place, so this database isn't as Reylo's last finished run left it: deploy
         // refuses, a dry run says what happened, and history push records it.
         assert_eq!(p.migrate().await, 1);
@@ -2500,6 +2518,40 @@ async fn a_lone_statement_cut_off_that_did_not_land(p: P) {
     a_lone_statement_cut_off(p, false).await
 }
 
+/// A cut-off `create index concurrently` with no name is tied to the invalid index the server named
+/// for it, on its columns, never to another invalid index on its table, even one named the same way,
+/// which deploy leaves in place and refuses to run past.
+async fn an_unnamed_index_cut_off_drops_only_its_own(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    let int = p.t.int;
+    let lone = "create unique index concurrently on a (id)";
+    p.schema(&format!("create table a (id {int}, n {int});"));
+    p.file("20261027100000_a.sql", &format!("create table a (id {int}, n {int});"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110000_index.sql", &format!("{lone};"));
+    p.schema(&format!("create table a (id {int}, n {int}); create unique index on a (id);"));
+    let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+    db.exec("insert into a values (1, 1), (1, 1)").await.unwrap();
+    db.exec_with(&format!("insert into __reylo_migrations (name, sql, applied_at) values ({}, {}, null)", db.param(1), db.param(2)), &["20261027110000_index.sql", &format!("{lone};")]).await.unwrap();
+    // The build fails on the duplicates and leaves a_id_idx invalid; another build, run by hand,
+    // left a_n_idx invalid beside it.
+    assert!(db.exec(lone).await.is_err());
+    assert!(db.exec("create unique index concurrently on a (n)").await.is_err());
+    db.exec("delete from a").await.unwrap();
+    db.close().await;
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), "was changed outside its migrations");
+    assert_eq!(p.rows("select relname from pg_class where relname in ('a_id_idx', 'a_n_idx') order by relname").await.iter().map(|r| r.text("relname").to_string()).collect::<Vec<_>>(), ["a_id_idx", "a_n_idx"]);
+    // With the other one gone, deploy drops the build's own and runs it again.
+    p.exec("drop index a_n_idx").await;
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"Dropped public\.a_id_idx, which 20261027110000_index\.sql left invalid");
+    assert_eq!(p.rows("select 1 from pg_index where indexrelid = 'a_id_idx'::regclass and indisvalid").await.len(), 1);
+}
+
 async fn a_lone_statement_cut_off_with_no_fingerprint_to_compare(mut p: P) {
     if p.d == Dialect::Sqlite {
         return;
@@ -2518,6 +2570,16 @@ async fn a_lone_statement_cut_off_with_no_fingerprint_to_compare(mut p: P) {
     db.exec("update __reylo_migrations set fingerprint = null").await.unwrap();
     db.close().await;
     p.output();
+    if p.d == Dialect::Mysql {
+        // A MySQL deploy refuses before it runs anything, fingerprint or none.
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_index\.sql");
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"\+ 20261027110000_index\.sql +recorded");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+        return;
+    }
     // Run again, it fails where it landed, and says how to find out.
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), r"✗ 20261027110000_index\.sql  failed\n[\s\S]*A run before this one was cut off here, so its change may be in place\.\n  See whether it is:\n    reylo migrate deploy --dry-run\n  Record it if it is, running nothing:\n    reylo migrate history push");
@@ -2527,6 +2589,153 @@ async fn a_lone_statement_cut_off_with_no_fingerprint_to_compare(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), "Up to date");
+}
+
+/// A truncate leaves MySQL's schema as it was, so after a deploy cut off with its row marked started
+/// nothing says whether it ran, and running it again would empty what the app wrote since: deploy,
+/// the dry run and status refuse to guess, and history push records it as run, leaving the
+/// migration after it, which refills the table, for the deploy to run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_truncate_cut_off_is_never_run_again_by_itself() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110000_empty.sql", "truncate table t;");
+    p.file("20261027120000_seed.sql", "insert into t values (1);");
+    // The cut: the row marked started, whether or not the truncate ran, then rows the app wrote since.
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.exec("insert into t values (10), (11)").await;
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_empty\.sql");
+    assert_eq!(p.rows("select id from t").await.len(), 2, "nothing ran");
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"A deploy was cut off while it ran 20261027110000_empty\.sql");
+    assert_eq!(p.status().await, 1);
+    assert_has!(p.output(), r"20261027110000_empty\.sql +cut off before it finished\n +See how to settle it:\n +reylo migrate deploy --dry-run");
+    assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"\+ 20261027110000_empty\.sql +recorded: [^\n]*may not have run here");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"✓ 20261027120000_seed\.sql +applied");
+    assert_eq!(p.rows("select id from t").await.len(), 3);
+}
+
+/// A cut-off run's file edited since: its row is matched by the text that started, which the
+/// refusal gives back, since history push would take a row of other text out, for deploy to run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_cut_off_run_whose_file_was_edited_gives_its_text_back() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110000_empty.sql", "delete from t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"No file reads as it did when it started\. Write this back to \S*20261027110000_empty\.sql first:\n    truncate table t;");
+    // History push keeps the row, the only record that the truncate may have run.
+    assert_eq!(p.history_push().await, 1);
+    assert_has!(p.output(), r"No file reads as it did when it started");
+    assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
+}
+
+/// A cut-off run's file that the lock doesn't list yet: history push records only what the lock
+/// lists, so it keeps the run's row rather than take it out for a later deploy to run again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_cut_off_run_the_lock_doesnt_list_is_kept() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.strict = true;
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.run(async |o, log| reylo_migrate::lock_from_history(o, log).await).await, 0, "{}", p.peek());
+    p.file("20261027110000_empty.sql", "truncate table t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.output();
+    assert_eq!(p.history_push().await, 1);
+    assert_has!(p.output(), r"✗ The lock doesn't list 20261027110000_empty\.sql, which a deploy cut off here started");
+    assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
+}
+
+/// A cut-off run's file renamed to a draft that reads as a migration the lock lists and this database
+/// ran: neither is taken for it, so history push keeps its row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_cut_off_run_reading_as_a_migration_already_run_is_kept() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.strict = true;
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    p.file("20261027100001_wipe.sql", "truncate table t;");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.run(async |o, log| reylo_migrate::lock_from_history(o, log).await).await, 0, "{}", p.peek());
+    p.file("20261027120000_reset.sql", "truncate table t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.output();
+    assert_eq!(p.history_push().await, 1);
+    assert_has!(p.output(), r"No file reads as it did when it started");
+    assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
+    assert_eq!(p.migrate().await, 1);
+}
+
+/// A cut-off run's file renamed into two that read the same: neither is taken for it, and history
+/// push keeps its row until its text is back under its name.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_cut_off_run_matching_two_renamed_files_is_kept() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110001_reset.sql", "truncate table t;");
+    p.file("20261027110002_reset_again.sql", "truncate table t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"No file reads as it did when it started\. Write this back to \S*20261027110000_empty\.sql first:");
+    assert_eq!(p.history_push().await, 1);
+    assert_eq!(p.history().await, ["20261027100000_t.sql"]);
+}
+
+/// A cut-off run's file renamed since: history push matches the started row by its text, and records
+/// the migration under its new name, so nothing runs it again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_cut_off_run_whose_file_was_renamed_is_recorded_under_the_new_name() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110001_reset.sql", "truncate table t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    p.exec("insert into t values (10)").await;
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    let out = p.output();
+    assert_has!(&out, r"reylo run --url <url> --file \S*20261027110001_reset\.sql");
+    assert!(!out.contains("No file reads"), "{out}");
+    assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"\+ 20261027110001_reset\.sql +recorded");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), "Up to date");
+    assert_eq!(p.rows("select id from t").await.len(), 1);
+}
+
+/// A row marked started while another session holds the migration lock may be a deploy's still
+/// running: status and the dry run say so, and offer no hand run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_run_another_session_holds_is_not_called_cut_off() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id bigint primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110000_empty.sql", "truncate table t;");
+    p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
+    let mut held = Db::connect(&p.url, &p.dir).await.unwrap();
+    held.rows("select get_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)), 0)").await.unwrap();
+    p.output();
+    assert_eq!(p.status().await, 1);
+    let out = p.output();
+    assert_has!(&out, r"20261027110000_empty\.sql +started, while another run holds this database");
+    assert!(!out.contains("reylo run"), "{out}");
+    assert_eq!(p.dry_run().await, 1);
+    let out = p.output();
+    assert_has!(&out, r"✗ Another run of reylo migrate holds this database\n  It may be a deploy running 20261027110000_empty\.sql now");
+    assert!(!out.contains("reylo run"), "{out}");
+    held.close().await;
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_empty\.sql");
 }
 
 async fn a_shadow_left_by_a_killed_run_is_swept(mut p: P) {
@@ -4916,6 +5125,61 @@ async fn a_dry_run_checks_composite_keys_and_waits_on_a_parent_filled_first() {
         assert_has!(&out, r"_holders_code\.sql\n(      ! [^\n]*\n)*      ! It holds rows to holders_code, which can't be checked here: a pending migration adds a column it references\n");
         assert_has!(&out, r"_members_team\.sql\n(      ! [^\n]*\n)*      ! It holds rows to members_team, which can't be checked here: \d+_team_9\.sql changes those rows first; 1 row breaks it as they stand\n");
     }
+}
+
+/// On MySQL: a foreign key added back after its columns move to another collation compares the
+/// target's values under the new one, and so does a unique key whose column does, so the dry run
+/// reads them so: a row that met its parent only under the old collation fails it, in the migration
+/// that adds the key back alone, as do values that repeat only under the new one, and once none does,
+/// neither key says anything. A change of character set, or of a generated column's expression,
+/// changes the values, which no read can follow: that key can't be checked.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_reads_a_mysql_key_under_its_columns_new_collation() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    // MySQL commits each DDL statement on its own, so each migration holds one.
+    p.file("20261128100000_p.sql", "create table p (code varchar(10) not null, primary key (code));");
+    p.file("20261128100001_c.sql", "create table c (id int primary key, code varchar(10), constraint c_code foreign key (code) references p (code));");
+    p.file("20261128100002_tags.sql", "create table tags (name varchar(10) collate utf8mb4_bin, unique key tags_name (name));");
+    p.file("20261128100003_names.sql", "create table names (n varchar(10) collate utf8mb4_bin, unique key names_n (n));");
+    p.file("20261128100004_gens.sql", "create table gens (id int primary key, raw varchar(10), g varchar(20) collate utf8mb4_bin generated always as (raw) stored, unique key gens_g (g));");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into p values ('a'), ('b'); insert into c values (10, 'A'), (11, 'b'); insert into tags values ('a'), ('A'); insert into names values ('a😀'), ('b😀'); insert into gens (id, raw) values (1, 'a'), (2, 'A')").await;
+    p.file("20261128110000_bin.sql", "alter table c drop foreign key c_code;");
+    p.file("20261128110001_bin_2.sql", "alter table c modify column code varchar(10) collate utf8mb4_bin;");
+    p.file("20261128110002_bin_3.sql", "alter table p modify column code varchar(10) collate utf8mb4_bin not null;");
+    p.file("20261128110003_bin_4.sql", "alter table c add constraint c_code foreign key (code) references p (code);");
+    p.file("20261128110004_tags_ci.sql", "alter table tags modify column name varchar(10) collate utf8mb4_0900_ai_ci;");
+    p.file("20261128110005_names_latin1.sql", "alter table names modify column n varchar(10) collate latin1_bin;");
+    p.file("20261128110006_gens_ci.sql", "alter table gens modify column g varchar(20) collate utf8mb4_0900_ai_ci generated always as (concat(raw, id)) stored;");
+    p.schema("create table p (code varchar(10) collate utf8mb4_bin not null, primary key (code));\ncreate table c (id int primary key, code varchar(10) collate utf8mb4_bin, constraint c_code foreign key (code) references p (code));\ncreate table tags (name varchar(10) collate utf8mb4_0900_ai_ci, unique key tags_name (name));\ncreate table names (n varchar(10) collate latin1_bin, unique key names_n (n));\ncreate table gens (id int primary key, raw varchar(10), g varchar(20) collate utf8mb4_0900_ai_ci generated always as (concat(raw, id)) stored, unique key gens_g (g));\n");
+    p.output();
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"_bin_4\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks c_code under its columns' new collation\n");
+    assert_has!(&out, r"_tags_ci\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 value repeats in tags_name under its columns' new collation\n");
+    assert_eq!(out.matches("breaks c_code").count(), 1, "the key is read where it is added back alone: {out}");
+    assert_has!(&out, r"_names_latin1\.sql\n(      ! [^\n]*\n)*      ! It holds rows to names_n, which can't be checked here: it converts their values\n");
+    assert_has!(&out, r"_gens_ci\.sql\n(      ! [^\n]*\n)*      ! It holds rows to gens_g, which can't be checked here: it converts their values\n");
+    p.exec("update c set code = 'a' where id = 10; delete from tags where name = 'A'").await;
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let out = p.output();
+    assert!(!out.contains("c_code") && !out.contains("tags_name"), "every row meets both keys under their new collation: {out}");
+}
+
+/// On MySQL: a foreign key dropped and added again in one file, under `lock tables`, around its
+/// columns' new collation, is read under the new one, as one in files of their own is.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_reads_a_mysql_key_added_back_under_a_lock() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261128100000_p.sql", "create table p (code varchar(10) not null, primary key (code));");
+    p.file("20261128100001_c.sql", "create table c (id int primary key, code varchar(10), constraint c_code foreign key (code) references p (code));");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into p values ('a'); insert into c values (10, 'A')").await;
+    p.file("20261128110000_bin.sql", "lock tables c write, p write;\nalter table c drop foreign key c_code;\nalter table c modify column code varchar(10) collate utf8mb4_bin;\nalter table p modify column code varchar(10) collate utf8mb4_bin not null;\nalter table c add constraint c_code foreign key (code) references p (code);\nunlock tables;\n");
+    p.schema("create table p (code varchar(10) collate utf8mb4_bin not null, primary key (code));\ncreate table c (id int primary key, code varchar(10) collate utf8mb4_bin, constraint c_code foreign key (code) references p (code));\n");
+    p.output();
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_has!(&p.output(), r"_bin\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks c_code under its columns' new collation\n");
 }
 
 /// On Postgres: a check whose function writes is read in a read-only transaction, which refuses the
@@ -10137,7 +10401,8 @@ async fn a_first_deploys_sqlite_file_is_left_to_the_command(mut p: P) {
 /// A cut-off run whose change landed, on a database with no fingerprint to hold it to, which the
 /// deploy after the build runs again: the build runs where that succeeds, and not where it fails.
 async fn a_landed_run_the_deploy_retries(mut p: P, idempotent: bool) {
-    if p.d == Dialect::Sqlite || (idempotent && p.d != Dialect::Postgres) {
+    // A MySQL run cut off is never retried: a_lone_statement_cut_off holds its refusal.
+    if p.d != Dialect::Postgres {
         return;
     }
     let int = p.t.int;

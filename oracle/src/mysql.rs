@@ -1168,10 +1168,11 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
     Ok(report(statements, &tallies, timeout_ms, problems, notes))
 }
 
-/// Whether a server error is a NOT NULL column's refusal of NULL (1048, "Column … cannot be null")
-/// or a CHECK's (3819), which a NULL bound to a parameter may cause.
+/// Whether a server error is a NOT NULL column's refusal of NULL (1048, "Column … cannot be null"),
+/// a CHECK's (3819), or a LIST partitioning's that lists no NULL (1526, "Table has no partition for
+/// value NULL"), which a NULL bound to a parameter may cause.
 fn refuses_null(code: u16) -> bool {
-    code == 1048 || code == 3819
+    code == 1048 || code == 3819 || code == 1526
 }
 
 /// A SELECT with SQL_BUFFER_RESULT, which has the server put the result in a temporary table and

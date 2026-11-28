@@ -5,11 +5,11 @@
 //! so a deferrable unique constraint lets the duplicates it would refuse at commit stand while the
 //! statements run. Each column has a pool of edge values for its type: NULL, case variants of one
 //! string, an empty and an unbounded range, `'infinity'`, `NaN`, an array with a NULL element, an
-//! IPv6 address and a /0 network; a literal the column's type refuses is dropped from its pool,
-//! and a column left with NULL alone is named in a note. Each table gets a base row of the
-//! first value of every pool, then one row per value of each pool with the rest of the base row
-//! beside it, so every edge value turns up whatever the other columns demand, and a row of NULLs
-//! where the table allows it. A row that breaks a unique key gets fresh values in the key's
+//! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses
+//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets
+//! a base row of the first value of every pool, then one row per value of each pool with the rest
+//! of the base row beside it, so every edge value turns up whatever the other columns demand, and
+//! a row of NULLs where the table allows it. A row that breaks a unique key gets fresh values in the key's
 //! columns and is tried again, so the same values stand twice wherever no immediate key forbids
 //! it (a deferrable key, an inheritance parent and its child). A row the table refuses otherwise
 //! is skipped (each insert sits in its own savepoint), and the passes repeat so a row that
@@ -274,6 +274,16 @@ fn scalars(col: &Column, scenario: Scenario) -> Vec<String> {
         // An address of each family, a host inside a network (which cidr refuses), a network, and
         // the networks that hold every address.
         (_, "I", _) => &["'10.0.0.1'", "'192.168.1.5/24'", "'::1'", "'::ffff:10.0.0.1'", "'10.0.0.0/8'", "'2001:db8::/32'", "'0.0.0.0/0'", "'::/0'"],
+        // The geometric types, each with a shape that has no extent: a box, a segment and a circle
+        // of one point, a polygon of one vertex. A path is open or closed, and a sum of two paths is
+        // NULL where either is closed. A line is `{A,B,C}`, of `Ax + By + C = 0`.
+        (_, "G", "point") => &["'(1,2)'", "'(-1.5,3)'", "'(0,1)'"],
+        (_, "G", "lseg") => &["'[(0,0),(1,1)]'", "'[(1,1),(1,1)]'"],
+        (_, "G", "line") => &["'{1,-1,0}'", "'{0,1,-2}'"],
+        (_, "G", "box") => &["'(1,1),(0,0)'", "'(2,2),(2,2)'"],
+        (_, "G", "path") => &["'[(0,0),(1,1)]'", "'((0,0),(1,1),(1,0))'", "'[(2,2)]'"],
+        (_, "G", "polygon") => &["'((0,0),(1,1),(1,0))'", "'((2,2))'"],
+        (_, "G", "circle") => &["'<(0,0),1>'", "'<(1,1),0>'"],
         (_, "U", "macaddr") => &["'08:00:2b:01:02:03'", "'00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff'"],
         (_, "U", "macaddr8") => &["'08:00:2b:01:02:03:04:05'", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff:ff:ff'"],
         // No key, one key, a NULL value, and a key that needs quoting.
@@ -1031,7 +1041,9 @@ pub(crate) fn literal_contradiction(ty: &Type, text: &str) -> Option<String> {
 /// Why a value breaks what a CHECK holds it to, if it does: a number's bounds and divisor, a UUID's
 /// version, and a `like` or `ilike` pattern. A regular expression's dialect is the server's own, so it is left to
 /// the CHECK itself, which refused any row it does not match. A bound the type holds of itself, as
-/// MySQL's `YEAR`, is read the same way.
+/// MySQL's `YEAR`, is read the same way, and so is an integer's width: a value its bits and
+/// signedness can't hold is one the type was narrower than, as where a server prepares a column
+/// as a narrower type than the value it computes.
 pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     let breaks = |bounds: &reylo_engine_core::types::Bounds| -> Option<String> {
         use std::cmp::Ordering::{Equal, Greater, Less};
@@ -1060,7 +1072,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     };
     let divides = |divisor: &Option<String>| divisor.as_deref().filter(|d| !is_multiple(text, d).unwrap_or(true)).map(|d| format!("typed as a multiple of {d} holds {text}"));
     match &ty.kind {
-        Kind::Integer(i) => breaks(&i.bounds).or_else(|| divides(&i.multiple_of)),
+        Kind::Integer(i) => width_contradiction(i, text).or_else(|| breaks(&i.bounds)).or_else(|| divides(&i.multiple_of)),
         Kind::Float(f) => breaks(&f.bounds),
         Kind::Decimal(d) => breaks(&d.bounds).or_else(|| divides(&d.multiple_of)),
         // RFC 9562's text form: the version is the 13th hex digit, and the variant the 17th, from
@@ -1077,6 +1089,23 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Why an integer's text is out of what its bits and signedness hold, if it is: from 0 to
+/// 2^bits − 1 unsigned, from −2^(bits−1) to 2^(bits−1) − 1 signed. A width past 128 bits, or none,
+/// holds anything.
+fn width_contradiction(i: &reylo_engine_core::types::IntegerType, text: &str) -> Option<String> {
+    use std::cmp::Ordering::{Greater, Less};
+    if i.bits == 0 || i.bits > 128 {
+        return None;
+    }
+    let (min, max) = if i.unsigned {
+        ("0".to_string(), (u128::MAX >> (128 - i.bits)).to_string())
+    } else {
+        ((i128::MIN >> (128 - i.bits)).to_string(), (i128::MAX >> (128 - i.bits)).to_string())
+    };
+    let signed = if i.unsigned { "an unsigned" } else { "a signed" };
+    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {}-bit integer holds {text}", i.bits))
 }
 
 /// Two plain decimals in text compared exactly; `None` where either is not one, as a non-finite
@@ -1250,16 +1279,6 @@ pub(crate) fn repeated(elements: &[String]) -> Option<String> {
     elements.iter().find(|e| !seen.insert(e.as_str())).map(|e| format!("typed with distinct elements holds {e} twice"))
 }
 
-/// Whether a JSON value is or holds a number.
-fn holds_number(v: &Value) -> bool {
-    match v {
-        Value::Number(_) => true,
-        Value::Array(items) => items.iter().any(holds_number),
-        Value::Object(fields) => fields.values().any(holds_number),
-        _ => false,
-    }
-}
-
 /// The elements of a one-dimensional Postgres array as its text writes them, each as written, quotes
 /// and escapes included, so that one value is one text; an unquoted NULL is `NULL`. `None` for an
 /// array of more dimensions.
@@ -1371,13 +1390,10 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
             if flat_in_json(ty) && items.iter().any(Value::is_array) {
                 return None;
             }
-            // A number is read as a double, which can make two of them one, so an element holding
-            // one is left to the database's own DISTINCT.
-            if array.distinct {
-                if let Some(why) = repeated(&items.iter().filter(|i| !holds_number(i)).map(Value::to_string).collect::<Vec<_>>()) {
-                    return Some(format!("{why} at {at}"));
-                }
-            }
+            // `distinct` states the database's own DISTINCT, which compares the values before a
+            // document writes them: two it kept apart may be written alike (a SQL NULL and JSON's
+            // null, two rows whose fields share a name, a type's own cast to JSON), so the
+            // elements as JSON holds them are not held to it.
             for (i, item) in items.iter().enumerate() {
                 if item.is_null() && !array.element.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, item)) {
                     if !array.element.nullable {
@@ -1760,6 +1776,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         found.push(format!("{file}: column {name} {why} with ({shown})"));
                                     }
                                 }
+                                // Integer arithmetic past 64 bits, which SQLite returns as a REAL,
+                                // is a limit the docs name, held to no integer's width.
+                                Some(rusqlite::types::Value::Real(f)) if col["type"]["kind"] == "integer" && f.abs() >= 9.223372036854775808e18 => {}
                                 // A number a literal or a list of literals types, as its text.
                                 Some(value @ (rusqlite::types::Value::Integer(_) | rusqlite::types::Value::Real(_))) => {
                                     let number = match value {
@@ -2222,6 +2241,23 @@ mod tests {
 
     fn column(category: &str, base: &str) -> Column {
         Column { name: "c".into(), ty: base.into(), category: category.into(), kind: "b".into(), base: base.into(), is_array: false, delimiter: ",".into(), labels: Vec::new(), generated: false }
+    }
+
+    #[test]
+    fn an_integer_is_held_to_its_width() {
+        let integer = |ty: Value| serde_json::from_value::<Type>(ty).unwrap();
+        let tiny = integer(json!({"kind": "integer", "bits": 8}));
+        let unsigned = integer(json!({"kind": "integer", "bits": 8, "unsigned": true}));
+        let huge = integer(json!({"kind": "integer", "bits": 128}));
+        assert_eq!(fact_contradiction(&tiny, "-128"), None);
+        assert_eq!(fact_contradiction(&tiny, "127"), None);
+        assert_eq!(fact_contradiction(&tiny, "2026").as_deref(), Some("typed as a signed 8-bit integer holds 2026"));
+        assert!(fact_contradiction(&tiny, "-129").is_some());
+        assert_eq!(fact_contradiction(&unsigned, "255"), None);
+        assert!(fact_contradiction(&unsigned, "256").is_some());
+        assert!(fact_contradiction(&unsigned, "-1").is_some());
+        assert_eq!(fact_contradiction(&huge, "-170141183460469231731687303715884105728"), None);
+        assert!(fact_contradiction(&huge, "170141183460469231731687303715884105728").is_some());
     }
 
     #[test]

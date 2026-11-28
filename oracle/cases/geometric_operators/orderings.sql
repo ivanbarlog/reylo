@@ -1,0 +1,1 @@
+select bx < bx as boxes_lt, ci < ci as circles_lt, ls < ls as segments_lt, pa < pa as paths_lt, bx <= bx as boxes_le, ci <= ci as circles_le, ls <= ls as segments_le, pa <= pa as paths_le, bx > bx as boxes_gt, ci > ci as circles_gt, ls > ls as segments_gt, pa > pa as paths_gt, bx >= bx as boxes_ge, ci >= ci as circles_ge, ls >= ls as segments_ge, pa >= pa as paths_ge from shapes

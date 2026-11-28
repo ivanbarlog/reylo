@@ -18,3 +18,16 @@ insert into ci_dom values (1, 'a');
 insert into u values (1, 'a'), (2, 'A');
 insert into ci_u values (1, 'a');
 insert into ci_code values (1, 'a');
+-- A set operation compares under the collation its sides' columns share, a nondeterministic one
+-- over the default: `u`'s keys 'a' and 'A' both come through an EXCEPT ALL or an INTERSECT ALL
+-- beside a column under `ci`, and both equal 'a'.
+create table ci_plain (code text not null);
+create table ci_many (c text collate ci not null);
+insert into ci_plain values ('a');
+insert into ci_many values ('a'), ('A');
+create type plain_pair as (p text, q text);
+create type ci_pair as (id int, code text collate ci);
+create table plain_tail (a text primary key, b text);
+create table ci_head (i int, c text collate ci);
+insert into plain_tail values ('x', 'y');
+create view ci_except as select code from u except all select c from ci_many where false;

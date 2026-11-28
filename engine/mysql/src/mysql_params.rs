@@ -22,9 +22,15 @@ use std::collections::{HashMap, HashSet};
 /// Each column of the named tables of the current schema, whether it may hold NULL, its `extra`,
 /// and a generated column's expression, as `information_schema` prints it ([`refused_by`]), in the
 /// order an INSERT without a column list fills them, which passes over an INVISIBLE column. A
-/// view's column is taken to refuse NULL: what a write through it takes is its table's to say. `?`
-/// is one table's name ([`by_table`]).
-const COLUMNS_QUERY: &str = "select c.table_name, c.column_name, if(t.table_type = 'VIEW', 'NO', c.is_nullable), c.extra, c.generation_expression from information_schema.columns c \
+/// view's column is taken to refuse NULL: what a write through it takes is its table's to say.
+/// Last, 1 where the table is partitioned by LIST or LIST COLUMNS over the column alone and no
+/// partition lists NULL, which routes a NULL in the column to no partition (error 1526), then 1
+/// for a view's. `?` is one table's name ([`by_table`]).
+const COLUMNS_QUERY: &str = "select c.table_name, c.column_name, if(t.table_type = 'VIEW', 'NO', c.is_nullable), c.extra, c.generation_expression, \
+    exists (select 1 from information_schema.partitions p where p.table_schema = c.table_schema and p.table_name = c.table_name \
+      and p.partition_method in ('LIST', 'LIST COLUMNS') and lower(p.partition_expression) = lower(concat('`', c.column_name, '`'))) \
+    and not exists (select 1 from information_schema.partitions q where q.table_schema = c.table_schema and q.table_name = c.table_name \
+      and find_in_set('NULL', replace(upper(q.partition_description), ' ', ''))), t.table_type = 'VIEW' from information_schema.columns c \
     join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
@@ -460,10 +466,9 @@ pub(crate) struct Nullable {
 /// and the bare ones written whole to a column that may hold null.
 pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked: &[String]) -> Lazy<Nullable> {
     let mut out = Nullable { params: marked.iter().cloned().collect(), refused: Vec::new() };
-    let filled_all = filled(statement, names, Fill::Written);
-    let bare = filled(statement, names, Fill::Bare);
-    let marked_writes: Vec<&(String, String, Target)> = filled_all.iter().filter(|(param, _, _)| marked.contains(param)).collect();
-    if bare.is_empty() && marked_writes.is_empty() {
+    let mut filled_all = filled(statement, names, Fill::Written);
+    let mut bare = filled(statement, names, Fill::Bare);
+    if bare.is_empty() && !filled_all.iter().any(|(param, _, _)| marked.contains(param)) {
         return Some(out);
     }
     // Every table a parameter is written to whole, as `prefetch` asked.
@@ -486,13 +491,36 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     // Per table as the server names it: each column in lower case, whether it may hold NULL, and
     // whether it is INVISIBLE.
     let mut columns: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
+    let mut views: HashSet<String> = HashSet::new();
     for row in rows {
+        if let (Some(table), true) = (row.first().and_then(as_str), row.get(6).is_some_and(|v| v.as_i64() == Some(1) || v.as_str() == Some("1"))) {
+            views.insert(table.to_string());
+        }
         let (Some(table), Some(column), Some(nullable)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
         let invisible = row.get(3).and_then(as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("INVISIBLE"));
         let column = column.to_ascii_lowercase();
-        let refused = checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) || generated.get(table).is_some_and(|refused| refused.contains(&column));
+        let routed_nowhere = row.get(5).is_some_and(|v| v.as_i64() == Some(1) || v.as_str() == Some("1"));
+        let refused = routed_nowhere || checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) || generated.get(table).is_some_and(|refused| refused.contains(&column));
         columns.entry(table.to_string()).or_default().push((column, nullable.eq_ignore_ascii_case("YES") && !refused, invisible));
     }
+    // A parameter written somewhere takes the refusal of every column its NULL lands in from
+    // there ([`copied`]), the writes [`filled`] lists already left out.
+    let catalog = |table: &str| -> Option<Vec<(String, bool)>> {
+        let known = columns.get(table).or_else(|| columns.get(answers.name(table)?))?;
+        Some(known.iter().map(|(c, _, invisible)| (c.clone(), *invisible)).collect())
+    };
+    let copies: Vec<(String, String, Target)> = copied(statement, names, Some(&catalog as &dyn Fn(&str) -> Option<Vec<(String, bool)>>)).into_iter().filter(|copy| !filled_all.contains(copy)).collect();
+    let bare_params: HashSet<String> = bare.iter().map(|(param, _, _)| param.clone()).collect();
+    let written_params: HashSet<String> = filled_all.iter().map(|(param, _, _)| param.clone()).collect();
+    for copy in copies {
+        if bare_params.contains(&copy.0) {
+            bare.push(copy.clone());
+        }
+        if written_params.contains(&copy.0) {
+            filled_all.push(copy);
+        }
+    }
+    let marked_writes: Vec<&(String, String, Target)> = filled_all.iter().filter(|(param, _, _)| marked.contains(param)).collect();
     // The column a target names, and whether it may hold NULL.
     let column_of = |table: &String, target: &Target| {
         // The server's name for the table ([`crate::mysql_names::Answers`]).
@@ -513,9 +541,18 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
         }
     }
     out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(param, _)| param));
+    // A view's column may refuse null, by its table or a trigger behind it, but need not: a
+    // parameter cast to `nullable(…)` is the caller's word that it may be null there.
     for (param, table, target) in marked_writes {
+        if views.contains(table) || answers.name(table).is_some_and(|name| views.contains(name)) {
+            continue;
+        }
+        // A write by its place and a copy to the same column by its name are one refusal.
         if let Some((column, false)) = column_of(table, target) {
-            out.refused.push((param.clone(), table.clone(), column));
+            let refused = (param.clone(), table.clone(), column);
+            if !out.refused.contains(&refused) {
+                out.refused.push(refused);
+            }
         }
     }
     Some(out)
@@ -566,8 +603,18 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 /// makes the comparison numeric: what COALESCE, IF or CASE gives takes the type its operands share,
 /// a column's among them, and MySQL compares two strings as text, `'1.00'` apart from `'1'`.
 fn probe(e: &Expr) -> Probe {
+    probe_by(e, &|_| None)
+}
+
+/// [`probe`], with `by` answering first for each node it knows: a parameter, or a column the
+/// statement wrote a value to before ([`copied`]).
+fn probe_by(e: &Expr, by: &dyn Fn(&Expr) -> Option<Probe>) -> Probe {
     use ast::BinaryOperator as Op;
-    let boxed = |e: &Expr| Box::new(probe(e));
+    if let Some(known) = by(e) {
+        return known;
+    }
+    let probe = |e: &Expr| probe_by(e, by);
+    let boxed = |e: &Expr| Box::new(probe_by(e, by));
     fn number(e: &Expr) -> bool {
         match e {
             Expr::Nested(inner) => number(inner),
@@ -576,7 +623,7 @@ fn probe(e: &Expr) -> Probe {
         }
     }
     match e {
-        Expr::Nested(inner) => probe(inner),
+        Expr::Nested(inner) => probe_by(inner, by),
         Expr::Value(v) => match &v.value {
             ast::Value::Null => Probe::Null,
             ast::Value::Boolean(b) => Probe::Int(*b as i64),
@@ -616,17 +663,17 @@ fn probe(e: &Expr) -> Probe {
                 ("if", Some([test, then, otherwise])) => Probe::Case { arms: vec![(probe(test), probe(then))], otherwise: Some(boxed(otherwise)) },
                 ("coalesce" | "ifnull", Some(args)) if !args.is_empty() => Probe::Coalesce(args.iter().map(|a| probe(a)).collect()),
                 ("nullif", Some([value, other])) => Probe::NullIf { value: boxed(value), other: boxed(other), exact: number(value) || number(other) },
-                _ => strict(e),
+                _ => strict(e, by),
             }
         }
-        _ => strict(e),
+        _ => strict(e, by),
     }
 }
 
 /// An operator or a call NULL wherever one of its strict operands is, else unknown.
-fn strict(e: &Expr) -> Probe {
+fn strict(e: &Expr, by: &dyn Fn(&Expr) -> Option<Probe>) -> Probe {
     let operands = crate::mysql_nulls::strict_operands(e);
-    if operands.is_empty() { Probe::Unknown } else { Probe::Strict(operands.into_iter().map(probe).collect()) }
+    if operands.is_empty() { Probe::Unknown } else { Probe::Strict(operands.into_iter().map(|o| probe_by(o, by)).collect()) }
 }
 
 /// The tables of the current schema the statement reads and writes, as it names them, for the
@@ -692,7 +739,7 @@ fn every_table<'a>(from: impl Iterator<Item = &'a ast::TableWithJoins>) -> Optio
 }
 
 /// The column a parameter is written to whole, by name or by its place in the table.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Target {
     Name(String),
     Position(usize),
@@ -705,9 +752,11 @@ pub(crate) fn written_whole(statement: &Statement, names: &Names) -> HashSet<Str
 }
 
 /// Every table `statement` writes a parameter to whole, bare or cast, the SELECT that feeds an
-/// INSERT included: the tables whose columns [`nullable`] reads.
+/// INSERT included, and every table one's NULL lands in from there ([`copied`]): the tables whose
+/// columns [`nullable`] reads.
 fn written(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&filled(statement, names, Fill::Written));
+    tables.extend(written_tables(&copied(statement, names, None)));
     tables.sort();
     tables.dedup();
     tables
@@ -862,6 +911,247 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
             }
         }
         _ => {}
+    }
+    out
+}
+
+/// Every column a parameter's NULL lands in, as [`filled`] lists them, through the values the
+/// statement copies from one column to another: (parameter, table, column). A column read where a
+/// value is written is the value the statement wrote to it before, as MySQL reads it: in a VALUES
+/// row or an INSERT's SET, the columns set earlier in the list; in a single-table UPDATE's SET, and
+/// in an ON DUPLICATE KEY UPDATE's, the assignments before it, left to right; `VALUES(c)` and the
+/// row alias's `new.c` (or a column alias) the row the INSERT tried. A multiple-table UPDATE
+/// carries out its assignments in no order MySQL promises, so there a column reads what any
+/// assignment writes to it. A value carries a parameter's NULL where it is NULL wherever the
+/// parameter is ([`refusal::carries`]): `n` and `n + 0`, not `coalesce(n, 0)`.
+fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) -> Option<Vec<(String, bool)>>>) -> Vec<(String, String, Target)> {
+    let mut params: Vec<&str> = names.values().map(String::as_str).collect();
+    params.sort();
+    params.dedup();
+    // What a row keeps of a value: as much as says whose NULL it carries ([`refusal::compact`]).
+    let kept = |value: &Probe| refusal::compact(value, params.iter().copied());
+    let param = |e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Placeholder(p) if p == "?" => names.get(&(v.span.start.line, v.span.start.column)).map(|name| refusal::param(name)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let lower = |name: &ast::ObjectName| name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase());
+    let column = |target: &ast::AssignmentTarget| match target {
+        ast::AssignmentTarget::ColumnName(name) => Some((name.0.iter().filter_map(|p| p.as_ident()).map(|i| i.value.clone()).collect::<Vec<_>>(), lower(name)?)),
+        ast::AssignmentTarget::Tuple(_) => None,
+    };
+    // The rows the statement writes: table, each column's value, and the conditions the row is
+    // written under.
+    let mut rows: Vec<(String, HashMap<String, Probe>, Vec<Probe>)> = Vec::new();
+    match statement {
+        Statement::Insert(insert) => {
+            let ast::TableObject::TableName(name) = &insert.table else { return Vec::new() };
+            let Some(table) = table_name(name) else { return Vec::new() };
+            let by = insert.table_alias.as_ref().map(|a| a.alias.value.clone()).unwrap_or_else(|| table.clone());
+            // A column of the row so far, bare or by the table's name.
+            let own = |e: &Expr, row: &HashMap<String, Probe>| match e {
+                Expr::Identifier(c) => Some(row.get(&c.value.to_ascii_lowercase()).cloned().unwrap_or(Probe::Unknown)),
+                Expr::CompoundIdentifier(parts) if parts.len() == 2 && crate::mysql_names::item([by.as_str()], &parts[0].value).is_some() => Some(row.get(&parts[1].value.to_ascii_lowercase()).cloned().unwrap_or(Probe::Unknown)),
+                _ => None,
+            };
+            // The columns a VALUES row or the SELECT fills, in order: those the INSERT names, else
+            // the table's own that are not INVISIBLE, where the catalog has answered.
+            let columns: Vec<String> = if insert.columns.is_empty() {
+                catalog.and_then(|of| of(&table)).map(|known| known.into_iter().filter(|(_, invisible)| !invisible).map(|(c, _)| c).collect()).unwrap_or_default()
+            } else {
+                insert.columns.iter().filter_map(lower).collect()
+            };
+            let listed = !columns.is_empty() && (insert.columns.is_empty() || columns.len() == insert.columns.len());
+            let mut tried: Vec<(HashMap<String, Probe>, Vec<Probe>)> = Vec::new();
+            match insert.source.as_ref().filter(|q| q.with.is_none()).map(|q| q.body.as_ref()) {
+                Some(SetExpr::Values(values)) if listed => {
+                    for values_row in &values.rows {
+                        let mut row = HashMap::new();
+                        for (value, column) in values_row.content.iter().zip(&columns) {
+                            let value = probe_by(value, &|e| param(e).or_else(|| own(e, &row)));
+                            row.insert(column.clone(), kept(&value));
+                        }
+                        tried.push((row, Vec::new()));
+                    }
+                }
+                // A SELECT's columns read its FROM items, none of them the row. Its WHERE and its
+                // HAVING, which may name a column by its alias, hold for the row it gives.
+                Some(SetExpr::Select(select)) if listed => {
+                    let mut row = HashMap::new();
+                    let mut named: HashMap<String, Probe> = HashMap::new();
+                    for (item, column) in select.projection.iter().zip(&columns) {
+                        let (SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }) = item else { break };
+                        let value = probe_by(value, &param);
+                        if let SelectItem::ExprWithAlias { alias, .. } = item {
+                            named.insert(alias.value.clone(), value.clone());
+                        }
+                        row.insert(column.clone(), kept(&value));
+                    }
+                    // A name in HAVING is a GROUP BY column first, then the alias, as MySQL reads
+                    // it; names compare by case, Unicode's included. A key read through parentheses
+                    // or by its place is the column it names; a key that is an expression, or a bare
+                    // name an alias has too (a FROM table's column first, which the catalog would
+                    // say), or a place at or past a wildcard, leaves the HAVING unread.
+                    let named: HashMap<String, Probe> = named.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
+                    fn unwrapped(e: &Expr) -> &Expr {
+                        match e {
+                            Expr::Nested(inner) => unwrapped(inner),
+                            e => e,
+                        }
+                    }
+                    let grouped: Option<Vec<String>> = match &select.group_by {
+                        ast::GroupByExpr::Expressions(exprs, _) => exprs.iter().map(|e| {
+                            let key = match unwrapped(e) {
+                                Expr::Value(v) => match &v.value {
+                                    // A wildcard at or before the place moves which column it is.
+                                    ast::Value::Number(n, _) if n.parse::<usize>().map_or(true, |i| select.projection.iter().take(i).any(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)))) => return None,
+                                    ast::Value::Number(n, _) => match n.parse::<usize>().ok().and_then(|i| select.projection.get(i.checked_sub(1)?)) {
+                                        Some(SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) => match unwrapped(item) {
+                                            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => unwrapped(item),
+                                            _ => return Some(None),
+                                        },
+                                        _ => return None,
+                                    },
+                                    _ => return None,
+                                },
+                                key => key,
+                            };
+                            match key {
+                                Expr::Identifier(c) if named.contains_key(&c.value.to_lowercase()) => None,
+                                Expr::Identifier(c) => Some(Some(c.value.to_lowercase())),
+                                Expr::CompoundIdentifier(parts) => parts.last().map(|c| Some(c.value.to_lowercase())),
+                                _ => None,
+                            }
+                        }).collect::<Option<Vec<Option<String>>>>().map(|keys| keys.into_iter().flatten().collect()),
+                        ast::GroupByExpr::All(_) => None,
+                    };
+                    let alias = |e: &Expr| match e {
+                        Expr::Identifier(c) if !grouped.as_ref()?.contains(&c.value.to_lowercase()) => named.get(&c.value.to_lowercase()).cloned(),
+                        _ => None,
+                    };
+                    let having = select.having.as_ref().filter(|_| grouped.is_some());
+                    let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(having.map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
+                    tried.push((row, guards));
+                }
+                None if !insert.assignments.is_empty() => {
+                    let mut row = HashMap::new();
+                    for a in &insert.assignments {
+                        let Some((_, name)) = column(&a.target) else { continue };
+                        let value = probe_by(&a.value, &|e| param(e).or_else(|| own(e, &row)));
+                        row.insert(name, kept(&value));
+                    }
+                    tried.push((row, Vec::new()));
+                }
+                _ => {}
+            }
+            if let Some(ast::OnInsert::DuplicateKeyUpdate(set)) = &insert.on {
+                let alias = insert.insert_alias.as_ref().and_then(|a| Some((a.row_alias.0.last()?.as_ident()?.value.clone(), a.col_aliases.as_ref().filter(|c| !c.is_empty()).map(|c| c.iter().map(|i| i.value.to_ascii_lowercase()).collect::<Vec<_>>()))));
+                for (row, guards) in &tried {
+                    // The row the INSERT tried, by `VALUES(c)`, the row alias or a column alias.
+                    let new = |e: &Expr| {
+                        let of = |c: &str| row.get(c).cloned().unwrap_or(Probe::Unknown);
+                        match e {
+                            Expr::Function(f) if crate::mysql::builtin(f) == "values" => match &f.args {
+                                ast::FunctionArguments::List(list) => match list.args.as_slice() {
+                                    [only] => match arg_expr(only) {
+                                        Some(Expr::Identifier(c)) => Some(of(&c.value.to_ascii_lowercase())),
+                                        Some(Expr::CompoundIdentifier(parts)) => parts.last().map(|c| of(&c.value.to_ascii_lowercase())),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                                let (name, renamed) = alias.as_ref()?;
+                                if !parts[0].value.eq_ignore_ascii_case(name) {
+                                    return None;
+                                }
+                                let c = parts[1].value.to_ascii_lowercase();
+                                Some(match renamed {
+                                    Some(renamed) => renamed.iter().position(|a| *a == c).and_then(|i| columns.get(i)).map_or(Probe::Unknown, |c| of(c)),
+                                    None => of(&c),
+                                })
+                            }
+                            Expr::Identifier(c) => {
+                                let renamed = alias.as_ref()?.1.as_ref()?;
+                                let i = renamed.iter().position(|a| a.eq_ignore_ascii_case(&c.value))?;
+                                Some(columns.get(i).map_or(Probe::Unknown, |c| of(c)))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let mut updated = HashMap::new();
+                    for a in set {
+                        let Some((_, name)) = column(&a.target) else { continue };
+                        let value = probe_by(&a.value, &|e| param(e).or_else(|| new(e)).or_else(|| own(e, &updated)));
+                        updated.insert(name, kept(&value));
+                    }
+                    rows.push((table.clone(), updated, guards.clone()));
+                }
+            }
+            rows.extend(tried.into_iter().map(|(row, guards)| (table.clone(), row, guards)));
+        }
+        Statement::Update(update) => {
+            // The tables the statement names, by the name it uses for each.
+            let mut tables: Vec<(String, String)> = Vec::new();
+            for factor in std::iter::once(&update.table.relation).chain(update.table.joins.iter().map(|j| &j.relation)) {
+                let TableFactor::Table { name, alias, .. } = factor else { return Vec::new() };
+                let Some(table) = table_name(name) else { return Vec::new() };
+                tables.push((alias.as_ref().map(|a| a.name.value.clone()).unwrap_or_else(|| table.clone()), table));
+            }
+            let single = update.from.is_none() && tables.len() == 1;
+            let table_of = |parts: &[String]| match parts {
+                [_] if single => Some(0),
+                [by, _] => crate::mysql_names::item(tables.iter().map(|(b, _)| b.as_str()), by),
+                _ => None,
+            };
+            // Each assignment's place, by table, in the order written.
+            let assignments: Vec<(usize, String, &Expr)> = update.assignments.iter().filter_map(|a| {
+                let (parts, name) = column(&a.target)?;
+                Some((table_of(&parts)?, name, &a.value))
+            }).collect();
+            // A table's own assignments read it left to right, as a single-table UPDATE's do. In a
+            // multiple-table one, a column of another table reads what any assignment writes to
+            // it, in no order: the passes repeat once per assignment, each reading the others'
+            // values from the pass before.
+            let mut written: Vec<HashMap<String, Probe>> = vec![HashMap::new(); tables.len()];
+            let passes = if single { 1 } else { assignments.len() };
+            for _ in 0..passes {
+                let before = written.clone();
+                let mut now: Vec<HashMap<String, Probe>> = vec![HashMap::new(); tables.len()];
+                for (at, name, value) in &assignments {
+                    let read = |e: &Expr| {
+                        let parts: Vec<String> = match e {
+                            Expr::Identifier(c) => vec![c.value.clone()],
+                            Expr::CompoundIdentifier(parts) => parts.iter().map(|p| p.value.clone()).collect(),
+                            _ => return None,
+                        };
+                        let of = table_of(&parts)?;
+                        let row = if of == *at { &now[of] } else { &before[of] };
+                        Some(row.get(&parts.last()?.to_ascii_lowercase()).cloned().unwrap_or(Probe::Unknown))
+                    };
+                    let value = probe_by(value, &|e| param(e).or_else(|| read(e)));
+                    now[*at].insert(name.clone(), kept(&value));
+                }
+                written = now;
+            }
+            rows.extend(tables.into_iter().map(|(_, table)| table).zip(written).map(|(table, row)| (table, row, Vec::new())));
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for (table, row, guards) in rows {
+        for (column, value) in row {
+            for name in &params {
+                let copy = (name.to_string(), table.clone(), Target::Name(column.clone()));
+                if refusal::carries(&value, name) && !guards.iter().any(|g| refusal::keeps_out(g, name)) && !out.contains(&copy) {
+                    out.push(copy);
+                }
+            }
+        }
     }
     out
 }
@@ -1460,6 +1750,61 @@ mod tests {
         assert!(may_be_null("with input as (select :q::text as q) select id from users, input where input.q is null or users.name = input.q").is_empty());
         // Written whole to a column that holds NULL, and as typed JSON.
         assert_eq!(may_be_null("update users set email = :e::nullable(text), bio = :b::nullable(json('{\"type\": \"object\"}')) where id = :id"), ["e", "b"]);
+    }
+
+    #[test]
+    fn a_parameter_takes_no_null_where_the_statement_copies_its_value_into_a_column_that_refuses_it() {
+        // `users.name` is NOT NULL; `email` and `bio` hold NULL.
+        for sql in [
+            "update users set email = :e, name = email where id = :id",
+            "update users set email = :e, bio = email, name = bio + 0 where id = :id",
+            "update users u set u.email = :e, u.name = u.email where u.id = :id",
+            "insert into users (email, name) values (:e, email)",
+            "insert into users set email = :e, name = email",
+            "insert into users (name, email) values ('a', :e) on duplicate key update name = values(email)",
+            "insert into users (name, email) values ('a', :e) as new on duplicate key update name = new.email",
+            "insert into users (name, email) values ('a', :e) as new (a, b) on duplicate key update name = b",
+            "insert into users (name, email) select 'a', :e on duplicate key update name = values(email)",
+            "insert into users (name) values ('a') on duplicate key update email = :e, name = email",
+            // A multiple-table UPDATE carries out its assignments in no promised order.
+            "update users u join posts p on p.user_id = u.id set p.title = u.email, u.email = :e where u.id = :id",
+            // An INSERT that names no columns fills the table's own that are not INVISIBLE.
+            "insert into users values (:id, 'a', :e, null) on duplicate key update name = values(email)",
+            // A chain of copies through each column twice stays as small as its parameters.
+            "update users set email = :e, bio = concat(email, email), name = concat(bio, bio, bio, bio, bio, bio, bio, bio) where id = :id",
+            // A constant beside the copy is never NULL, which a test that reads it settles.
+            "update users set bio = 1, email = :e, name = if(bio is null, 'x', email) where id = :id",
+            // A name in HAVING that a GROUP BY column has is that column, not the alias.
+            "insert into users (name, email) select 'a', :e as title from posts group by posts.title having title is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as `ä` from posts group by posts.`Ä` having `ä` is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as title from posts group by (posts.title) having title is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select posts.title, :e as title from posts group by 1 having title is not null on duplicate key update name = values(email)",
+            // A key that may be the alias or a FROM table's column leaves the HAVING unread.
+            "insert into users (name, email) select 'a', :e as v from posts group by v having v is not null on duplicate key update name = values(email)",
+            "insert into users (email, name) select :e as title, p.* from (select 'a' as x) p group by 2 having title is not null on duplicate key update name = values(email)",
+        ] {
+            assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
+        }
+        // Read before the parameter is written, through a value that is never NULL, or from a
+        // column set later in a VALUES row, the column's old or default value is what is copied.
+        for sql in [
+            "update users set name = email, email = :e where id = :id",
+            "update users set email = :e, name = coalesce(email, 'x') where id = :id",
+            "update users set email = :e, name = ifnull(email, name) where id = :id",
+            "insert into users (name, email) values (email, :e)",
+            "insert into users (name, email) values ('a', :e) on duplicate key update name = email",
+            "insert into users (name, email) values ('a', :e) on duplicate key update bio = values(email)",
+            // A table's own assignments read it left to right in a multiple-table UPDATE too.
+            "update users u join posts p on p.user_id = u.id set u.name = u.email, u.email = :e where p.id = 1",
+            // A SELECT's HAVING that keeps out the NULL, by the column's alias, which no FROM
+            // item's column has.
+            "insert into users (name, email) select 'a', :e as v having v is not null on duplicate key update name = values(email)",
+            "insert into users (email, name, bio) select :e as v, p.x, p.* from (select 'a' as x) p group by 2 having v is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
+        ] {
+            assert_eq!(may_be_null(sql), ["e"], "{sql}");
+        }
     }
 
 }

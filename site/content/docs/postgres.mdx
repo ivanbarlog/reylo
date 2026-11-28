@@ -684,6 +684,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
+- **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -708,6 +709,8 @@ Postgres infers parameter types when preparing a statement, and Reylo checks eac
 Write parameters as `:name`, and pass `.run()` an object with those names. You can use Postgres's `$1` instead, but not both in one query. Then `.run()` takes an object keyed by number, `{ 1: 42 }`.
 
 A colon right after a subscript's `[` starts a slice, so `tags[:n]` holds the first `n` elements. To subscript with a parameter, wrap it in parentheses: `tags[(:i)]`.
+
+A colon after a value separates, so `json_object('x':true)` and `tags[f(x):n]` take no parameter. After a name or a `)`, keep the colon against it, as in `json_object(title: body)`: in `title :body`, the name may be a keyword, so `:body` is a parameter.
 
 ### What a parameter takes
 
@@ -809,7 +812,7 @@ where role = coalesce(:role::nullable(user_role), role)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a check is false wherever it's `NULL`, as `check (… is not null)` is. It also refuses `NULL` when a `NOT NULL` generated column is `NULL` wherever it is, as `… + 1` is.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a check is false wherever it's `NULL`, as `check (… is not null)` is. It also refuses `NULL` when a `NOT NULL` generated column is `NULL` wherever it is, as `… + 1` is. A parameter the statement copies on into a column that refuses `NULL` takes no `null`, as with an upsert's `excluded.email` or a `returning` column another write reads. So does the key of a `list` or `range` partitioned table with no partition for `NULL`.
 
 <InferenceCard>
 

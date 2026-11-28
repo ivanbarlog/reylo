@@ -929,6 +929,20 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
+#### Default client
+
+To leave the client out of `.run()`, set one for every query of its dialect with `setDefaultClient()`. A client passed to `.run()`, such as a transaction's, still runs the query.
+
+```ts twoslash dialect="postgres"
+import postgres from "postgres";
+import { setDefaultClient } from "reylo";
+import getUser from "./get_user.sql";
+
+setDefaultClient(postgres(process.env.DATABASE_URL), "postgres");
+
+const user = await getUser.run({ id: 1 });
+```
+
 ### `.runSync()`
 
 For databases that support synchronous operations, you can use `.runSync()`.

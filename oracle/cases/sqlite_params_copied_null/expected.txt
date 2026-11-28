@@ -1,0 +1,7 @@
+update_reads_old.sql: none (n: int64?, id: int64) -> {  }
+upsert_coalesced.sql: none (id: int64, n: int64?) -> {  }
+upsert_excluded.sql: none (id: int64, n: int64) -> {  }
+upsert_expression.sql: none (id: int64, n: int64) -> {  }
+upsert_guarded.sql: none (id: int64, n: int64?) -> {  }
+upsert_select.sql: none (id: int64, n: int64) -> {  }
+upsert_select_guarded.sql: none (id: int64, n: int64?) -> {  }
