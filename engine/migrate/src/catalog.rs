@@ -258,14 +258,24 @@ pub(crate) fn pg_published(c: &str, n: &str) -> String {
 
 /// Whether the publication `p` (a `pg_publication` row) is another tool's: Zero's
 /// `_<app>_metadata_<n>` and `_<app>_public_<n>` beside its shard's schema `<app>_<n>`, or one that
-/// lists tables and none of the project's ([`pg_published`]), as one of DMS's or a tool's own. `version`
-/// is the server's, whose schemas of a publication (15) it reads.
+/// covers tables or schemas and none of the project's ([`pg_published`]), as one of a tool's own.
+/// `version` is the server's, whose schemas of a publication (15) it reads.
 pub(crate) fn pg_tool_publication(p: &str, version: i64) -> String {
-    let schemas = if version >= 150000 { format!(" and not exists (select 1 from pg_publication_namespace tps where tps.pnpubid = {p}.oid)") } else { String::new() };
+    // The schemas a publication covers are Postgres 15's: one covers something when it lists a table
+    // or a schema, and none of it is the project's when no table it lists is and no schema it covers
+    // is (another tool's schema is none of the project's).
+    let (any_schema, project_schema) = if version >= 150000 {
+        (
+            format!(" or exists (select 1 from pg_publication_namespace tps where tps.pnpubid = {p}.oid)"),
+            format!(" and not exists (select 1 from pg_publication_namespace tps join pg_namespace tsn on tsn.oid = tps.pnnspid where tps.pnpubid = {p}.oid and {})", pg_user_ns("tsn.nspname")),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     format!(
         "({}
-          or not {p}.puballtables and exists (select 1 from pg_publication_rel tpr where tpr.prpubid = {p}.oid){schemas}
-            and not exists (select 1 from pg_publication_rel tpr join pg_class tpc on tpc.oid = tpr.prrelid join pg_namespace tpn on tpn.oid = tpc.relnamespace where tpr.prpubid = {p}.oid and {}))",
+          or not {p}.puballtables and (exists (select 1 from pg_publication_rel tpr where tpr.prpubid = {p}.oid){any_schema})
+            and not exists (select 1 from pg_publication_rel tpr join pg_class tpc on tpc.oid = tpr.prrelid join pg_namespace tpn on tpn.oid = tpc.relnamespace where tpr.prpubid = {p}.oid and {}){project_schema})",
         zero_publication(p),
         pg_published("tpc", "tpn")
     )
