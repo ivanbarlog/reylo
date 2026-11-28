@@ -1,0 +1,1 @@
+select q.code from (select u.id, u.code, t.* as ignored from u cross join plain_tail t where t.a = 'x' except all select h.* as ignored, p.code, p.code as tail from ci_head h cross join ci_plain p where false) q where q.code = 'a'

@@ -5,14 +5,28 @@ comma_join_on_key.sql: at_most_one (id: bigint) -> { title: text(≤65535 bytes,
 compared_as_number.sql: many () -> { email: varchar(≤200) }
 cross_join.sql: many (id: bigint) -> { id: bigint }
 distinct.sql: at_most_one (a: bigint) -> { author_id: bigint }
+distinct_computed.sql: many (x: int32) -> { x: bigint }
 distinct_expression.sql: many (a: bigint) -> { author_id: bigint, t: text? }
+distinct_union_widened.sql: many (x: int32) -> { x: bigint }
 double_key_exact_literal.sql: at_most_one () -> { id: bigint }
+except_all_collation.sql: many (code: varchar) -> { code: varchar }
+except_all_converted.sql: many (id: double) -> { id: double }
+except_all_double_literal.sql: many (id: double) -> { id: double }
+except_all_qualified_star.sql: at_most_one (id: int32) -> { id: bigint, author_id: bigint, title: text }
+except_all_same_collation.sql: at_most_one (code: varchar) -> { code: varchar }
+except_all_unnamed_right.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 except_left_keys.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 expression.sql: many (id: int32) -> { id: bigint, title: text(≤65535) }
 filtered_inside.sql: at_most_one (a: bigint, id: bigint) -> { id: bigint, title: text(≤65535) }
+fraction_coalesce.sql: many (v: decimal) -> { id: int }
+fraction_computed.sql: many (v: int32) -> { id: int }
+fraction_decimal.sql: many (v: decimal) -> { id: int }
+fraction_pinned.sql: at_most_one (v: datetime) -> { id: int }
+fraction_temporal_cast.sql: at_most_one (v: datetime) -> { id: int }
 group_by.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
 group_by_ordinal.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
 group_key_hidden.sql: many (n: int32) -> { author_id: bigint, n: bigint }
+intersect_all_converted.sql: many (id: double) -> { id: double }
 intersect_left_keys.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 join_double_column.sql: many (id: bigint) -> { name: varchar(≤200) }
 join_many.sql: many (id: bigint) -> { id: bigint, tag: varchar(≤100) }
@@ -47,13 +61,19 @@ rollup.sql: many (a: bigint) -> { author_id: bigint?, n: bigint }
 second_key.sql: at_most_one (e: varchar) -> { id: bigint, email: varchar(≤200) }
 self_join_nonkey.sql: many (id: bigint) -> { id: bigint }
 star.sql: at_most_one (id: bigint) -> { id: bigint, author_id: bigint, title: text(≤65535) }
+star_invisible.sql: at_most_one (k: int32) -> { k: bigint }
+star_invisible_converted.sql: many (k: double) -> { k: double }
+star_invisible_key.sql: many (k: int32) -> { a: int, k: int }
 straight_join.sql: at_most_one (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
 subquery.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535) }
 two_subqueries.sql: at_most_one (id: bigint) -> { title: text(≤65535), name: varchar(≤200) }
 two_withs.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535) }
 union_all.sql: many (id: bigint) -> { id: bigint }
 union_distinct.sql: at_most_one (id: bigint) -> { id: bigint }
-union_text.sql: many (k: varchar) -> { k: varchar }
+union_geometry.sql: many () -> { g: geometry }
+union_text.sql: at_most_one (k: varchar) -> { k: varchar }
+union_widened.sql: at_most_one (id: int32) -> { id: bigint }
+union_widened_computed.sql: many (id: int32) -> { id: bigint }
 view.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 view_column_list.sql: at_most_one (id: bigint) -> { post_id: bigint, headline: text }
 view_group_by.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }

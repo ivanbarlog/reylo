@@ -1,0 +1,1 @@
+select jsonb_agg(distinct q) as docs, json_agg(distinct q) as texts, array_to_json(array_agg(distinct q)) as through_array, array_agg(distinct q) as rows, jsonb_agg(distinct to_jsonb(q)) as converted, json_build_object('v', (select jsonb_agg(distinct q))) as inside from (values (1, 'same'), (2, 'same')) as q(x, x)

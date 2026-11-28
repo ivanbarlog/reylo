@@ -52,7 +52,7 @@ datetime_concat.sql: at_most_one (a: varchar, b: varchar) -> { at: datetime }
 datetime_micro.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_micro_decimal.sql: at_most_one () -> { at6: datetime }
 datetime_micro_double.sql: at_most_one () -> { at6: datetime }
-datetime_micro_number.sql: at_most_one (n: int32) -> { at6: datetime }
+datetime_micro_number.sql: many (n: int32) -> { at6: datetime }
 datetime_micro_scan.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_now.sql: many () -> { at: datetime }
 datetime_number.sql: at_most_one () -> { at: datetime }

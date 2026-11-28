@@ -1,0 +1,11 @@
+returning_guarded.sql: none (n: int4?, id: int4) -> {  }
+returning_insert.sql: none (n: int4) -> {  }
+returning_update.sql: none (n: int4, id: int4) -> {  }
+returning_upsert.sql: none (n: int4) -> {  }
+update_reads_old.sql: none (n: int4?, id: int4) -> {  }
+upsert_coalesced.sql: none (id: int4, n: int4?) -> {  }
+upsert_excluded.sql: none (id: int4, n: int4) -> {  }
+upsert_expression.sql: none (id: int4, n: int4) -> {  }
+upsert_guarded.sql: none (id: int4, n: int4?) -> {  }
+upsert_positional.sql: none (id: int4, n: int4) -> {  }
+view_nullable_cast.sql: none (id: int4, n: int4?) -> {  }

@@ -146,7 +146,7 @@ static const char *opName(int op){
     case TK_ISNULL: return "isnull"; case TK_NOTNULL: return "notnull"; case TK_SELECT: return "select"; case TK_EXISTS: return "exists";
     case TK_CASE: return "case"; case TK_COLLATE: return "collate"; case TK_VECTOR: return "vector"; case TK_SELECT_COLUMN: return "select_column";
     case TK_IF_NULL_ROW: return "if_null_row"; case TK_REGISTER: return "register"; case TK_ID: return "id"; case TK_ROW: return "row";
-    case TK_TRUTH: return "truth";
+    case TK_TRUTH: return "truth"; case TK_DOT: return "dot";
     default: return "other";
   }
 }

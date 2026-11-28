@@ -1,0 +1,1 @@
+sums.sql: many () -> { joined: path{ closed: boolean, points: (point{ x: float8, y: float8 })[1..] }?, lowered: path{ closed: boolean, points: (point{ x: float8, y: float8 })[1..] }?, plus: int4, moved: path{ closed: boolean, points: (point{ x: float8, y: float8 })[1..] } }

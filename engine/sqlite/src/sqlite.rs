@@ -17,6 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
+use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use reylo_engine_core::refusal::{self, Cmp, Probe};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, TextType, Type};
 
@@ -1424,15 +1425,24 @@ fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
 /// operand and the built-ins [`NULL_STRICT`] names, at the arguments it names ([`strict_args`]). A
 /// function the host registers over a built-in is none.
 fn probe(n: &Node, extras: &Extras) -> Probe {
-    let at = |n: &Option<Box<Node>>| n.as_deref().map_or(Probe::Unknown, |n| probe(n, extras));
+    probe_by(n, extras, &|_| None)
+}
+
+/// [`probe`], with `by` answering first for each node it knows: a parameter, or an upsert's
+/// `excluded.<column>` ([`Analyzer::copied`]).
+fn probe_by(n: &Node, extras: &Extras, by: &dyn Fn(&Node) -> Option<Probe>) -> Probe {
+    if let Some(known) = by(n) {
+        return known;
+    }
+    let at = |n: &Option<Box<Node>>| n.as_deref().map_or(Probe::Unknown, |n| probe_by(n, extras, by));
     let boxed = |n: &Option<Box<Node>>| Box::new(at(n));
     let builtin = |name: &str| !n.agg && !n.window && extras.function(name, n.args.len()).is_none();
     let textual = |n: &Option<Box<Node>>| n.as_deref().is_some_and(|n| matches!(n.aff.as_str(), "text" | "blob"));
     let truth = |n: &Option<Box<Node>>| n.as_deref().filter(|n| n.op == "truefalse").and_then(|n| n.value.as_deref()).map(|v| v.eq_ignore_ascii_case("true"));
     // `iif(c1, v1, c2, v2, …, else)` and a CASE's list, `when, then, …, else`, as arms.
     let arms = |list: &[Node]| Probe::Case {
-        arms: list.chunks_exact(2).map(|pair| (probe(&pair[0], extras), probe(&pair[1], extras))).collect(),
-        otherwise: (list.len() % 2 == 1).then(|| Box::new(probe(&list[list.len() - 1], extras))),
+        arms: list.chunks_exact(2).map(|pair| (probe_by(&pair[0], extras, by), probe_by(&pair[1], extras, by))).collect(),
+        otherwise: (list.len() % 2 == 1).then(|| Box::new(probe_by(&list[list.len() - 1], extras, by))),
     };
     match n.op.as_str() {
         "null" => Probe::Null,
@@ -1472,13 +1482,13 @@ fn probe(n: &Node, extras: &Extras) -> Probe {
         "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" => Probe::Strict(vec![at(&n.left), at(&n.right)]),
         "cast" | "~" => Probe::Strict(vec![at(&n.left)]),
         "function" => match n.name.as_deref() {
-            Some("coalesce" | "ifnull") if builtin(n.name.as_deref().unwrap_or("")) && !n.args.is_empty() => Probe::Coalesce(n.args.iter().map(|a| probe(a, extras)).collect()),
+            Some("coalesce" | "ifnull") if builtin(n.name.as_deref().unwrap_or("")) && !n.args.is_empty() => Probe::Coalesce(n.args.iter().map(|a| probe_by(a, extras, by)).collect()),
             Some(name @ ("iif" | "if")) if builtin(name) && n.args.len() >= 2 => arms(&n.args),
-            Some("nullif") if builtin("nullif") && n.args.len() == 2 => Probe::NullIf { value: Box::new(probe(&n.args[0], extras)), other: Box::new(probe(&n.args[1], extras)), exact: !matches!(n.args[0].aff.as_str(), "text" | "blob") && !matches!(n.args[1].aff.as_str(), "text" | "blob") },
-            Some(name @ ("likely" | "unlikely")) if builtin(name) && n.args.len() == 1 => probe(&n.args[0], extras),
+            Some("nullif") if builtin("nullif") && n.args.len() == 2 => Probe::NullIf { value: Box::new(probe_by(&n.args[0], extras, by)), other: Box::new(probe_by(&n.args[1], extras, by)), exact: !matches!(n.args[0].aff.as_str(), "text" | "blob") && !matches!(n.args[1].aff.as_str(), "text" | "blob") },
+            Some(name @ ("likely" | "unlikely")) if builtin(name) && n.args.len() == 1 => probe_by(&n.args[0], extras, by),
             _ => match strict_args(n, extras) {
                 strict if strict.is_empty() => Probe::Unknown,
-                strict => Probe::Strict(strict.iter().filter_map(|i| n.args.get(*i)).map(|a| probe(a, extras)).collect()),
+                strict => Probe::Strict(strict.iter().filter_map(|i| n.args.get(*i)).map(|a| probe_by(a, extras, by)).collect()),
             },
         },
         _ => Probe::Unknown,
@@ -2803,6 +2813,74 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Each column of the written table a bare parameter's NULL lands in through an upsert's DO
+    /// UPDATE, which reads the row the INSERT tried as `excluded`: (the parameter as the tree names
+    /// it, the column). A value carries the NULL where it is NULL wherever the parameter is
+    /// ([`refusal::carries`]), `excluded.n` and `excluded.n + 0` but not `coalesce(excluded.n, 0)`,
+    /// unless the DO UPDATE's WHERE is false or NULL there ([`refusal::keeps_out`]), as `WHERE
+    /// excluded.n IS NOT NULL` is. Every other assignment reads the row as it was.
+    fn copied(&self) -> Vec<(String, String)> {
+        let t = self.tree;
+        let Some(dml) = &t.dml else { return Vec::new() };
+        // A parameter, bare or under the cast a `nullable(…)` one keeps: a cast of NULL is NULL.
+        let param = |n: &Node| if n.op == "variable" { n.name.as_deref().map(refusal::param) } else { cast_variable(n, self.extras).map(|name| refusal::param(name)) };
+        // Each row the INSERT tries, by column, and the parameters written whole to it.
+        let mut tried: Vec<(HashMap<String, Probe>, Vec<Probe>)> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut row = |values: &mut dyn Iterator<Item = &Node>, guards: Vec<Probe>| {
+            let mut out = HashMap::new();
+            for (column, value) in dml.columns.iter().zip(values) {
+                let Some(column) = column else { continue };
+                // A parameter bare, or under the cast a `nullable(…)` one keeps.
+                if value.op == "variable" {
+                    names.extend(value.name.clone());
+                } else if let Some(name) = cast_variable(value, self.extras) {
+                    names.push(name.clone());
+                }
+                out.insert(column.to_ascii_lowercase(), probe_by(value, self.extras, &param));
+            }
+            tried.push((out, guards));
+        };
+        if let Some(values) = &dml.values {
+            row(&mut values.iter(), Vec::new());
+        }
+        // The SELECT that feeds the INSERT gives a row only where its WHERE and HAVING hold, in
+        // which SQLite has put each alias's expression in its place.
+        if let Some(sel) = t.statement.as_ref().filter(|s| s.prior.is_none()) {
+            let guards: Vec<Probe> = sel.where_.iter().chain(&sel.having).map(|w| probe_by(w, self.extras, &param)).collect();
+            row(&mut sel.columns.iter().map(|c| &c.expr), guards);
+            for values in &sel.rows {
+                row(&mut values.iter(), Vec::new());
+            }
+        }
+        names.sort();
+        names.dedup();
+        let mut out = Vec::new();
+        for upsert in dml.upserts.iter().filter(|u| u.do_update) {
+            for (tried, guards) in &tried {
+                let by = |n: &Node| {
+                    param(n).or_else(|| {
+                        let (left, right) = (n.left.as_deref()?, n.right.as_deref()?);
+                        let excluded = n.op == "dot" && left.op == "id" && right.op == "id" && left.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("excluded"));
+                        excluded.then(|| right.value.as_deref().and_then(|c| tried.get(&c.to_ascii_lowercase())).cloned().unwrap_or(Probe::Unknown))
+                    })
+                };
+                let guards: Vec<Probe> = guards.iter().cloned().chain(upsert.where_.as_ref().map(|w| probe_by(w, self.extras, &by))).collect();
+                for item in &upsert.set {
+                    let Some(column) = &item.column else { continue };
+                    let value = probe_by(&item.expr, self.extras, &by);
+                    for name in &names {
+                        let copy = (name.clone(), column.clone());
+                        if refusal::carries(&value, name) && !guards.iter().any(|g| refusal::keeps_out(g, name)) && !out.contains(&copy) {
+                            out.push(copy);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The parameters that are, bare, with no cast, the whole value written to a column that may
     /// hold NULL, and to no column that refuses it: the caller may pass NULL for each
     /// ([`Analyzer::params`]), so the value written may be NULL.
@@ -2828,6 +2906,15 @@ impl Analyzer<'_> {
         }
         for item in dml.set.iter().chain(dml.upserts.iter().flat_map(|u| u.set.iter())) {
             fill(&item.expr, item.column.as_deref());
+        }
+        // A parameter written somewhere takes the refusal of every column its NULL lands in from
+        // there ([`Analyzer::copied`]).
+        for (name, column) in self.copied() {
+            let Some(target) = self.table_column(&dml.table, &column) else { continue };
+            let refuses = target.non_null || self.checked_not_null(&dml.table, &column);
+            if let Some(fill) = fills.get_mut(&name) {
+                *fill &= !refuses;
+            }
         }
         fills.into_iter().filter(|(_, nullable)| *nullable).map(|(name, _)| name).collect()
     }
@@ -2896,6 +2983,20 @@ impl Analyzer<'_> {
             }
             for w in dml.upserts.iter().filter_map(|u| u.where_.as_ref()) {
                 self.walk(w, Ctx::Bool, &scope, &mut found);
+            }
+            // A parameter written somewhere takes the refusal of every column its NULL lands in
+            // from there ([`Analyzer::copied`]).
+            for (name, column) in self.copied() {
+                let Some(target) = self.table_column(&dml.table, &column) else { continue };
+                let refuses = target.non_null || checked(Some(&column));
+                if let Some(fill) = fills.get_mut(&name) {
+                    *fill &= !refuses;
+                }
+                // An upsert's own assignment of a parameter is refused above already.
+                let write = (name, dml.table.clone(), column);
+                if refuses && self.nullable_params.contains(&write.0) && !refused.contains(&write) {
+                    refused.push(write);
+                }
             }
         }
         if let Some(returning) = &t.returning {
@@ -3930,10 +4031,28 @@ fn iif_values(count: usize) -> Vec<usize> {
 /// checked by the oracle on the embedded SQLite). A start `n FOLLOWING` or an end `n PRECEDING`
 /// can leave the row out, and `EXCLUDE CURRENT ROW` and `EXCLUDE GROUP` do; `EXCLUDE TIES` keeps it.
 fn holds_current_row(n: &Node) -> bool {
-    let start = matches!(n.frame_start.as_deref(), Some("unbounded" | "preceding" | "current"));
-    let end = matches!(n.frame_end.as_deref(), Some("unbounded" | "following" | "current"));
-    let exclude = matches!(n.exclude.as_deref(), Some("no" | "ties"));
-    n.over && !n.filter && start && end && exclude
+    let start = match n.frame_start.as_deref() {
+        Some("unbounded") => Bound::UnboundedPreceding,
+        Some("preceding") => Bound::Preceding(Reach::Always),
+        Some("current") => Bound::CurrentRow,
+        Some("following") => Bound::Following(Reach::Always),
+        _ => return false,
+    };
+    let end = match n.frame_end.as_deref() {
+        Some("unbounded") => Bound::UnboundedFollowing,
+        Some("following") => Bound::Following(Reach::Always),
+        Some("current") => Bound::CurrentRow,
+        Some("preceding") => Bound::Preceding(Reach::Always),
+        _ => return false,
+    };
+    let exclude = match n.exclude.as_deref() {
+        Some("no") => Exclude::NoOthers,
+        Some("ties") => Exclude::Ties,
+        Some("current") => Exclude::CurrentRow,
+        Some("group") => Exclude::Group,
+        _ => return false,
+    };
+    n.over && !n.filter && Frame { start, end, exclude }.holds_current_row()
 }
 
 /// When `total` is NULL: never over integers, but over reals a `1e999` and a `-1e999` add up to
@@ -4963,6 +5082,16 @@ mod tests {
             ("select id from users where (json(:doc) is null or doc = json(:d)) and :x is not null", "doc d x"),
             ("insert into users (name, email) select CAST(:name AS TEXT), CAST(:email AS TEXT)", "name email"),
             ("insert into users (name, email) select :name, :email", "name email?"),
+            // Copied on by an upsert's `excluded` into a column that refuses NULL, as is or NULL
+            // wherever it is: no NULL, unless the DO UPDATE's WHERE keeps it out or the copy gives
+            // a value for it.
+            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = excluded.email", "id email"),
+            ("insert into users (id, name, email) values (:id, 'a', :email), (:id2, 'b', :email2) on conflict (id) do update set name = lower(excluded.email)", "id email id2 email2"),
+            ("insert into users (id, name, email) select :id, 'a', :email on conflict (id) do update set nick = excluded.email", "id email"),
+            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = excluded.email where excluded.email is not null", "id email?"),
+            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = coalesce(excluded.email, users.name), n = excluded.email", "id email?"),
+            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = users.email", "id email?"),
+            ("insert into users (id, name, email) select :id, 'a', :email as v where v is not null on conflict (id) do update set name = excluded.email", "id email?"),
         ] {
             assert_eq!(types(sql), want, "{sql}");
         }
@@ -4975,6 +5104,10 @@ mod tests {
         assert_eq!(a.params.iter().map(|p| p.nullable).collect::<Vec<_>>(), [true; 5]);
         let said = |p: &str, column: &str| format!("The parameter {p} is cast to nullable(…), but it is written to users.{column}, which refuses null: cast it to its type alone.");
         assert_eq!(a.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.clone())).collect::<Vec<_>>(), [(":name", said(":name", "name")), (":nick", said(":nick", "nick")), (":meta", said(":meta", "meta"))]);
+        // Copied on by an upsert's `excluded` into a column that refuses NULL, once.
+        let sql = "insert into users (id, name, email) values (:id, 'a', CAST(:email AS TEXT)) on conflict (id) do update set name = excluded.email";
+        let a = marked(sql, &ddl, &["email"]);
+        assert_eq!(a.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.clone())).collect::<Vec<_>>(), [(":email", said(":email", "name"))]);
         // Written whole by the one SELECT that feeds the INSERT, as a VALUES item is.
         let sql = "insert into users (name, email) select CAST(:name AS TEXT), CAST(:email AS TEXT)";
         let a = marked(sql, &ddl, &["name", "email"]);

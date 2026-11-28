@@ -99,13 +99,13 @@ fn merges_year(server: Option<&[Vec<Value>]>) -> bool {
 /// One row per column of every unique index of a table, in key order, with the column's type.
 /// `?` is the table's name, compared as the server compares names: `find_in_set` would split a name
 /// that holds a comma ([`by_table`]). A key part over an expression (MySQL 8.0.13's functional indexes) has no column name.
-const UNIQUE_KEYS_QUERY: &str = "select s.table_name, s.index_name, s.column_name, c.data_type from information_schema.statistics s \
+const UNIQUE_KEYS_QUERY: &str = "select s.table_name, s.index_name, s.column_name, c.column_type from information_schema.statistics s \
     left join information_schema.columns c on c.table_schema = s.table_schema and c.table_name = s.table_name and c.column_name = s.column_name \
     where s.table_schema = database() and s.non_unique = 0 and s.table_name = ? order by s.table_name, s.index_name, s.seq_in_index";
 
-/// One row per column of a table or a view of the current schema, in order, with its type. `?` is
-/// its name.
-const KEY_COLUMNS_QUERY: &str = "select c.table_name, c.column_name, c.data_type from information_schema.columns c \
+/// One row per column of a table or a view of the current schema, in order, with its type, its full
+/// type, its collation and its extra attributes (`INVISIBLE`). `?` is its name.
+const KEY_COLUMNS_QUERY: &str = "select c.table_name, c.column_name, c.data_type, c.column_type, c.collation_name, c.extra from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The view of the current schema of a name, if it is one: its name, its defining SELECT as the
@@ -3072,6 +3072,11 @@ pub(crate) struct Keys {
     class: HashMap<String, HashMap<String, Class>>,
     /// Per table and view, its columns in order, each with what it compares as.
     columns: HashMap<String, Vec<(String, Class)>>,
+    /// Per table and view, each column's full type with its collation where it has one
+    /// (`bigint unsigned`, `varchar(10) latin1_bin`): two columns of one hold their values alike.
+    types: HashMap<String, HashMap<String, String>>,
+    /// Per table, its INVISIBLE columns, which a `*` leaves out and a name still reads.
+    invisible: HashMap<String, HashSet<String>>,
     /// Per view, its defining SELECT, which names its tables with the view's schema.
     views: HashMap<String, Query>,
     /// The text of each view's definition the engine's parser does not read.
@@ -3109,8 +3114,18 @@ pub(crate) enum Class {
     /// so it pins no exact key. A constant of the kind is converted to the key's own type first,
     /// and is a number here.
     Real,
-    /// A date or time, which a constant is converted to, or anything else.
+    /// A date or time, which a constant is converted to, or a value of another class, as a constant
+    /// is. A double holds each of its values apart, to a tenth of a second.
     Other,
+    /// A DATETIME to a hundredth of a second or finer: a date and time, which a constant is
+    /// converted to, but whose values a double holds apart only to about 0.004 seconds, or 0.016
+    /// past the year 7036, so that `.000001` and `.000002` are one double. A number may be read from
+    /// a placeholder (`cast(? as decimal(20, 6))`), which it is compared with as a double.
+    Fine,
+    /// A JSON, spatial or other column a value is compared with as it is, a string or a double,
+    /// unconverted: `g = 0` compares a GEOMETRY's bytes as a double, every one of them 0. No
+    /// comparison is known to bound the rows.
+    Opaque,
     /// A TIMESTAMP, which a session shows as its own zone's wall-clock time. Where the clocks go
     /// back an hour two instants show as one time, and the server compares a constant with the
     /// column by that time unless it looks the constant up in the index (it does not under
@@ -3534,16 +3549,30 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
         // A round answers for each table whole, and a table fetched again under another case, where
         // the server folds names, answers again: its columns replace the ones it had.
         let mut answered: HashMap<String, Vec<(String, Class)>> = HashMap::new();
+        let mut types: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut invisible: HashMap<String, HashSet<String>> = HashMap::new();
         let (columns, answers) = columns.unwrap_or_default();
         keys.answers.extend(answers);
         for row in columns {
             if let (Some(table), Some(column), Some(ty)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) {
                 keys.years |= ty.eq_ignore_ascii_case("year");
-                answered.entry(table.to_string()).or_default().push((column.to_ascii_lowercase(), class_of(ty)));
+                answered.entry(table.to_string()).or_default().push((column.to_ascii_lowercase(), class_of(row.get(3).and_then(as_str).unwrap_or(ty))));
+                if let Some(full) = row.get(3).and_then(as_str) {
+                    let full = match row.get(4).and_then(as_str) {
+                        Some(collation) => format!("{full} {collation}"),
+                        None => full.to_string(),
+                    };
+                    types.entry(table.to_string()).or_default().insert(column.to_ascii_lowercase(), full.to_ascii_lowercase());
+                }
+                if row.get(5).and_then(as_str).is_some_and(|extra| extra.to_ascii_lowercase().split_whitespace().any(|word| word == "invisible")) {
+                    invisible.entry(table.to_string()).or_default().insert(column.to_ascii_lowercase());
+                }
             }
         }
         keys.years |= names.iter().any(|name| !answered.keys().any(|table| table.eq_ignore_ascii_case(name)));
         keys.columns.extend(answered);
+        keys.types.extend(types);
+        keys.invisible.extend(invisible);
         let mut next = Vec::new();
         for row in views.unwrap_or_default() {
             let (Some(name), Some(definition), Some(schema)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
@@ -3640,21 +3669,40 @@ impl Keys {
         self.columns(table)?.iter().find(|(c, _)| c == column).map(|(_, class)| *class)
     }
 
+    /// The columns of a table or a view a `*` reads: all but its INVISIBLE ones.
+    pub(crate) fn star(&self, table: &str) -> Option<Vec<String>> {
+        let hidden = self.get(&self.invisible, table);
+        Some(self.columns(table)?.iter().map(|(name, _)| name).filter(|name| !hidden.is_some_and(|h| h.contains(*name))).cloned().collect())
+    }
+
+    /// A column's full type with its collation ([`Keys::types`]).
+    pub(crate) fn type_of(&self, table: &str, column: &str) -> Option<&str> {
+        self.get(&self.types, table)?.get(column).map(String::as_str)
+    }
+
     /// A view's defining SELECT.
     pub(crate) fn view(&self, name: &str) -> Option<&Query> {
         self.get(&self.views, name)
     }
 }
 
-/// What a column of this `information_schema` data type compares as.
-fn class_of(data_type: &str) -> Class {
-    match data_type.to_ascii_lowercase().as_str() {
+/// What a column of this `information_schema` type compares as: its column type (`datetime(6)`,
+/// `bigint unsigned`), or its data type alone.
+fn class_of(column_type: &str) -> Class {
+    let lower = column_type.to_ascii_lowercase();
+    let data_type = lower.split(['(', ' ']).next().unwrap_or_default();
+    let digits = lower.split_once('(').and_then(|(_, rest)| rest.split_once(')')).and_then(|(n, _)| n.parse::<u32>().ok());
+    if data_type == "datetime" && digits.is_some_and(|fsp| fsp >= 2) {
+        return Class::Fine;
+    }
+    match data_type {
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" | "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Class::Text,
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "year" => Class::Number,
         "bigint" | "decimal" | "numeric" | "bit" => Class::Wide,
         "float" | "double" | "real" => Class::Real,
         "timestamp" => Class::Instant,
-        _ => Class::Other,
+        "date" | "datetime" | "time" => Class::Other,
+        _ => Class::Opaque,
     }
 }
 
@@ -3778,11 +3826,20 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
 /// class. A date or time column converts a constant to its own type. A FLOAT or DOUBLE key compared
 /// with an exact number converts the number, and its own values stay apart, and so do a narrow
-/// number's beside a number computed from a placeholder, which may be a double.
+/// number's beside a number computed from a placeholder, which may be a double; a DATETIME's
+/// hundredths are lost in one. A key column whose class the engine cannot tell, as a derived table's
+/// computed one, compares as it is with a placeholder alone: a wide number's with a double, or a
+/// string's with a number, would not.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
-        (Some(Class::Instant), _) => false,
-        (_, None) | (None | Some(Class::Other), _) => true,
+        (Some(Class::Instant | Class::Opaque), _) => false,
+        (_, None) => true,
+        (None, _) => false,
+        // A DATETIME(6) compared with a number read from a placeholder compares as a double, which
+        // its microseconds are lost in: `20200101000000.000001` and `.000002` are one. A constant
+        // number is converted to a DATETIME first.
+        (Some(Class::Fine), Some(Class::Computed | Class::Real)) => false,
+        (Some(Class::Other | Class::Fine), _) => true,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
         (Some(k), Some(v)) => k == v,
     }
@@ -3856,7 +3913,7 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
 
 /// Whether an expression is, or reads through the functions and operators that keep its
 /// collation, a cast or a CONVERT to a character type, a string in a collation of its own.
-fn casts_to_text(e: &Expr) -> bool {
+pub(crate) fn casts_to_text(e: &Expr) -> bool {
     let character = |data_type: &ast::DataType| {
         let target = data_type.to_string().to_ascii_lowercase();
         ["char", "nchar", "varchar", "nvarchar", "text", "national"].iter().any(|p| target.starts_with(p))
@@ -3911,7 +3968,7 @@ fn bound_number(e: &Expr) -> bool {
 }
 
 /// Whether an expression reads a placeholder anywhere the walk reaches.
-fn has_placeholder(e: &Expr) -> bool {
+pub(crate) fn has_placeholder(e: &Expr) -> bool {
     match e {
         Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } => has_placeholder(inner),
@@ -4091,6 +4148,86 @@ mod tests {
     }
 
     #[test]
+    fn a_set_operation_keeps_a_key_only_where_its_columns_keep_their_type() {
+        let mut k = keys_of(
+            [("posts", "PRIMARY", "id", "bigint"), ("posts", "small", "small", "int"), ("codes", "code", "code", "varchar"), ("hidden", "PRIMARY", "k", "bigint"), ("events", "at", "at", "datetime(6)"), ("days", "at", "at", "datetime"), ("veiled", "PRIMARY", "k", "int")]
+                .into_iter()
+                .map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)])
+                .collect(),
+        );
+        let tables: [(&str, &[(&str, &str, &str)]); 8] = [
+            ("posts", &[("id", "bigint", "bigint"), ("small", "int", "int"), ("score", "double", "double")]),
+            ("codes", &[("code", "varchar", "varchar(20) latin1_bin"), ("other", "varchar", "varchar(20) latin1_bin"), ("label", "varchar", "varchar(20) utf8mb4_0900_ai_ci")]),
+            ("hidden", &[("k", "bigint", "bigint"), ("h", "int", "int")]),
+            ("shown", &[("x", "bigint", "bigint"), ("y", "double", "double")]),
+            ("shapes", &[("id", "int", "int"), ("g", "geometry", "geometry")]),
+            ("events", &[("id", "int", "int"), ("at", "datetime(6)", "datetime(6)")]),
+            ("days", &[("id", "int", "int"), ("at", "datetime", "datetime")]),
+            ("veiled", &[("k", "int", "int"), ("a", "int", "int")]),
+        ];
+        for (table, columns) in tables {
+            k.columns.insert(table.into(), columns.iter().map(|(c, ty, _)| (c.to_string(), class_of(ty))).collect());
+            k.types.insert(table.into(), columns.iter().map(|(c, _, full)| (c.to_string(), full.to_string())).collect());
+        }
+        k.invisible.insert("hidden".into(), HashSet::from(["h".to_string()]));
+        k.invisible.insert("shown".into(), HashSet::from(["x".to_string()]));
+        k.invisible.insert("veiled".into(), HashSet::from(["k".to_string()]));
+        let rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        for sql in [
+            "select * from (select id from posts except all select id from posts where id < 0) s where s.id = ?",
+            "select * from (select code from codes intersect all select other from codes) s where s.code = ?",
+            "select * from (select small from posts union select id from posts) s where s.small = ?",
+            "select * from (select small from posts union select small from posts) s where s.small = ? + 1",
+            "select * from (select code from codes union select other from codes) s where s.code = ?",
+            "select * from (select distinct x from (select small as x from posts union select small from posts) d) u where u.x = ? + 1",
+            "select * from (select * from hidden except all select * from hidden where k < 0) s where s.k = 1",
+            "select id from events where at = ?",
+            "select id from days where at = ? + 0",
+            "select id from events where at = '2020-01-01 00:00:00.000001'",
+            "select * from (select veiled.k, a from veiled) d where d.k = ?",
+            "select * from (select posts.* from posts except all select posts.* from posts where id < 0) s where s.id = ?",
+            "select * from (select id, score from posts except all select id, abs(score) from posts where id < 0) s where s.id = ?",
+            "select id from events where at = cast(? as char)",
+            "select id from events where at = cast(? as datetime(6))",
+            "select id from events where at = cast(? as date)",
+        ] {
+            assert_eq!(rows(sql), "at_most_one", "{sql}");
+        }
+        for sql in [
+            // EXCEPT ALL and INTERSECT ALL keep both rows of two left keys a conversion makes one.
+            "select * from (select id from posts except all select score from posts) s where s.id = 9007199254740992",
+            "select * from (select id from posts except all select 0e0) s where s.id = 1",
+            "select * from (select id from posts intersect all select cast(id as double) from posts) s where s.id = 1",
+            "select * from (select code from codes except all select label from codes) s where s.code = ?",
+            // A distinct row of an INT and a BIGINT is a BIGINT, which a double does not pin.
+            "select * from (select small from posts union select id from posts) s where s.small = ? + 1",
+            "select * from (select distinct x from (select small as x from posts union select id from posts) d) u where u.x = ? + 1",
+            // Of a key whose type the engine cannot tell, only a placeholder pins it.
+            "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ? + 1",
+            "select * from (select distinct x from (select concat(code, '') as x from codes) d) u where u.x = 5",
+            "select * from (select code from codes union select label from codes) s where s.code = 'a'",
+            // A `*` reads no INVISIBLE column, so the key `k` meets the DOUBLE `y`.
+            "select * from (select * from hidden except all select * from shown) s where s.k = 1",
+            // A GEOMETRY compares with a value as a double, and a DATETIME(6)'s fractions are lost in one.
+            "select * from (select g from shapes union select g from shapes) s where s.g = 0",
+            "select * from (select distinct g from shapes) s where s.g = ?",
+            "select id from events where at = ? + 0",
+            "select id from events where at = cast(? as decimal(20, 6))",
+            "select id from events where at = coalesce(cast(? as decimal(20, 6)), 0)",
+            "select id from events where at = length(cast(? as char))",
+            // `veiled.*` reads no INVISIBLE `k`, so `d.k` is `a`.
+            "select * from (select veiled.*, a as k from veiled) d where d.k = 0",
+            "select * from (select * from veiled) d where d.k = 0",
+        ] {
+            assert_eq!(rows(sql), "many", "{sql}");
+        }
+    }
+
+    #[test]
     fn a_derived_column_that_may_differ_from_call_to_call_is_no_one_value() {
         let mut k = keys();
         for (table, columns) in [("users", &[("id", "int"), ("name", "varchar")][..]), ("posts", &[("id", "bigint"), ("user_id", "bigint")][..])] {
@@ -4209,6 +4346,23 @@ mod tests {
                 assert!(deep <= 2 * shallow, "{deep} proofs at 30 levels, {shallow} at 15: {sql}");
             }
         }
+    }
+
+    #[test]
+    fn a_set_operation_read_twice_at_each_level_is_read_once() {
+        // Each WITH query's UNION reads the one before it twice, and what a column holds is read
+        // through both: read anew each time, the work doubled with each level.
+        let chain = |depth: usize| {
+            let withs: Vec<String> = (1..=depth).map(|i| format!("c{i} as (select id from c{p} union select id from c{p})", p = i - 1)).collect();
+            format!("with c0 as (select id from posts), {} select id from c{depth} where id = ?", withs.join(", "))
+        };
+        let finds = |depth: usize| {
+            crate::mysql_keys::FINDS.set(0);
+            assert_eq!(card(&chain(depth)), "at_most_one");
+            crate::mysql_keys::FINDS.get()
+        };
+        let (shallow, deep) = (finds(15), finds(30));
+        assert!(deep <= 2 * shallow + 10, "{deep} reads at 30 levels, {shallow} at 15");
     }
 
     #[test]

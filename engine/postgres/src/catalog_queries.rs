@@ -309,7 +309,6 @@ const UNFINGERPRINTED_FUNCTIONS: &[(&str, &str)] = &[
     ("pg_catalog.bit_or", "an aggregate of the values read"),
     ("pg_catalog.bool_or", "an aggregate of the values read"),
     ("pg_catalog.count", "an aggregate of the values read"),
-    ("pg_catalog.generate_series", "a series of numbers"),
     ("pg_catalog.max", "an aggregate of the values read"),
     ("pg_catalog.replace", "a name quoted"),
     ("pg_catalog.textcat", "names joined"),

@@ -15,6 +15,7 @@
 //!   writes the statement with that join inner ([`reduce`]) and prepares it, and the server's flags
 //!   for it hold for the statement as written.
 
+use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use syntax::mysql::ast::{self, BinaryOperator, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
 
 /// Which arguments of a call to a built-in function make it NULL where they are NULL.
@@ -491,15 +492,20 @@ fn lookup<'a>(name: &ast::Ident, named: &'a [ast::NamedWindowDefinition]) -> Opt
 
 fn holds_current_row(frame: &ast::WindowFrame) -> bool {
     use ast::{WindowFrameBound as B, WindowFrameUnits as U};
-    let offset = |b: &B| matches!(b, B::Preceding(Some(_)) | B::Following(Some(_)));
-    let start = matches!(frame.start_bound, B::Preceding(_) | B::CurrentRow);
-    let end = matches!(frame.end_bound, None | Some(B::CurrentRow | B::Following(_)));
-    let ranged = match frame.units {
-        U::Rows => true,
-        U::Range => !offset(&frame.start_bound) && !frame.end_bound.as_ref().is_some_and(offset),
-        U::Groups => false,
+    let reach = match frame.units {
+        U::Rows => Reach::Always,
+        U::Range => Reach::Unknown,
+        U::Groups => return false,
     };
-    start && end && ranged
+    let bound = |b: &B| match b {
+        B::Preceding(None) => Bound::UnboundedPreceding,
+        B::Preceding(Some(_)) => Bound::Preceding(reach),
+        B::CurrentRow => Bound::CurrentRow,
+        B::Following(Some(_)) => Bound::Following(reach),
+        B::Following(None) => Bound::UnboundedFollowing,
+    };
+    let end = frame.end_bound.as_ref().map_or(Bound::CurrentRow, bound);
+    Frame { start: bound(&frame.start_bound), end, exclude: Exclude::NoOthers }.holds_current_row()
 }
 
 /// The statement with each select-list item that is a window call [`windowed`] finds following

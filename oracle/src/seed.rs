@@ -5,11 +5,11 @@
 //! so a deferrable unique constraint lets the duplicates it would refuse at commit stand while the
 //! statements run. Each column has a pool of edge values for its type: NULL, case variants of one
 //! string, an empty and an unbounded range, `'infinity'`, `NaN`, an array with a NULL element, an
-//! IPv6 address and a /0 network; a literal the column's type refuses is dropped from its pool,
-//! and a column left with NULL alone is named in a note. Each table gets a base row of the
-//! first value of every pool, then one row per value of each pool with the rest of the base row
-//! beside it, so every edge value turns up whatever the other columns demand, and a row of NULLs
-//! where the table allows it. A row that breaks a unique key gets fresh values in the key's
+//! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses
+//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets
+//! a base row of the first value of every pool, then one row per value of each pool with the rest
+//! of the base row beside it, so every edge value turns up whatever the other columns demand, and
+//! a row of NULLs where the table allows it. A row that breaks a unique key gets fresh values in the key's
 //! columns and is tried again, so the same values stand twice wherever no immediate key forbids
 //! it (a deferrable key, an inheritance parent and its child). A row the table refuses otherwise
 //! is skipped (each insert sits in its own savepoint), and the passes repeat so a row that
@@ -274,6 +274,16 @@ fn scalars(col: &Column, scenario: Scenario) -> Vec<String> {
         // An address of each family, a host inside a network (which cidr refuses), a network, and
         // the networks that hold every address.
         (_, "I", _) => &["'10.0.0.1'", "'192.168.1.5/24'", "'::1'", "'::ffff:10.0.0.1'", "'10.0.0.0/8'", "'2001:db8::/32'", "'0.0.0.0/0'", "'::/0'"],
+        // The geometric types, each with a shape that has no extent: a box, a segment and a circle
+        // of one point, a polygon of one vertex. A path is open or closed, and a sum of two paths is
+        // NULL where either is closed. A line is `{A,B,C}`, of `Ax + By + C = 0`.
+        (_, "G", "point") => &["'(1,2)'", "'(-1.5,3)'", "'(0,1)'"],
+        (_, "G", "lseg") => &["'[(0,0),(1,1)]'", "'[(1,1),(1,1)]'"],
+        (_, "G", "line") => &["'{1,-1,0}'", "'{0,1,-2}'"],
+        (_, "G", "box") => &["'(1,1),(0,0)'", "'(2,2),(2,2)'"],
+        (_, "G", "path") => &["'[(0,0),(1,1)]'", "'((0,0),(1,1),(1,0))'", "'[(2,2)]'"],
+        (_, "G", "polygon") => &["'((0,0),(1,1),(1,0))'", "'((2,2))'"],
+        (_, "G", "circle") => &["'<(0,0),1>'", "'<(1,1),0>'"],
         (_, "U", "macaddr") => &["'08:00:2b:01:02:03'", "'00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff'"],
         (_, "U", "macaddr8") => &["'08:00:2b:01:02:03:04:05'", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff:ff:ff'"],
         // No key, one key, a NULL value, and a key that needs quoting.
