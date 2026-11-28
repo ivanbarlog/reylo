@@ -67,6 +67,13 @@ impl Options {
         files.iter().any(|m| crate::libsql::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::libsql::uses_own_sql(&s))
     }
 
+    /// Whether the project's SQL holds Turso's own, an index of one of its access methods, which only
+    /// Turso's engine runs ([`crate::turso`]).
+    pub fn turso_engine(&self) -> bool {
+        let files = self.migrations().map(|(files, _)| files).unwrap_or_default();
+        files.iter().any(|m| crate::turso::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::turso::uses_own_sql(&s))
+    }
+
     fn lock_state(&self) -> lock::State {
         match &self.embedded {
             Some(e) => e.lock.as_deref().map_or(lock::State::Missing, lock::of_text),

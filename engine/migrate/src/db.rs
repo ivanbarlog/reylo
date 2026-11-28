@@ -377,6 +377,13 @@ fn libsql_file(path: &str) -> bool {
     }
 }
 
+/// Whether a SQLite connection is a shadow's, in memory: the only one an index of Turso's methods
+/// is built on as SQLite can ([`crate::turso::exec_shadow`]).
+#[cfg(feature = "cli")]
+fn is_shadow(conn: &rusqlite::Connection) -> bool {
+    conn.path().is_none_or(str::is_empty)
+}
+
 /// The path a SQLite URL names: `sqlite:` or `file:` before it, `:memory:` alone; a relative path
 /// is the project's.
 pub fn sqlite_path(url: &str, base: &Path) -> String {
@@ -465,8 +472,12 @@ impl Db {
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
         if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root);
-            // A file holding Turso's own SQL goes to Turso's engine, through `connect`.
-            if (opts.libsql_engine() || libsql_file(&path)) && !crate::turso::holds_own_sql(&path) {
+            // A project whose SQL holds Turso's own, or whose file does, reaches its file through
+            // Turso's engine alone, whether the file holds such SQL yet or not.
+            if opts.turso_engine() || crate::turso::holds_own_sql(&path) {
+                return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, &opts.root).await?)));
+            }
+            if opts.libsql_engine() || libsql_file(&path) {
                 return Ok(Db::LibsqlLocal(crate::libsql_local::Local::open(&path)?));
             }
         }
@@ -515,13 +526,14 @@ impl Db {
             }
             #[cfg(feature = "cli")]
             Db::Sqlite(conn) => {
+                let shadow = is_shadow(conn);
                 let mut statement = conn.prepare(sql).map_err(sqlite_error)?;
                 let columns: Vec<String> = statement.column_names().into_iter().map(String::from).collect();
                 let count = columns.len();
                 let rows = statement
                     .query_map([], |row| {
                         (0..count)
-                            .map(|i| row.get_ref(i).map(sqlite_text))
+                            .map(|i| row.get_ref(i).map(sqlite_text).map(|v| if shadow { v.map(crate::turso::shown) } else { v }))
                             .collect::<rusqlite::Result<Vec<_>>>()
                     })
                     .map_err(sqlite_error)?
@@ -545,7 +557,10 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => conn.query_drop(sql).await.map_err(mysql_error),
             #[cfg(feature = "cli")]
-            Db::Sqlite(conn) => crate::turso::exec_sqlite(conn, sql).map_err(sqlite_error),
+            // A shadow, in memory, builds an index of Turso's methods as SQLite can; a file never takes it.
+            Db::Sqlite(conn) if is_shadow(conn) => crate::turso::exec_shadow(conn, sql),
+            #[cfg(feature = "cli")]
+            Db::Sqlite(conn) => conn.execute_batch(sql).map_err(sqlite_error),
             #[cfg(feature = "cli")]
             Db::Libsql(remote) => remote.exec(sql),
             #[cfg(feature = "cli")]
