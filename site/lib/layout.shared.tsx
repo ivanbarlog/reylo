@@ -79,6 +79,7 @@ export const pageGroups = [
       { title: 'PlanetScale', href: '/docs/planetscale' },
       { title: 'Cloudflare D1', href: '/docs/d1' },
       { title: 'Turso', href: '/docs/turso' },
+      { title: 'Aurora DSQL', href: '/docs/aurora-dsql' },
       { title: 'Cloudflare Hyperdrive', href: '/docs/hyperdrive' },
       { title: 'Vercel', href: '/docs/vercel' },
       { title: 'Render', href: '/docs/render' },

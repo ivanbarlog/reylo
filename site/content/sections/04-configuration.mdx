@@ -161,3 +161,5 @@ The server where [migrations](/docs/migrate) build their shadow databases, for a
 # the default is the database's own server
 shadow_url: ${SHADOW_URL}
 ```
+
+On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.

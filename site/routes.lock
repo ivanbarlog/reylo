@@ -16,6 +16,7 @@
 /deployment
 /details
 /docs
+/docs/aurora-dsql
 /docs/cli
 /docs/clickhouse
 /docs/compare
