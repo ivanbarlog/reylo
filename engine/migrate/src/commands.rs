@@ -152,6 +152,9 @@ tokio::task_local! {
 
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
+    if db.is_dsql().await {
+        return Ok(());
+    }
     match db.dialect() {
         Dialect::Postgres => db.exec("select pg_advisory_unlock(hashtextextended('reylo_migrate', 0))").await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
@@ -612,6 +615,12 @@ async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Err
 /// held apart by the server's own write lock and the history, whose row each migration writes in
 /// its own transaction: one of the two fails, changing nothing.
 async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Error> {
+    // Aurora DSQL has no advisory locks: two runs at once are held apart by the history, as a
+    // libSQL server's are, since each migration's row is written once and the second writer's
+    // commit conflicts.
+    if db.is_dsql().await {
+        return Ok(None);
+    }
     match db.dialect() {
         // Asked for in short statements, with the waits between them outside any: a session blocked
         // in `pg_advisory_lock` holds its statement's snapshot all the while, and the run holding the
@@ -947,6 +956,9 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
 
 async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
     let d = db.dialect();
+    if db.is_dsql().await {
+        return run_on_dsql(db, m, record).await;
+    }
     if runs_alone(&m.sql, d) {
         if record.is_some() {
             insert_row(db, m, false, None).await?;
@@ -1046,6 +1058,40 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
     let on = if d == Dialect::Sqlite { db.exec("pragma foreign_keys = on").await } else { Ok(()) };
     result?;
     on.map_err(Ran::Partly)
+}
+
+/// A migration on Aurora DSQL, which runs a DDL statement only in a transaction of its own, with no
+/// row's change beside it: its row is marked started first, each statement runs in a transaction of
+/// its own ([`crate::dsql::run_statements`]), and the row is marked applied last. A run cut off
+/// between the last statement and that mark leaves the row started, which the next deploy refuses
+/// with `reylo migrate history push` to record it, the statements being in place.
+#[cfg(feature = "cli")]
+async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
+    let d = db.dialect();
+    if record.is_some() {
+        insert_row(db, m, false, None).await?;
+    }
+    if let Err(e) = crate::dsql::run_statements(db, &m.sql).await {
+        // Nothing of it is in place, so its row goes too, and the file can run again as written.
+        if record.is_some() && !matches!(e, Ran::Partly(_)) {
+            if let Ok(history) = history_table(db).await {
+                let _ = db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await;
+            }
+        }
+        return Err(e);
+    }
+    if let Some(stamp) = record {
+        let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+        let history = history_table(db).await.map_err(Ran::Partly)?;
+        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {}", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, &m.name]).await.map_err(Ran::Partly)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "cli"))]
+async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
+    let _ = (db, m, record);
+    Err(Ran::Failed(Error("Aurora DSQL is migrated by the reylo command".into())))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1915,11 +1915,13 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         });
     }
 
+    let user_casts = crate::catalog::user_cast(db, "c").await;
     for r in db
         .rows(&format!(
             "select c.oid, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,
               c.castcontext as context, c.castmethod as method
-            from pg_cast c where c.oid >= 16384 and {} and not {} and {}",
+            from pg_cast c where {} and {} and not {} and {}",
+            user_casts,
             not_extension("pg_cast", "c"),
             made_with("pg_cast", "c"),
             if platform.is_some() { "false" } else { "true" }

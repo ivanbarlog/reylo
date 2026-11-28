@@ -785,10 +785,21 @@ const PINNED: [(&str, &str); 7] = [
     ("standard_conforming_strings", "on"),
 ];
 
+/// Whether the cast `alias` (a `pg_cast` row) is one a user made: its oid is past Postgres's pinned
+/// ones. Aurora DSQL numbers its built-in casts from 20000 and refuses `create cast`, so none is
+/// there (and it compares oids as signed numbers, so no bound above 2^31 tells them apart).
+pub(crate) async fn user_cast(db: &mut Db, alias: &str) -> String {
+    if db.is_dsql().await { "false".to_string() } else { format!("{alias}.oid >= 16384") }
+}
+
+/// The pinned settings Aurora DSQL refuses to set (`0A000`): they are fixed there at the values pinned.
+const DSQL_FIXED: [&str; 3] = ["bytea_output", "quote_all_identifiers", "standard_conforming_strings"];
+
 async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
     // Each put back as it was, since the session goes on to run migrations.
     let mut was = Vec::new();
-    for (name, value) in PINNED {
+    let dsql = db.is_dsql().await;
+    for (name, value) in PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))) {
         let before = db.rows(&format!("select current_setting({}) as v", literal(name))).await?.first().map(|r| r.text("v").to_string()).unwrap_or_default();
         db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(value))).await?;
         was.push((name, before));
@@ -1593,7 +1604,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             )
         })
         .collect();
-    kinds.push(format!("select 'pg_cast'::regclass, x.oid from pg_cast x where x.oid >= 16384 and {}", not_extension("pg_cast", "x")));
+    let user_casts = user_cast(db, "x").await;
+    kinds.push(format!("select 'pg_cast'::regclass, x.oid from pg_cast x where {user_casts} and {}", not_extension("pg_cast", "x")));
     for r in db
         .rows(&format!("select 'object ' || o.type || ' ' || o.identity || ' (definition not compared)' as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o", kinds.join(" union all ")))
         .await?
@@ -1728,6 +1740,7 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
         return Ok(vec![]);
     }
     let ns = PG_USER_NS;
+    let user_casts = user_cast(db, "x").await;
     let made_with = |table: &str| format!("not exists (select 1 from pg_depend dep where dep.classid = '{table}'::regclass and dep.objid = x.oid and dep.deptype = 'i')");
     let in_ns = |table: &str, nsp: &str, owner: &str| format!("select '{table}'::regclass as classid, x.oid as objid from {table} x join pg_namespace n on n.oid = x.{nsp} where {ns} and {} and {}", not_extension(table, "x"), not_platform(&format!("x.{owner}")));
     let by_name = [
@@ -1737,7 +1750,7 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
         in_ns("pg_conversion", "connamespace", "conowner"),
         in_ns("pg_ts_config", "cfgnamespace", "cfgowner"),
         in_ns("pg_ts_dict", "dictnamespace", "dictowner"),
-        format!("select 'pg_cast'::regclass as classid, x.oid as objid from pg_cast x where x.oid >= 16384 and {} and {}", not_extension("pg_cast", "x"), made_with("pg_cast")),
+        format!("select 'pg_cast'::regclass as classid, x.oid as objid from pg_cast x where {user_casts} and {} and {}", not_extension("pg_cast", "x"), made_with("pg_cast")),
     ];
     let not_read = [
         format!("select 'pg_ts_parser'::regclass as classid, x.oid as objid from pg_ts_parser x join pg_namespace n on n.oid = x.prsnamespace where {ns} and {}", not_extension("pg_ts_parser", "x")),

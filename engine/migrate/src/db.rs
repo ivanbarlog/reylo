@@ -469,6 +469,19 @@ impl Db {
         false
     }
 
+    /// Whether the database is Amazon Aurora DSQL's: a Postgres 16 whose catalog carries the `sys.jobs` view
+    /// of its asynchronous jobs, which no other server has. It is read off the server, not the URL's host,
+    /// so that a proxy or a custom domain in front of a cluster is known for what it reaches.
+    pub async fn is_dsql(&mut self) -> bool {
+        if self.dialect() != Dialect::Postgres {
+            return false;
+        }
+        match self.rows("select pg_catalog.to_regclass('sys.jobs') is not null as dsql").await {
+            Ok(rows) => rows.first().is_some_and(|row| row.text("dsql") == "t"),
+            Err(_) => false,
+        }
+    }
+
     pub fn dialect(&self) -> Dialect {
         match self {
             #[cfg(feature = "cli")]
@@ -732,6 +745,34 @@ impl Db {
                 Ok(())
             }
             _ => self.script(sql).await.map_err(Ran::Failed),
+        }
+    }
+
+    /// The rows of one Postgres statement as [`Db::rows`] reads them, with a failure told as
+    /// [`Db::script_or_wait`] tells it.
+    #[cfg(feature = "cli")]
+    pub(crate) async fn rows_or_breach(&mut self, sql: &str) -> Result<Vec<Row>, Ran> {
+        match self {
+            Db::Postgres(client) => {
+                let mut out = Vec::new();
+                let messages = client.simple_query(sql).await.map_err(|e| {
+                    let breach = pg_breach(&e);
+                    let e = pg_error(e);
+                    match breach {
+                        Some(b) => Ran::Broke(e, b),
+                        None => Ran::Failed(e),
+                    }
+                })?;
+                for message in messages {
+                    if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+                        let columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                        let values = (0..row.len()).map(|i| row.get(i).map(String::from)).collect();
+                        out.push(Row { columns, values });
+                    }
+                }
+                Ok(out)
+            }
+            _ => self.rows(sql).await.map_err(Ran::Failed),
         }
     }
 

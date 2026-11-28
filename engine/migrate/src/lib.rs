@@ -26,6 +26,8 @@ pub mod commands;
 pub mod db;
 #[cfg(feature = "cli")]
 pub mod diff;
+#[cfg(feature = "cli")]
+pub(crate) mod dsql;
 pub mod libsql;
 #[cfg(feature = "cli")]
 pub mod libsql_local;
