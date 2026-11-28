@@ -242,6 +242,11 @@ async fn refusal(client: &Client, e: &::tokio_postgres::Error, params: &[Value])
         e.as_db_error().filter(|d| *d.code() == ::tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
     }
     let catalog = |e: &::tokio_postgres::Error| HostError(format!("The type check's role may not use part of the catalog the analysis reads: {}. Grant it, or run the type check as a role that may", pg_message(e)));
+    // A server that bounds what a query may spend (Aurora DSQL's 128 MB of temporary space,
+    // program_limit_exceeded) answers a catalog query it cannot run, which its readers take as unknown.
+    if let Some(d) = e.as_db_error().filter(|d| d.code().code() == "54000") {
+        return Some(Ok(DbError { message: d.message().to_string(), code: Some(d.code().code().to_string()), position: None }));
+    }
     let d = privilege(e)?;
     let answer = DbError { message: d.message().to_string(), code: Some(d.code().code().to_string()), position: None };
     let mut schemas = Vec::new();
