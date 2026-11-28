@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeF
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { defineQuery, type MysqlClient, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresClient, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
-import { readMysqlError, readPostgresError, readSqliteError } from "../src/query-error.ts";
+import { readClickhouseError, readMysqlError, readPostgresError, readSqliteError } from "../src/query-error.ts";
 import { queryErrorType } from "../src/module-types.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
 import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
@@ -162,6 +162,24 @@ test("MySQL: the error each driver throws reads as one, named from MySQL's own l
 });
 
 const SQ_NONE = { table: undefined, columns: undefined, constraint: undefined };
+
+test("ClickHouse: the error the client throws, and one read off a result's end, reads as one, named as the server named it", () => {
+  // @clickhouse/client's ClickHouseError keeps the number as text and the name the server's message ends with as `type`.
+  const client = Object.assign(new Error("Unknown table expression identifier 'events' in scope SELECT * FROM events. "), { code: "60", type: "UNKNOWN_TABLE" });
+  // The error Reylo reads off the end of a result keeps the server's whole message beside them.
+  const ended = Object.assign(new Error("Code: 395. DB::Exception: x. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.8.1.1 (official build))"), { code: "395" });
+  // A name the server gives that a newer server added is still its name.
+  const newer = Object.assign(new Error("Code: 9999. DB::Exception: new. (SOME_NEWER_ERROR) (version 27.1.1.1)"), { code: "9999" });
+  const read = (e: Error) => {
+    const r = readClickhouseError(e)!;
+    return [r.code, r.number, r.message];
+  };
+  assert.deepEqual(read(client), ["UNKNOWN_TABLE", 60, "Unknown table expression identifier 'events' in scope SELECT * FROM events."]);
+  assert.deepEqual(read(ended), ["FUNCTION_THROW_IF_VALUE_IS_NON_ZERO", 395, "x."]);
+  assert.deepEqual(read(newer), ["SOME_NEWER_ERROR", 9999, "new."]);
+  assert.equal(readClickhouseError(Object.assign(new Error("Code: 1. DB::Exception: no name."), { code: "1" }))!.code, undefined);
+  assert.equal(readClickhouseError(new Error("connect ECONNREFUSED")), undefined);
+});
 
 test("SQLite: the error each driver throws reads as one, its most specific code named and numbered, with what its message names", () => {
   const cases: [string, Error, Record<string, unknown> | undefined][] = [
