@@ -37,6 +37,8 @@ mod replay;
 pub mod sql;
 pub mod terminal;
 mod time;
+#[cfg(feature = "cli")]
+pub mod turso;
 
 #[cfg(feature = "cli")]
 pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, run_sql, status, Choices, Push};

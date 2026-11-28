@@ -98,6 +98,11 @@ pub trait Session: Send {
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()>;
     /// Runs one statement with text parameters, `$1` on Postgres and `?` elsewhere.
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()>;
+    /// Runs one statement, and gives its columns and its first `keep` rows where it returns any, as
+    /// `reylo run` shows them; None from a host that doesn't say.
+    fn table<'a>(&'a mut self, _sql: &'a str, _keep: usize) -> Answer<'a, Option<Table>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// How a script failed: waiting for a lock past its limit, having changed nothing; otherwise, with
@@ -433,14 +438,21 @@ impl Db {
             Dialect::Postgres => Ok(Db::Postgres(crate::db::open_postgres(url).await?)),
             Dialect::Mysql => Ok(Db::Mysql(crate::db::open_mysql(url).await?)),
             Dialect::Sqlite if crate::libsql::is_url(url) => Ok(Db::Libsql(crate::libsql::Remote::open(url)?)),
-            Dialect::Sqlite => Ok(Db::Sqlite(rusqlite::Connection::open(sqlite_path(url, base)).map_err(sqlite_error)?)),
+            Dialect::Sqlite => {
+                let path = sqlite_path(url, base);
+                // A file holding Turso's own SQL, which only Turso's engine reads and writes: the project's own.
+                if crate::turso::holds_own_sql(&path) {
+                    return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, base).await?)));
+                }
+                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(sqlite_error)?))
+            }
         }
     }
 
     /// A connection for reading only: a SQLite file is opened so that nothing can create or checkpoint it.
     #[cfg(feature = "cli")]
     pub async fn connect_read_only(url: &str, base: &Path) -> Result<Db, Error> {
-        if Dialect::of_url(url)? == Dialect::Sqlite && !crate::libsql::is_url(url) {
+        if Dialect::of_url(url)? == Dialect::Sqlite && !crate::libsql::is_url(url) && !crate::turso::holds_own_sql(&sqlite_path(url, base)) {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
             return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(sqlite_path(url, base), flags).map_err(sqlite_error)?));
         }
@@ -453,7 +465,8 @@ impl Db {
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
         if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root);
-            if opts.libsql_engine() || libsql_file(&path) {
+            // A file holding Turso's own SQL goes to Turso's engine, through `connect`.
+            if (opts.libsql_engine() || libsql_file(&path)) && !crate::turso::holds_own_sql(&path) {
                 return Ok(Db::LibsqlLocal(crate::libsql_local::Local::open(&path)?));
             }
         }
@@ -532,7 +545,7 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => conn.query_drop(sql).await.map_err(mysql_error),
             #[cfg(feature = "cli")]
-            Db::Sqlite(conn) => conn.execute_batch(sql).map_err(sqlite_error),
+            Db::Sqlite(conn) => crate::turso::exec_sqlite(conn, sql).map_err(sqlite_error),
             #[cfg(feature = "cli")]
             Db::Libsql(remote) => remote.exec(sql),
             #[cfg(feature = "cli")]
@@ -588,9 +601,20 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
-        if let Db::Host(_) = self {
-            self.script(sql).await?;
-            return Ok(vec![]);
+        if let Db::Host(session) = self {
+            // Each statement in turn, where the host says what each returns, as Turso's engine does.
+            let mut tables = Vec::new();
+            for statement in sqlite_statements(sql) {
+                match session.table(&statement, keep).await? {
+                    Some(table) if !table.columns.is_empty() => tables.push(table),
+                    Some(_) => {}
+                    None => {
+                        self.script(sql).await?;
+                        return Ok(vec![]);
+                    }
+                }
+            }
+            return Ok(tables);
         }
         let mut tables: Vec<Table> = Vec::new();
         match self {
