@@ -498,9 +498,9 @@ impl Conversion {
     /// The facts of the values once converted: each that may pass through a user's cast function
     /// nullable. An array the statement builds, of a type the build does not name, is converted
     /// element by element, which keeps it an array, unless some such cast is from an array type.
-    fn settle(&self, facts: &mut [Fact], values: &[Expr]) {
+    fn settle(&self, facts: &mut [Fact], values: &[Expr], leaves: Option<&[DescribedColumn]>) {
         let types: Vec<Option<u32>> = facts.iter().map(|f| f.type_oid).collect();
-        let arrays_convert = self.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays());
+        let arrays_convert = self.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays()) && !one_array_type(values, leaves);
         for (at, fact) in facts.iter_mut().enumerate() {
             let built_array = matches!(values.get(at), Some(Expr::Array { .. }));
             if fact.non_null && (arrays_convert || !built_array) && self.may_convert(at, &types, false) {
@@ -1397,6 +1397,21 @@ fn converted_elements(elements: &[Element], casts: &Option<Shared>, leaves: Opti
     })
 }
 
+/// Whether these values are arrays the statement builds whose elements are all of one type the
+/// build names, and so all of one array type, which no cast converts.
+fn one_array_type(values: &[Expr], leaves: Option<&[DescribedColumn]>) -> bool {
+    let mut elements = Vec::new();
+    for value in values {
+        if !matches!(value, Expr::Array { .. }) {
+            return false;
+        }
+        array_elements_of(std::slice::from_ref(value), None, true, &mut 0, &mut elements);
+    }
+    let mut types = elements.iter().filter(|e| e.role != Role::Apart).map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed));
+    let Some(Some(first)) = types.next() else { return false };
+    types.all(|t| t == Some(first))
+}
+
 /// Whether converting the operands of an [`Expr::Converted`] to their common type may make an
 /// element of an array among them NULL. The elements of the arrays the statement builds and the
 /// operands that are no arrays (`array_remove`'s value) are converted to one element type, each
@@ -1436,7 +1451,7 @@ fn converted_operand_items(operands: &[Expr], conversion: &Conversion, leaves: O
     // A cast of a user's from an array type converts an array whole, into whatever its function
     // returns; one the statement builds is of a type the build does not name.
     let arrays_convert = conversion.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays());
-    if arrays_convert && operands.iter().filter(|o| matches!(o, Expr::Array { .. })).count() + arrays.len() > 1 {
+    if arrays_convert && !one_array_type(operands, leaves) && operands.iter().filter(|o| matches!(o, Expr::Array { .. })).count() + arrays.len() > 1 {
         return true;
     }
     let converted: Vec<Option<u32>> = elements.iter().filter(|e| e.role == Role::Converted).map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed)).collect();
@@ -1455,7 +1470,7 @@ fn combined(operands: &[Expr], ty: Ty, any: bool, conversion: Option<&Conversion
     let type_oid = ty.of(&facts);
     let path = may_be_path(ty, &facts, &mays);
     if let Some(conversion) = conversion {
-        conversion.settle(&mut facts, operands);
+        conversion.settle(&mut facts, operands, leaves);
     }
     let non_null = if any { facts.iter().any(|f| f.non_null) } else { !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(ty, &mays) };
     (Fact { non_null, type_oid }, May { path, ..May::any(&mays) })
@@ -1466,7 +1481,7 @@ fn combined(operands: &[Expr], ty: Ty, any: bool, conversion: Option<&Conversion
 fn called(call: &Call, conversion: Option<&Conversion>, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
     let (mut facts, mays): (Vec<Fact>, Vec<May>) = call.args.iter().map(|a| resolve_may(a, leaves)).unzip();
     if let Some(conversion) = conversion {
-        conversion.settle(&mut facts, &call.args);
+        conversion.settle(&mut facts, &call.args, leaves);
     }
     match call.over(&facts, leaves) {
         Some(fact) => {
@@ -1610,8 +1625,10 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
                 Expr::Call(call) => call.args.as_slice(),
                 _ => &[],
             };
-            // `array_remove(a, NULL)` removes every NULL the conversion makes.
-            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true));
+            // `array_remove(a, NULL)` removes every NULL the conversion makes, where its NULL is
+            // not itself converted, through a function that may make it a value.
+            let types: Vec<Option<u32>> = operands.iter().map(|o| resolve(o, leaves).type_oid).collect();
+            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true)) && !c.conversion.may_convert(1, &types, false);
             if !removes_null && converted_operand_items(operands, &c.conversion, leaves, is_array) {
                 return Some(true);
             }
@@ -5973,6 +5990,8 @@ mod tests {
         assert_eq!(items("SELECT array_remove(ARRAY[a], b) FROM t", &[source.clone(), target.clone()]), Some(true));
         assert_eq!(items("SELECT array_remove(ARRAY[b], b) FROM t", &[target.clone(), target.clone()]), Some(false));
         assert_eq!(items("SELECT array_remove(ARRAY[a], NULL) FROM t", &[source.clone()]), Some(false));
+        // A typed NULL converted through a function may be a value, which removes no NULL.
+        assert_eq!(items("SELECT array_remove(ARRAY[b], NULL::e) FROM t", &[target.clone()]), Some(true));
         assert_eq!(items("SELECT ARRAY[b] || enum_range(NULL::e) FROM t", &[target.clone()]), Some(true));
         assert_eq!(items("SELECT ARRAY['x', 'y'] FROM t", &[]), Some(false));
         // Arrays of a type the build does not name may be converted element by element.

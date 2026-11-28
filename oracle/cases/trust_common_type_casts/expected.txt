@@ -2,7 +2,8 @@ array_cat.sql: many () -> { v: public.target_value('b')?[] }
 array_concat.sql: many () -> { v: public.target_value('b')?[] }
 array_elements.sql: many () -> { v: public.target_value('b')?[] }
 array_remove.sql: many () -> { v: public.target_value('b')?[] }
-array_remove_null.sql: many () -> { v: public.target_value('b')[] }
+array_remove_converted_null.sql: one () -> { v: public.target_value('b')?[] }
+array_remove_null.sql: many () -> { v: public.target_value('b')?[] }
 array_same.sql: many () -> { v: public.source_value('a')[] }
 case_arms.sql: many () -> { v: public.target_value('b')? }
 coalesce.sql: many () -> { v: public.target_value('b')? }

@@ -11,3 +11,7 @@ insert into sample values (1, 'a', 'b');
 -- it converts to an array of the enum, every array type being of one category.
 create function text_target(text) returns target_value language sql immutable as 'select null::target_value';
 create cast (text as target_value) with function text_target(text) as implicit;
+-- A cast that is no strict function, which makes a NULL a value.
+create type maybe_value as enum ('m');
+create function maybe_target(maybe_value) returns target_value language sql immutable as 'select ''b''::target_value';
+create cast (maybe_value as target_value) with function maybe_target(maybe_value) as implicit;
