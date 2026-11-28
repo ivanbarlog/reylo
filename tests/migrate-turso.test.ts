@@ -11,15 +11,18 @@ import { DRIVERS, driver } from "./helpers.ts";
 // A project on Turso's own engine whose SQL holds its full-text index, which Reylo's SQLite can't
 // read: every command reaches the file, and its shadow databases, through the project's
 // @tursodatabase/database.
+// Each project's shadow files go to a temporary directory of its own, which every command leaves without one.
 function reylo(root: string, args: string[]) {
-  const env: NodeJS.ProcessEnv = { ...process.env, REYLO_NODE: process.execPath };
+  const env: NodeJS.ProcessEnv = { ...process.env, REYLO_NODE: process.execPath, TMPDIR: join(root, "tmp") };
   delete env.CI;
   const r = spawnSync(nativeBinary(), args, { cwd: root, encoding: "utf8", env });
+  assert.deepEqual(readdirSync(join(root, "tmp")).filter((f) => f.startsWith("reylo-shadow-")), [], `${args.join(" ")} left its shadows`);
   return { status: r.status, out: r.stdout + r.stderr };
 }
 
 function project(prefix: string, turso = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  mkdirSync(join(root, "tmp"));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.db\n");
   if (turso) {
@@ -61,6 +64,13 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   writeFileSync(join(root, "reylo", "migrations", "20991231000000_backfill.sql"), "update docs set title = 'kiwi' where fts_match(content, 'kiwi') and title is null;\n");
   ok(reylo(root, ["migrate", "dev"]));
   ok(reylo(root, ["migrate", "status"]));
+
+  // A feature the file isn't opened with, as the app opens it, is refused in a shadow, before it reaches the file.
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, content text not null, title text);\ncreate index docs_fts on docs using fts (content);\ncreate index docs_title_fts on docs using fts (title);\ncreate table doubled (a int, b int as (a * 2));\n");
+  const generated = reylo(root, ["migrate", "new", "doubled"]);
+  assert.notEqual(generated.status, 0);
+  assert.match(generated.out, /Generated columns require/);
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, content text not null, title text);\ncreate index docs_fts on docs using fts (content);\ncreate index docs_title_fts on docs using fts (title);\n");
 
   // reylo run reads through Turso's engine too, and the index answers a search.
   const ran = reylo(root, ["run", "select content from docs where fts_match(content, 'kiwi')"]);

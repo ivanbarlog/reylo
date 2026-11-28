@@ -179,9 +179,10 @@ pub(crate) fn sqlite_project(tbl: &str) -> String {
 pub const NOT_TURSO_OWN: &str = r"not like '\_\_turso\_internal\_%' escape '\'";
 
 /// A condition on a `sqlite_schema` row that holds for every one but an index of Turso's engine's
-/// own, `using backing_btree`, which holds another index's data: a vector index keeps two, named
-/// after it, on its table (`<name>_inverted_index`, `<name>_stats`), which go with it.
-pub const NOT_TURSO_STORAGE: &str = r"coalesce(sql, '') not like '%using backing\_btree%' escape '\'";
+/// own, which holds another index's data, as Turso's engine writes one: `CREATE INDEX IF NOT EXISTS
+/// <name> ON <table> USING backing_btree (…)`. A vector index keeps two, named after it, on its
+/// table (`<name>_inverted_index`, `<name>_stats`), which go with it.
+pub const NOT_TURSO_STORAGE: &str = r"not (type = 'index' and coalesce(sql, '') like 'CREATE INDEX IF NOT EXISTS % USING backing\_btree (%' escape '\')";
 
 /// The table Turso's engine keeps an `AUTOINCREMENT` table's sequence in: this, then the table's name
 /// in lowercase.
@@ -2245,7 +2246,7 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
 // appends to the text while a fresh `create table` writes the column in its place.
 
 fn canonical_sqlite(tokens: &[Token]) -> String {
-    let joined = tokens
+    let words: Vec<String> = tokens
         .iter()
         .map(|t| match t.kind {
             TokenKind::Quoted => {
@@ -2253,10 +2254,12 @@ fn canonical_sqlite(tokens: &[Token]) -> String {
                 inner.replace("\"\"", "\"").replace("``", "`").replace("]]", "]").to_ascii_lowercase()
             }
             TokenKind::Word => t.text.to_ascii_lowercase(),
+            // One spelling of `<>` and `!=`, as Turso's engine writes it back.
+            TokenKind::Symbol if t.text == "<>" => "!=".into(),
             _ => t.text.clone(),
         })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect();
+    let joined = sqlite_one_spelling(&words, tokens).join(" ");
     // ` , ` and ` ) ` lose the space before them and keep one after; `( `, ` .` and `. ` lose theirs.
     let mut out = String::with_capacity(joined.len());
     let chars: Vec<char> = joined.chars().collect();
@@ -2272,6 +2275,42 @@ fn canonical_sqlite(tokens: &[Token]) -> String {
         i += 1;
     }
     out.replace("( ", "(").replace(" .", ".").replace(". ", ".").trim().to_string()
+}
+
+/// A statement's words with what SQLite and Turso's engine store two ways for one meaning in one
+/// way: a `create`'s `if not exists`, which Turso's engine keeps for an index and a trigger and
+/// SQLite drops, `==`, which it writes as `=`, and `is [not] distinct from`, which it writes as
+/// `is not` and `is`.
+fn sqlite_one_spelling(words: &[String], tokens: &[Token]) -> Vec<String> {
+    let word = |k: usize, w: &str| tokens.get(k).is_some_and(|t| t.kind == TokenKind::Word) && words.get(k).is_some_and(|x| x == w);
+    let guard = (word(0, "create")).then(|| (1..5).find(|&k| word(k, "if") && word(k + 1, "not") && word(k + 2, "exists"))).flatten();
+    let mut out = Vec::with_capacity(words.len());
+    let mut k = 0;
+    while k < words.len() {
+        if Some(k) == guard {
+            k += 3;
+            continue;
+        }
+        // `==`, which the lexer reads as two `=` side by side.
+        if words[k] == "=" && words.get(k + 1).is_some_and(|w| w == "=") && tokens[k].kind == TokenKind::Symbol && tokens.get(k + 1).is_some_and(|t| t.kind == TokenKind::Symbol && t.start == tokens[k].end) {
+            out.push("=".into());
+            k += 2;
+            continue;
+        }
+        if word(k, "is") && word(k + 1, "not") && word(k + 2, "distinct") && word(k + 3, "from") {
+            out.push("is".into());
+            k += 4;
+            continue;
+        }
+        if word(k, "is") && word(k + 1, "distinct") && word(k + 2, "from") {
+            out.extend(["is".to_string(), "not".to_string()]);
+            k += 3;
+            continue;
+        }
+        out.push(words[k].clone());
+        k += 1;
+    }
+    out
 }
 
 const SQLITE_TABLE_CONSTRAINT: &[&str] = &["constraint", "primary", "unique", "check", "foreign"];
@@ -2505,6 +2544,23 @@ mod tests {
         ] {
             assert_eq!(pg_reread(same), same);
         }
+    }
+
+    #[test]
+    fn sqlite_text_reads_the_same_as_sqlite_and_turso_s_engine_store_it() {
+        // Each schema row as SQLite stores it, and as Turso's engine stores the same statement.
+        let pairs = [
+            ("CREATE INDEX t_a on t (a)", "CREATE INDEX IF NOT EXISTS t_a ON t (a)"),
+            ("CREATE UNIQUE INDEX t_b on t (b) where a <> 0 and b == 1", "CREATE UNIQUE INDEX IF NOT EXISTS t_b ON t (b) WHERE a != 0 AND b = 1"),
+            ("CREATE TRIGGER tr after insert on t when new.a <> 0 begin update t set b = 1 where a == new.a; end", "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON t WHEN new.a != 0 BEGIN UPDATE t SET b = 1 WHERE a = new.a; END"),
+            ("CREATE VIEW v as select a from t where a <> 1 and b == 2 and c is distinct from 'y' and c is not distinct from 'z'", "CREATE VIEW v AS SELECT a FROM t WHERE a != 1 AND b = 2 AND c IS NOT 'y' AND c IS 'z'"),
+            ("CREATE TABLE t (a int, c text check (c <> 'x'))", "CREATE TABLE t (a int, c text CHECK (c <> 'x'))"),
+        ];
+        for (sqlite, turso) in pairs {
+            assert_eq!(canonical_sqlite(&tokenize(sqlite, Dialect::Sqlite)), canonical_sqlite(&tokenize(turso, Dialect::Sqlite)), "{sqlite}");
+        }
+        // A string keeps what it says.
+        assert_ne!(canonical_sqlite(&tokenize("select 'a <> b'", Dialect::Sqlite)), canonical_sqlite(&tokenize("select 'a != b'", Dialect::Sqlite)));
     }
 
     #[test]

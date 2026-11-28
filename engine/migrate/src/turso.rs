@@ -68,7 +68,7 @@ const SCRIPT: &str = r#"
   const { join } = require("node:path");
   const { pathToFileURL } = require("node:url");
   const { createInterface } = require("node:readline");
-  const [root, file] = process.argv.slice(-2);
+  const [root, file, wanted] = process.argv.slice(-3);
   const send = (m) => process.stdout.write("\u001ereylo " + JSON.stringify(m) + "\n");
   const text = (v) => (v === null || v === undefined ? null : typeof v === "object" ? Buffer.from(v).toString("utf8") : String(v));
   let db;
@@ -81,9 +81,21 @@ const SCRIPT: &str = r#"
       return;
     }
     const { connect } = await import(pathToFileURL(entry).href);
-    // The features a file may use that Turso's engine opens only when asked to, none of which changes how it writes one that doesn't.
-    db = await connect(file, { experimental: ["index_method", "views", "strict", "generated_columns", "without_rowid", "custom_types"] });
-    send({ id: 0, ready: true });
+    // The features Turso's engine opens only when asked to: those it names, or the index methods and
+    // what else the file already uses, which it says as it refuses to open it, so that a migration
+    // can't use a feature the app doesn't open the file with.
+    let experimental = wanted === "" ? ["index_method"] : JSON.parse(wanted);
+    for (;;) {
+      try {
+        db = await connect(file, { experimental });
+        break;
+      } catch (e) {
+        const feature = wanted === "" && /the ([a-z_]+) feature is not enabled/.exec(String((e && e.message) || e));
+        if (!feature || experimental.includes(feature[1])) throw e;
+        experimental = [...experimental, feature[1]];
+      }
+    }
+    send({ id: 0, ready: true, experimental });
   } catch (e) {
     send({ id: 0, error: String((e && e.message) || e) });
     return;
@@ -117,15 +129,20 @@ const MARK: &str = "\u{1e}reylo ";
 
 /// A file on Turso's engine, reached through the project's own `@tursodatabase/database`, which a
 /// JavaScript runtime hosts: the one that ran the `reylo` command, which npm's `reylo` names in
-/// `REYLO_NODE`, else `node` on the `PATH`. Turso's engine locks its file to one process, so every
+/// `REYLO_NODE`, else `node` on the `PATH`. Turso's engine opens it with its index methods and what
+/// else the file needs, and its shadows with the same, so that a migration uses no feature the app
+/// doesn't open the file with. Turso's engine locks its file to one process, so every
 /// connection a command opens to one file shares one runtime, which closes the file and stops with
 /// the last of them.
 pub struct Host {
     runtime: Arc<tokio::sync::Mutex<Runtime>>,
     root: std::path::PathBuf,
+    /// The features Turso's engine opened the file with, which its shadows open with too.
+    experimental: Vec<String>,
 }
 
 struct Runtime {
+    experimental: Vec<String>,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     child: Child,
@@ -145,10 +162,12 @@ fn hosted(path: &str) -> Option<Arc<tokio::sync::Mutex<Runtime>>> {
 }
 
 impl Host {
-    /// Opens `path` through the `@tursodatabase/database` the project at `root` resolves.
-    pub async fn open(path: &str, root: &Path) -> Result<Host, Error> {
+    /// Opens `path` through the `@tursodatabase/database` the project at `root` resolves, with the
+    /// features of Turso's engine in `experimental`, else those the file needs.
+    pub async fn open(path: &str, root: &Path, experimental: Option<&[String]>) -> Result<Host, Error> {
         if let Some(runtime) = hosted(path) {
-            return Ok(Host { runtime, root: root.to_path_buf() });
+            let experimental = runtime.lock().await.experimental.clone();
+            return Ok(Host { runtime, root: root.to_path_buf(), experimental });
         }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
         let refused = |why: &str| Error(format!("{path} is reached through the project's @tursodatabase/database, since only Turso's engine reads and writes an index `using fts`, and {why}"));
@@ -156,6 +175,7 @@ impl Host {
             .args(["-e", SCRIPT, "--"])
             .arg(root)
             .arg(path)
+            .arg(experimental.map(|e| serde_json::to_string(e).unwrap_or_default()).unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -164,16 +184,17 @@ impl Host {
             .map_err(|e| refused(&format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("a piped stdout"));
-        let mut runtime = Runtime { input, output, child, next: 1 };
+        let mut runtime = Runtime { experimental: vec![], input, output, child, next: 1 };
         match runtime.answer(0).await {
-            Ok(ready) if ready.get("ready").is_some() => {}
+            Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
             Err((e, true)) => return Err(refused(&format!("the project has none ({e}): install @tursodatabase/database in the project"))),
             Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
         }
+        let experimental = runtime.experimental.clone();
         let runtime = Arc::new(tokio::sync::Mutex::new(runtime));
         RUNTIMES.lock().unwrap().insert(key(path), Arc::downgrade(&runtime));
-        Ok(Host { runtime, root: root.to_path_buf() })
+        Ok(Host { runtime, root: root.to_path_buf(), experimental })
     }
 
     async fn call(&self, mut request: serde_json::Value) -> Result<serde_json::Value, Error> {
@@ -236,8 +257,8 @@ impl Session for Host {
         Dialect::Sqlite
     }
 
-    fn turso_root(&self) -> Option<std::path::PathBuf> {
-        Some(self.root.clone())
+    fn turso(&self) -> Option<(std::path::PathBuf, Vec<String>)> {
+        Some((self.root.clone(), self.experimental.clone()))
     }
 
     fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
