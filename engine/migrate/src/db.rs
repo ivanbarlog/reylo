@@ -1568,7 +1568,10 @@ impl Server {
     /// target, which `target` is connected to.
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
-        if shadow_url.is_none() && target.is_dsql().await {
+        if shadow_url.is_some() && target.is_dsql().await {
+            return Err(Error("shadow_url names a server for this Aurora DSQL database's shadows, but a DSQL database's shadow is a cluster of its own, which Reylo makes in its region: unset shadow_url".into()));
+        }
+        if target.is_dsql().await {
             let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
             let rest = &rest[host_start(rest)..];
             let host = rest[..rest.find([':', '/', '?', ',']).unwrap_or(rest.len())].to_string();
