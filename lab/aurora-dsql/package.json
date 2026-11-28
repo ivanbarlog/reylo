@@ -1,0 +1,19 @@
+{
+  "name": "reylo-lab-aurora-dsql",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit --runExternalCode",
+    "check": "node --import reylo/register src/check.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/dsql-signer": "3.1179.0",
+    "pg": "8.23.0",
+    "reylo": "link:../.."
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.1",
+    "@types/pg": "8.23.1",
+    "typescript": "7.1.0-dev.20261118.1"
+  }
+}

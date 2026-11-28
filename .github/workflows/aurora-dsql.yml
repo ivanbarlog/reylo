@@ -1,0 +1,71 @@
+# .github/workflows/aurora-dsql.yml
+
+name: aurora-dsql
+
+# The live check of Reylo on Amazon Aurora DSQL (lab/aurora-dsql), on a cluster made for the run and
+# deleted after it. Only a maintainer runs it, by hand: it needs an AWS role, and no pull request
+# runs it, so test.yml's rule that no test is skipped holds without one.
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: The AWS region to make the cluster in
+        default: us-east-1
+
+permissions:
+  contents: read
+  # The role is assumed over GitHub's OIDC: no key is stored.
+  id-token: write
+
+concurrency:
+  group: aurora-dsql
+  cancel-in-progress: false
+
+jobs:
+  live:
+    # The role, in the repository variable AWS_DSQL_ROLE_ARN, may create, read, tag and delete DSQL
+    # clusters and connect as admin (dsql:CreateCluster, GetCluster, DeleteCluster, TagResource,
+    # DbConnectAdmin).
+    if: ${{ vars.AWS_DSQL_ROLE_ARN != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DSQL_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: aurora-dsql
+      - run: engine/build.sh --prepare
+      - run: cargo build --release --locked -p reylo-cli
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+      - working-directory: lab/aurora-dsql
+        run: |
+          nub install --frozen-lockfile
+          ln -sfn ../../.. node_modules/reylo
+      - id: cluster
+        env:
+          REGION: ${{ inputs.region }}
+          RUN: ${{ github.run_id }}
+        run: |
+          id=$(aws dsql create-cluster --no-deletion-protection-enabled --tags "purpose=reylo-dsql,run=$RUN" --query identifier --output text)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          aws dsql wait cluster-active --identifier "$id"
+          echo "url=postgres://$id.dsql.$REGION.on.aws/postgres" >> "$GITHUB_OUTPUT"
+      - working-directory: lab/aurora-dsql
+        env:
+          DATABASE_URL: ${{ steps.cluster.outputs.url }}
+          REYLO_ENGINE_PATH: ${{ github.workspace }}/target/release/reylo
+        run: ./run.sh
+      - if: always() && steps.cluster.outputs.id != ''
+        env:
+          ID: ${{ steps.cluster.outputs.id }}
+        run: aws dsql delete-cluster --identifier "$ID"

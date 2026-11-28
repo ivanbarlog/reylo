@@ -9243,6 +9243,16 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         }
         other => other.map(|r| r.map(|(plan, assumed, _)| (plan, assumed))),
     };
+    // On Aurora DSQL, each statement as DSQL runs it, and no validation it can't run.
+    let dsql = d == Dialect::Postgres && db.is_dsql().await;
+    let settled = settled.map(|r| {
+        r.map(|(mut plan, assumed)| {
+            if dsql {
+                plan.statements = plan.statements.iter().filter(|s| !crate::dsql::validates(s)).map(|s| crate::dsql::planned(s)).collect();
+            }
+            (plan, assumed)
+        })
+    });
     settled.map(|r| r.map(|(plan, assumed)| Settled { renames, plan, assumed, tables, after_tables, after_columns }))
 }
 
@@ -9531,8 +9541,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         }
         // On Postgres, a plan that would hold a lock that blocks writes to a table with rows while it
         // reads them all is written in the shape that doesn't, as several files (`locks`).
-        let existing = if d == Dialect::Postgres { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
-        let mut split = crate::locks::lock_safe(&plan, &existing);
+        // DSQL takes no lock, and runs one DDL statement in a transaction: each is a file of its own.
+        let dsql = matches!(shadows.server, Server::Dsql { .. });
+        let existing = if d == Dialect::Postgres && !dsql { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
+        let mut split = if dsql { None } else { crate::locks::lock_safe(&plan, &existing) };
         let commits = plan.statements.iter().filter(|s| *s == crate::diff::COMMIT).count();
         // The plan runs on the replay as `deploy` will run its files: one file in one transaction (on
         // SQLite with foreign keys off until it is checked), on MySQL a file per statement, and the
@@ -9540,7 +9552,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let pieces = |split: &Option<Vec<Vec<String>>>, plan: &crate::diff::Plan| -> Vec<String> {
             match split {
                 Some(files) => crate::locks::file_texts(plan, files),
-                None if d == Dialect::Mysql => plan.runnable().cloned().collect(),
+                None if d == Dialect::Mysql || dsql => plan.runnable().cloned().collect(),
                 None => vec![plan.runnable().map(|s| format!("{};", s.trim_end())).collect::<Vec<_>>().join("\n")],
             }
         };
@@ -9633,7 +9645,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             None => {
                 let at = plan.statements.iter().rposition(|s| s == crate::diff::COMMIT).map_or(0, |c| c + 1);
                 plan.statements.splice(at..at, std::mem::take(&mut moves));
-                plan_files(&plan, d)
+                plan_files(&plan, if dsql { Dialect::Mysql } else { d })
             }
         };
         for loss in &plan.losses {

@@ -572,6 +572,58 @@ fn sequence_cache(options: &[syntax::postgres::protobuf::Node]) -> Vec<(String, 
     }
 }
 
+/// A statement the planner wrote, in the form DSQL runs: an index is built `async` (never
+/// `concurrently`, and with none of the `using btree_index` DSQL's catalog renders), and a foreign key
+/// or a check is added to a table that exists `not valid`, since DSQL validates neither. Anything else
+/// is as it was; what DSQL refuses of it is [`refusals`]'s to say.
+pub(crate) fn planned(statement: &str) -> String {
+    let lower = statement.trim_start().to_ascii_lowercase();
+    let tokens = lower.split_whitespace().collect::<Vec<_>>();
+    let index = matches!(tokens.as_slice(), ["create", "index", ..] | ["create", "unique", "index", ..]);
+    if index {
+        let words: Vec<&str> = statement.split_whitespace().collect();
+        let at = if tokens[1] == "unique" { 3 } else { 2 };
+        let mut out: Vec<&str> = words[..at].to_vec();
+        out.push("async");
+        let mut rest = &words[at..];
+        if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("concurrently") || w.eq_ignore_ascii_case("async")) {
+            rest = &rest[1..];
+        }
+        let mut k = 0;
+        while k < rest.len() {
+            // `using btree_index`, as DSQL's catalog renders its one kind of index.
+            if rest[k].eq_ignore_ascii_case("using") && rest.get(k + 1).is_some_and(|m| m.eq_ignore_ascii_case("btree_index") || m.eq_ignore_ascii_case("btree") || m.to_ascii_lowercase().starts_with("btree_index(") || m.to_ascii_lowercase().starts_with("btree(")) {
+                let method = rest[k + 1];
+                let paren = method.find('(').map(|p| &method[p..]);
+                k += 2;
+                if let Some(paren) = paren {
+                    out.push(paren);
+                }
+                continue;
+            }
+            if rest[k].eq_ignore_ascii_case("only") && k > 0 && rest[k - 1].eq_ignore_ascii_case("on") {
+                k += 1;
+                continue;
+            }
+            out.push(rest[k]);
+            k += 1;
+        }
+        return out.join(" ");
+    }
+    let adds_constraint = tokens.first() == Some(&"alter") && tokens.get(1) == Some(&"table") && lower.contains(" add constraint ") && (lower.contains(" foreign key") || lower.contains(" check ") || lower.contains(" check("));
+    if adds_constraint && !lower.trim_end().trim_end_matches(';').ends_with("not valid") {
+        return format!("{} not valid", statement.trim_end().trim_end_matches(';'));
+    }
+    statement.to_string()
+}
+
+/// Whether a statement of the planner's validates a constraint, which DSQL does not do: the
+/// constraint stays `not valid`, and still holds for every row written after it.
+pub(crate) fn validates(statement: &str) -> bool {
+    let lower = statement.to_ascii_lowercase();
+    lower.starts_with("alter table ") && lower.contains(" validate constraint ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +648,51 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_planner_s_statements_are_written_as_dsql_runs_them() {
+        assert_eq!(planned("create index concurrently posts_author_idx on public.posts using btree (author)"), "create index async posts_author_idx on public.posts (author)");
+        assert_eq!(planned("CREATE UNIQUE INDEX users_email_key ON public.users USING btree_index (email) INCLUDE (name)"), "CREATE UNIQUE INDEX async users_email_key ON public.users (email) INCLUDE (name)");
+        assert_eq!(planned("create index i on only t using btree_index(a) where a > 0"), "create index async i on t (a) where a > 0");
+        assert_eq!(planned("create index async i on t (a)"), "create index async i on t (a)");
+        assert_eq!(planned("alter table posts add constraint posts_author_fkey foreign key (author) references users(id)"), "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid");
+        assert_eq!(planned("alter table t add constraint c check (n > 0) not valid"), "alter table t add constraint c check (n > 0) not valid");
+        assert_eq!(planned("alter table t add column c int"), "alter table t add column c int");
+        assert!(validates("alter table posts validate constraint posts_author_fkey"));
+        assert!(!validates("alter table posts add column c int"));
+        // What it writes, DSQL runs (each was run on a live cluster).
+        for statement in [
+            "create index async posts_author_idx on public.posts (author)",
+            "create unique index async users_email_key on public.users (email) include (name)",
+            "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid",
+        ] {
+            assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
+        }
+    }
+
+    #[test]
+    fn only_a_dsql_endpoint_is_signed_for() {
+        assert!(crate::db::names_dsql("postgres://admin@abc123.dsql.us-east-1.on.aws/postgres"));
+        assert!(crate::db::names_dsql("postgresql://admin:tok%2Fen@abc123.dsql.eu-central-1.on.aws:5432/postgres?sslmode=require"));
+        assert!(!crate::db::names_dsql("postgres://localhost/app"));
+        assert!(!crate::db::names_dsql("postgres://u@db.example.com/abc.dsql.us-east-1.on.aws"));
+    }
+
+    #[test]
+    fn an_index_async_is_read_past_its_keyword() {
+        let statement = &split_statements("create unique index async if not exists i on t (a) where a > 0", Dialect::Postgres)[0];
+        assert!(builds_index_async(statement));
+        let (text, is_async) = without_async(statement);
+        assert!(is_async);
+        assert!(syntax::postgres::parse(&text, 0).is_ok(), "{text}");
+        assert!(!builds_index_async(&split_statements("create index i on t (a)", Dialect::Postgres)[0]));
+    }
+
+    #[test]
+    fn a_conflict_is_one_a_retry_may_get_past() {
+        assert!(conflicted(&Error("change conflicts with another transaction (OC000)".into())));
+        assert!(conflicted(&Error("schema has been updated by another transaction (OC001)".into())));
+        assert!(!conflicted(&Error("relation \"t\" does not exist".into())));
     }
 }
