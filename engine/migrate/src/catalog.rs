@@ -226,6 +226,18 @@ fn pg_tool_schema(nspname: &str) -> String {
     pg_tool_schema!().replace("n.nspname", nspname)
 }
 
+/// Whether the `pg_class` row `c`, in the schema `n` (its `pg_namespace` row), is a relation every
+/// comparison leaves out: in a schema another tool keeps, or a history table or another tool's table
+/// ([`pg_not_history`]) in any other schema of the database's.
+pub(crate) fn pg_left_out_relation(c: &str, n: &str) -> String {
+    format!(
+        "({c}.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and ({} or ({} and not {})))",
+        pg_tool_schema(&format!("{n}.nspname")),
+        pg_user_ns(&format!("{n}.nspname")),
+        pg_not_history(c)
+    )
+}
+
 /// Whether the trigger `tg` (a `pg_trigger` row), on a table of the project's, is another tool's: one
 /// that runs a function in another tool's schema (Hasura's `notify_hasura_…`, Bucardo's, a Slony
 /// cluster's), or Londiste's `_londiste_…`, which runs a function of PgQ's extension.

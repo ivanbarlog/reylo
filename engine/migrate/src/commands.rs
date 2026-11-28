@@ -3549,6 +3549,66 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
     }
 }
 
+/// The refusal of what the project has that uses a table every comparison leaves out, a history table
+/// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
+/// default that takes one's sequence. init.sql makes none of what it uses, so it couldn't make them.
+#[cfg(feature = "cli")]
+async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
+    let uses: Vec<(String, String)> = match db.dialect() {
+        Dialect::Postgres => db
+            .rows(&format!(
+                "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
+                  pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
+                from pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace
+                  join pg_depend dd on dd.refclassid = 'pg_class'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
+                  left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
+                  left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
+                  left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
+                  left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
+                  left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid)
+                  join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
+                where {} and dc.oid is distinct from hc.oid and {}
+                  and (dc.oid is null or not {}) and (pr.oid is null or {})
+                order by 1, 2",
+                crate::catalog::pg_left_out_relation("hc", "hn"),
+                crate::catalog::pg_user_ns("dn.nspname"),
+                crate::catalog::pg_left_out_relation("dc", "dn"),
+                crate::catalog::not_extension("pg_proc", "pr")
+            ))
+            .await?
+            .iter()
+            .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
+            .collect(),
+        Dialect::Mysql => {
+            let tools = crate::catalog::mysql_tool_tables(db).await?;
+            let (kept_view, gone_table) = (crate::catalog::mysql_project("view_name", &tools), crate::catalog::mysql_project("table_name", &tools));
+            let (kept_fk, gone_referenced) = (crate::catalog::mysql_project("table_name", &tools), crate::catalog::mysql_project("referenced_table_name", &tools));
+            db.rows(&format!(
+                "select distinct concat('view ', view_name) as what, concat('table ', table_name) as uses from information_schema.view_table_usage
+                  where view_schema = database() and table_schema = database() and {kept_view} and not ({gone_table})
+                union select distinct concat('constraint ', constraint_name, ' on table ', table_name), concat('table ', referenced_table_name) from information_schema.key_column_usage
+                  where table_schema = database() and referenced_table_schema = database() and referenced_table_name is not null and {kept_fk} and not ({gone_referenced})
+                order by 1, 2"
+            ))
+            .await?
+            .iter()
+            .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
+            .collect()
+        }
+        Dialect::Sqlite => vec![],
+    };
+    if uses.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut problem = Problem::new("uses-left-out", "This database's schema uses tables Reylo leaves out");
+    for (what, used) in &uses {
+        problem = problem.note(format!("{what} uses {used}"));
+    }
+    Ok(vec![problem
+        .note("Reylo leaves out migration tools' history tables and the tables other tools keep in a database, so init.sql can't make what uses them.")
+        .fix("Drop or change each, then start again", &["reylo migrate init"])])
+}
+
 /// The refusal of the relations in a schema of the project's that a superuser the connected role may
 /// not act as owns, one per owner ([`crate::catalog::out_of_reach_relations`]): they are the project's,
 /// which every comparison reads, but no migration the role runs may change them and no shadow it makes
@@ -10404,13 +10464,15 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     // Relations of the project's a superuser out of the role's reach owns are its to give first: no
     // file the role runs makes them as they are here.
     let problems = out_of_reach(&mut db, &opts.url).await;
+    let uses = uses_left_out(&mut db).await;
     let lines = catalog(&mut db).await;
     let left = left_out(&mut db, schemas).await;
     let roles = named_roles(&mut db).await;
     let new = new_database(&mut db).await;
     let realtime = platform_publication_of_all_tables(&mut db).await;
     db.close().await;
-    let problems = problems?;
+    let mut problems = problems?;
+    problems.extend(uses?);
     let mut roles = roles?;
     let new = new?;
     if !problems.is_empty() {

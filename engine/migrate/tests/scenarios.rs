@@ -10097,6 +10097,45 @@ async fn init_leaves_out_other_tools_objects_on_mysql() {
     assert!(has(&schema, "pt_osc_reports_orders_upd"), "{schema}");
 }
 
+/// What of the project's uses a table every comparison leaves out (a view over another tool's table
+/// or over a history table, a foreign key to one) is refused by init, naming each, since init.sql
+/// couldn't make it; and init writes nothing.
+async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &str) {
+    p.exec(sql).await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, "This database's schema uses tables Reylo leaves out");
+    assert_has!(&out, named);
+    assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
+    let Some(p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create table orders (id integer primary key); create table awsdms_ddl_audit (c_key bigserial primary key, c_tag varchar(24));
+         create view audit_summary as select count(*) as n from awsdms_ddl_audit;
+         create table _prisma_migrations (id text primary key); create table seen (migration text references _prisma_migrations (id));",
+        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
+    )
+    .await;
+    forget(&url).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_a_left_out_table_on_mysql() {
+    let Some(p) = P::new(Dialect::Mysql).await else { return };
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create table orders (id integer primary key); create table _prisma_migrations (id varchar(36) primary key);
+         create view migration_count as select count(*) as n from _prisma_migrations;",
+        r"view migration_count uses table _prisma_migrations",
+    )
+    .await;
+}
+
 /// Outside a file of Cloudflare's runtime, which alone refuses `_cf_` names, a table named so is the
 /// project's, as is one named as Cloudflare's or Wrangler's own but defined otherwise. Litestream's
 /// tables, which it makes in every database it replicates, are not.
