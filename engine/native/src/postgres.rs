@@ -487,6 +487,8 @@ fn lost(message: &str) -> Value {
 /// Unix socket either.
 async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
     let Parsed { mut config, check, root, identity: client_cert } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
+    #[cfg(not(target_family = "wasm"))]
+    dsql_login(&mut config).await.map_err(|message| json!({ "status": "error", "message": message }))?;
     let identity = client_cert.as_ref().map(|(cert, key, password)| tls::Identity { cert, key, password: *password });
     let timeout = config.get_connect_timeout().copied().unwrap_or(CONNECT_TIMEOUT) + Duration::from_secs(1);
     let each = bridge.is_none().then(|| config.clone());
@@ -543,6 +545,27 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
         }
         Ok(result) => result,
     }
+}
+
+/// The login of an Aurora DSQL endpoint, whose password is an IAM token: a URL that names one and
+/// carries no password gets a token signed now, for `admin` where it names no user. It is signed
+/// again for each connection, since a connection lives for an hour at most and a token for minutes.
+/// A password the URL carries is a token someone generated, and is kept.
+#[cfg(not(target_family = "wasm"))]
+async fn dsql_login(config: &mut Config) -> Result<(), String> {
+    if config.get_password().is_some() {
+        return Ok(());
+    }
+    let Some(tokio_postgres::config::Host::Tcp(host)) = config.get_hosts().first().cloned() else { return Ok(()) };
+    let Some(region) = crate::dsql::region(&host).map(String::from) else { return Ok(()) };
+    if config.get_user().is_none_or(str::is_empty) {
+        config.user(crate::dsql::ADMIN);
+    }
+    let user = config.get_user().unwrap_or(crate::dsql::ADMIN).to_string();
+    // Reading the credentials may run the AWS CLI, which can take a moment.
+    let token = tokio::task::spawn_blocking(move || crate::dsql::token_now(&host, &region, &user, &|key| std::env::var(key).ok())).await.map_err(|e| format!("the DSQL login did not finish: {e}"))??;
+    config.password(token);
+    Ok(())
 }
 
 /// What each address of the URL's hosts answers on its own, once a connection to all of them failed.
@@ -761,6 +784,7 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
         Some(other) => return Err(format!("ssl={other} is none of true, false, no-verify and a mode sslmode takes: write sslmode=require, sslmode=verify-ca or sslmode=verify-full")),
     };
     let mode = mode.or(flag).or_else(|| env("PGSSLMODE"));
+    let mode_given = mode.is_some();
     let root = root.or_else(|| env("PGSSLROOTCERT"));
     let identity = match (cert.or_else(|| env("PGSSLCERT")), key_file.or_else(|| env("PGSSLKEY"))) {
         (Some(cert), Some(key)) => Some((cert, key, password)),
@@ -781,6 +805,13 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     };
     // Channel binding needs TLS to bind to.
     let ssl = if binding.as_deref() == Some("require") { SslMode::Require } else { ssl };
+    // An Aurora DSQL endpoint takes TLS only, with a certificate of Amazon's public roots: the default
+    // is to check it, and a login token never goes over a connection that was not.
+    #[cfg(not(target_family = "wasm"))]
+    let dsql = !mode_given && file.is_none() && !system && hosts.first().is_some_and(|host| crate::dsql::region(host).is_some());
+    #[cfg(target_family = "wasm")]
+    let dsql = false;
+    let (ssl, check) = if dsql { (SslMode::Require, Check::Full) } else { (ssl, check) };
     let text = if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) };
     let mut config: Config = text.parse().map_err(|e: tokio_postgres::Error| format!("cannot read the URL: {e}"))?;
     if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
@@ -792,6 +823,11 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
         if let Some(port) = env("PGPORT") {
             config.port(port.parse().map_err(|_| format!("PGPORT={port} is not a port"))?);
         }
+    }
+    // A DSQL cluster's one built-in role is `admin`, which no system user is named after.
+    #[cfg(not(target_family = "wasm"))]
+    if config.get_user().is_none_or(str::is_empty) && !named_user && env("PGUSER").is_none() && matches!(config.get_hosts().first(), Some(tokio_postgres::config::Host::Tcp(host)) if crate::dsql::region(host).is_some()) {
+        config.user(crate::dsql::ADMIN);
     }
     // An empty user is none, as libpq reads `postgres://:secret@h/d`; an empty `user=` is the
     // system's, as libpq reads it too.

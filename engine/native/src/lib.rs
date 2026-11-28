@@ -145,6 +145,9 @@ pub mod clickhouse;
 pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+/// Amazon Aurora DSQL's IAM login token, which a connection to its endpoint signs for itself.
+#[cfg(all(feature = "postgres", not(target_family = "wasm")))]
+pub mod dsql;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(any(feature = "postgres", feature = "mysql"))]

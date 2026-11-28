@@ -1950,6 +1950,7 @@ dependencies = [
  "reylo-engine-mysql",
  "reylo-engine-postgres",
  "reylo-engine-sqlite",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

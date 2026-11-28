@@ -12,7 +12,7 @@ description = "Reylo's analysis engine for a Rust host: each database's engine b
 # None by default: a host names the databases it reads.
 default = []
 # Each database: its engine, the answers to its needs over its client, and its program.
-postgres = ["dep:reylo-engine-postgres", "tls", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
+postgres = ["dep:reylo-engine-postgres", "tls", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:ring"]
 mysql = ["dep:reylo-engine-mysql", "tls", "dep:mysql_async"]
 sqlite = ["dep:reylo-engine-sqlite", "dep:rusqlite"]
 # ClickHouse is reached over its HTTP interface, with the client the `reylo` binary already fetches
@@ -65,6 +65,8 @@ rustls-pki-types = { version = "1", features = ["std"], optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rustls-platform-verifier = { version = "0.6", optional = true }
+# Signs an Aurora DSQL login token (src/dsql.rs); the TLS above already links it.
+ring = { version = "0.17", optional = true }
 
 # The WebAssembly component (engine/wasip2) has no operating system's certificate store.
 [target.'cfg(target_family = "wasm")'.dependencies]
