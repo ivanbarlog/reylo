@@ -25,7 +25,7 @@
 import type { Dialect } from "./execute.ts";
 import { POSTGRES_CODES } from "./error-codes-postgres.ts";
 import { MYSQL_CODES } from "./error-codes-mysql.ts";
-import type { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
+import { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
 import { SQLITE_CODES } from "./error-codes-sqlite.ts";
 // `QueryError` reaches the dialects' types through an import of this file itself: TypeScript names a
 // type reached through an import as written, `PostgresQueryError`, and one declared in the same file
@@ -216,8 +216,8 @@ export type SqliteQueryError<N extends SqliteNarrowing | undefined = undefined> 
 /** What an error ClickHouse raised holds beside its code. */
 export interface ClickhouseErrorFields extends Error {
   readonly name: "QueryError";
-  /** The error's name, as the server gave it, as `"UNKNOWN_TABLE"`: one ClickHouse 26.10 defines, or one a newer server added; undefined where the server named none. */
-  readonly code: ClickhouseCode | (string & {}) | undefined;
+  /** The error's name, as `"UNKNOWN_TABLE"`; undefined for a number the list does not define, as a newer server's may be. */
+  readonly code: ClickhouseCode | undefined;
   /** The error's number, as `60`: ClickHouse's own, which its message opens with. */
   readonly number: number;
   /** The server's message, as `Unknown table expression identifier 'events' in scope SELECT * FROM events`. */
@@ -246,7 +246,7 @@ const record = (e: unknown): Record<string, unknown> | undefined => (typeof e ==
 
 // One reader per database, each named by its database's half of the run time alone (src/execute.ts,
 // `Runtime`), so a bundle holds the readers and the lists of the databases its queries are written
-// for. ClickHouse's list is the types' alone: the server names its error in the message.
+// for.
 
 /** The error Postgres raised that `error` is, or undefined where it is another. */
 export function readPostgresError(error: unknown): PostgresQueryError | undefined {
@@ -276,21 +276,18 @@ export function readSqliteError(error: unknown): SqliteQueryError | undefined {
 /**
  * The error ClickHouse raised that `error` is, or undefined where it is another: the client's
  * ClickHouseError, or the error Reylo reads off the end of a result (src/decode-clickhouse.ts),
- * each with the server's number and the name the server gave it, which each keeps as `type` and
- * the message ends with. The message is the server's without the code it opens with and the name
- * and version it ends with.
+ * each with the server's number, which names the error from ClickHouse's own list. The message is
+ * the server's without the code it opens with and the name and version it ends with.
  */
 export function readClickhouseError(error: unknown): ClickhouseQueryError | undefined {
   const e = record(error);
   if (!e || typeof e.message !== "string" || typeof e.code !== "string" || !/^\d+$/.test(e.code)) return undefined;
   const number = Number(e.code);
-  const named = typeof e.type === "string" && NAME.test(e.type) ? e.type : /\(([A-Z][A-Z0-9_]+)\)(?:\s*\(version .*\))?\s*$/.exec(e.message)?.[1];
-  const code = named;
+  let code: ClickhouseCode | undefined;
+  for (const [first, names] of CLICKHOUSE_CODES) if (number >= first && number < first + names.length) code = names[number - first];
   const message = e.message.replace(/^Code: \d+\.\s*/, "").replace(/^DB::Exception:\s*/, "").replace(/\s*\(version .*\)\s*$/, "").replace(/\s*\([A-Z][A-Z0-9_]+\)\s*$/, "").trim();
   return new DatabaseError(message, error, { code, number }) as ClickhouseQueryError;
 }
-
-const NAME = /^[A-Z][A-Z0-9_]+$/;
 
 function postgresError(error: unknown) {
   const e = record(error);

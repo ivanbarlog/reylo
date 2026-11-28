@@ -12,12 +12,12 @@ import { build } from "esbuild";
 import type { Dialect } from "../src/execute.ts";
 import { DRIVERS, ROOT } from "./helpers.ts";
 
-/** Each dialect's drivers and error codes: ClickHouse names its errors itself, so its list is the types' alone. */
+/** Each dialect's drivers and error codes. */
 const OWN: Record<Dialect, string[]> = {
   postgres: ["src/decode.ts", "src/error-codes-postgres.ts"],
   mysql: ["src/decode-mysql.ts", "src/error-codes-mysql.ts"],
   sqlite: ["src/decode-sqlite.ts", "src/error-codes-sqlite.ts"],
-  clickhouse: ["src/decode-clickhouse.ts"],
+  clickhouse: ["src/decode-clickhouse.ts", "src/error-codes-clickhouse.ts"],
 };
 
 /** Text only another dialect's half of the run time, or a part a module passes, holds: a bundle without them holds none of it. */
