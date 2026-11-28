@@ -9,8 +9,8 @@ import { nativeBinary } from "../src/native.ts";
 import { DRIVERS, driver } from "./helpers.ts";
 
 // A project on Turso's own engine whose SQL holds its full-text index, which Reylo's SQLite can't
-// read: every command reaches the file through the project's @tursodatabase/database, and shadow
-// databases build the index as an ordinary one.
+// read: every command reaches the file, and its shadow databases, through the project's
+// @tursodatabase/database.
 function reylo(root: string, args: string[]) {
   const env: NodeJS.ProcessEnv = { ...process.env, REYLO_NODE: process.execPath };
   delete env.CI;
@@ -57,12 +57,17 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   ok(reylo(root, ["migrate", "dev"]));
   ok(reylo(root, ["migrate", "status"]));
 
+  // A migration can use the index, since its shadows are on Turso's engine too.
+  writeFileSync(join(root, "reylo", "migrations", "20991231000000_backfill.sql"), "update docs set title = 'kiwi' where fts_match(content, 'kiwi') and title is null;\n");
+  ok(reylo(root, ["migrate", "dev"]));
+  ok(reylo(root, ["migrate", "status"]));
+
   // reylo run reads through Turso's engine too, and the index answers a search.
   const ran = reylo(root, ["run", "select content from docs where fts_match(content, 'kiwi')"]);
   ok(ran);
   assert.match(ran.out, /kiwi venture/);
   const db = await connect(join(root, "dev.db"), { experimental: ["index_method"] });
-  await db.exec("update docs set title = 'tropical fruit' where id = 1");
+  await db.exec("update docs set title = 'tropical fruit' where title = 'kiwi'");
   const found = (await (await db.prepare("select id from docs where fts_match(title, 'tropical') and fts_match(content, 'kiwi')")).all()) as { id: number }[];
   assert.deepEqual(found.map((r) => Number(r.id)), [1]);
   await db.close();
@@ -80,16 +85,17 @@ test("reylo migrate init reads a file that already holds a full-text index", asy
   ok(reylo(root, ["migrate", "status"]));
 });
 
-test("reylo migrate refuses an index method Turso's engine doesn't have, and says what it needs where the project has no Turso", async () => {
+test("reylo migrate refuses an index method no engine has, and says what it needs where the project has no Turso", async () => {
   const root = project("reylo-migrate-turso-missing-", false);
   const plain = new DatabaseSync(join(root, "dev.db"));
   plain.exec("create table docs (id integer primary key, body text)");
   plain.close();
   ok(reylo(root, ["migrate", "init"]));
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using ftx (body);\n");
+  // A method Turso's engine doesn't have is no SQL of Turso's: SQLite refuses it, and nothing reaches the file.
   const typo = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(typo.status, 0);
-  assert.match(typo.out, /unknown index method ftx: Turso's engine has fts and toy_vector_sparse_ivf/);
+  assert.match(typo.out, /near "using": syntax error/);
   // A real one runs on the file through Turso's engine alone, which this project doesn't have: the file stays SQLite's.
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);

@@ -69,6 +69,7 @@ impl Options {
 
     /// Whether the project's SQL holds Turso's own, an index of one of its access methods, which only
     /// Turso's engine runs ([`crate::turso`]).
+    #[cfg(feature = "cli")]
     pub fn turso_engine(&self) -> bool {
         let files = self.migrations().map(|(files, _)| files).unwrap_or_default();
         files.iter().any(|m| crate::turso::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::turso::uses_own_sql(&s))
@@ -10625,9 +10626,10 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
         Dialect::Sqlite => {
             let rows = db
                 .rows(&format!(
-                    "select sql from sqlite_schema where sql is not null and {} and name not in (select name from pragma_table_list where type = 'shadow')
+                    "select sql from sqlite_schema where sql is not null and {} and {} and name not in (select name from pragma_table_list where type = 'shadow')
                     order by case type when 'table' then 0 when 'index' then 1 when 'view' then 2 else 3 end, rowid",
-                    crate::catalog::sqlite_project("tbl_name")
+                    crate::catalog::sqlite_project("tbl_name"),
+                    crate::catalog::NOT_TURSO_STORAGE
                 ))
                 .await?;
             Ok(format!("{}\n", rows.iter().map(|r| format!("{};", r.text("sql"))).collect::<Vec<_>>().join("\n\n")))

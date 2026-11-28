@@ -6,11 +6,9 @@
 //!
 //! So a project whose SQL holds such an index, or whose file does, reaches its file through its own
 //! `@tursodatabase/database`, the release the app runs, which a JavaScript runtime hosts ([`Host`]):
-//! nothing else ever writes it. A shadow database stays on SQLite, and builds such an index as an
-//! ordinary one on the same columns, its method and options kept in comments SQLite keeps with it
-//! ([`exec_shadow`]): SQLite's own rules then hold it as Turso's engine does (a renamed column or
-//! table rewrites it, a column it indexes can't be dropped, its name can't be taken twice), and what
-//! reads the shadow's schema sees Turso's statement again ([`shown`]).
+//! nothing else writes it. Its shadow databases are files on the same engine, through the same
+//! (`Server::Sqlite`'s `turso`), so that what Turso's engine takes or refuses, and how it keeps its
+//! own SQL, holds in a shadow as it does in the file.
 
 use crate::db::{Answer, Row, Session, Table};
 use crate::sql::{split_statements, Statement, TokenKind};
@@ -24,9 +22,6 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The access methods of Turso's engine that a project's index may name.
 const METHODS: &[&str] = &["fts", "toy_vector_sparse_ivf"];
-
-/// The comment that keeps an index's method, or its options, in a shadow's ordinary index.
-const KEPT: &str = "/*reylo:";
 
 /// Whether the SQLite file at `path` holds Turso's own SQL, which SQLite refuses it for, or a
 /// runtime already hosts it for this command.
@@ -43,22 +38,13 @@ pub fn holds_own_sql(path: &str) -> bool {
 }
 
 /// Whether `sql` holds an index of one of Turso's access methods, which only Turso's engine runs. An
-/// index of a method it doesn't have is no SQL of Turso's: a shadow refuses it ([`exec_shadow`]).
+/// index of a method it doesn't have is no SQL of Turso's, and SQLite refuses it.
 pub fn uses_own_sql(sql: &str) -> bool {
-    sql.to_ascii_lowercase().contains("using") && split_statements(sql, Dialect::Sqlite).iter().any(|s| method_index(s).is_some_and(|i| METHODS.contains(&i.method.as_str())))
+    sql.to_ascii_lowercase().contains("using") && split_statements(sql, Dialect::Sqlite).iter().any(|s| method_index(s).is_some_and(|m| METHODS.contains(&m.as_str())))
 }
 
-/// An index of an access method, `create [unique] index … on … using <method> (…) [with (…)]`: the
-/// byte ranges, in the text the statement was read from, of the statement, its `using <method>` and
-/// its `with (…)`, and the method.
-struct MethodIndex {
-    whole: (usize, usize),
-    using: (usize, usize),
-    with: Option<(usize, usize)>,
-    method: String,
-}
-
-fn method_index(s: &Statement) -> Option<MethodIndex> {
+/// The access method of an index of one, `create [unique] index … on … using <method> (…)`.
+fn method_index(s: &Statement) -> Option<String> {
     let t = &s.tokens;
     let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
     if !word(0, "CREATE") || !(word(1, "INDEX") || (word(1, "UNIQUE") && word(2, "INDEX"))) {
@@ -67,79 +53,7 @@ fn method_index(s: &Statement) -> Option<MethodIndex> {
     let on = t.iter().position(|x| x.kind == TokenKind::Word && x.upper() == "ON")?;
     let using = (on..t.len()).find(|&k| word(k, "USING"))?;
     let method = t.get(using + 1).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted))?;
-    let open = using + 2;
-    if t.get(open).is_none_or(|x| x.text != "(") {
-        return None;
-    }
-    // The column list's own `)`, then a `with (…)` after it, to the statement's end.
-    let mut depth = 0;
-    let close = (open..t.len()).find(|&k| {
-        depth += match t[k].text.as_str() {
-            "(" => 1,
-            ")" => -1,
-            _ => 0,
-        };
-        depth == 0
-    })?;
-    let with = (word(close + 1, "WITH") && t.get(close + 2).is_some_and(|x| x.text == "(")).then(|| (t[close + 1].start, t[t.len() - 1].end));
-    Some(MethodIndex { whole: (t[0].start, t[t.len() - 1].end), using: (t[using].start, method.end), with, method: method.text.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase() })
-}
-
-/// Runs `sql` on a SQLite shadow database as SQLite does, but for an index of one of Turso's access
-/// methods, which it builds as an ordinary index on the same columns, its `using <method>` and its
-/// `with (…)` kept in comments: SQLite keeps a statement's comments in `sqlite_schema` and in the
-/// rewrites a rename makes. An access method Turso's engine doesn't have is refused, as it refuses
-/// one. Only a shadow takes this: a file is written by Turso's engine alone.
-pub fn exec_shadow(conn: &rusqlite::Connection, sql: &str) -> Result<(), Error> {
-    if !sql.to_ascii_lowercase().contains("using") {
-        return conn.execute_batch(sql).map_err(crate::db::sqlite_error);
-    }
-    for statement in split_statements(sql, Dialect::Sqlite) {
-        let Some(index) = method_index(&statement) else {
-            conn.execute_batch(&statement.text).map_err(crate::db::sqlite_error)?;
-            continue;
-        };
-        if !METHODS.contains(&index.method.as_str()) {
-            return Err(Error(format!("unknown index method {}: Turso's engine has {}", index.method, METHODS.join(" and "))));
-        }
-        // The ranges are in `sql`, which the statement was read from.
-        let kept = |range: (usize, usize)| -> Result<String, Error> {
-            let part = &sql[range.0..range.1];
-            if part.contains("*/") {
-                return Err(Error(format!("an index's options can't hold */: {part}")));
-            }
-            Ok(format!("{KEPT}{part}*/"))
-        };
-        let end = index.with.map_or(index.whole.1, |w| w.0);
-        let mut ordinary = format!("{}{}{}", &sql[index.whole.0..index.using.0], kept(index.using)?, &sql[index.using.1..end]);
-        if let Some(with) = index.with {
-            ordinary.push_str(&kept(with)?);
-        }
-        conn.execute_batch(&ordinary).map_err(crate::db::sqlite_error)?;
-    }
-    Ok(())
-}
-
-/// A value read from a shadow database, with what [`exec_shadow`] kept in comments written back as
-/// the statement Turso's engine has: `create index docs_fts on docs using fts (body)`.
-pub fn shown(text: String) -> String {
-    if !text.contains(KEPT) {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find(KEPT) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + KEPT.len()..];
-        let Some(end) = after.find("*/") else {
-            rest = &rest[at..];
-            break;
-        };
-        out.push_str(&after[..end]);
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
-    out
+    t.get(using + 2).is_some_and(|x| x.text == "(").then(|| method.text.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
 }
 
 /// The script the JavaScript runtime runs: it opens the file through the project's own
@@ -167,7 +81,8 @@ const SCRIPT: &str = r#"
       return;
     }
     const { connect } = await import(pathToFileURL(entry).href);
-    db = await connect(file, { experimental: ["index_method"] });
+    // The features a file may use that Turso's engine opens only when asked to, none of which changes how it writes one that doesn't.
+    db = await connect(file, { experimental: ["index_method", "views", "strict", "generated_columns", "without_rowid", "custom_types"] });
     send({ id: 0, ready: true });
   } catch (e) {
     send({ id: 0, error: String((e && e.message) || e) });
@@ -207,6 +122,7 @@ const MARK: &str = "\u{1e}reylo ";
 /// the last of them.
 pub struct Host {
     runtime: Arc<tokio::sync::Mutex<Runtime>>,
+    root: std::path::PathBuf,
 }
 
 struct Runtime {
@@ -232,7 +148,7 @@ impl Host {
     /// Opens `path` through the `@tursodatabase/database` the project at `root` resolves.
     pub async fn open(path: &str, root: &Path) -> Result<Host, Error> {
         if let Some(runtime) = hosted(path) {
-            return Ok(Host { runtime });
+            return Ok(Host { runtime, root: root.to_path_buf() });
         }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
         let refused = |why: &str| Error(format!("{path} is reached through the project's @tursodatabase/database, since only Turso's engine reads and writes an index `using fts`, and {why}"));
@@ -257,7 +173,7 @@ impl Host {
         }
         let runtime = Arc::new(tokio::sync::Mutex::new(runtime));
         RUNTIMES.lock().unwrap().insert(key(path), Arc::downgrade(&runtime));
-        Ok(Host { runtime })
+        Ok(Host { runtime, root: root.to_path_buf() })
     }
 
     async fn call(&self, mut request: serde_json::Value) -> Result<serde_json::Value, Error> {
@@ -320,6 +236,10 @@ impl Session for Host {
         Dialect::Sqlite
     }
 
+    fn turso_root(&self) -> Option<std::path::PathBuf> {
+        Some(self.root.clone())
+    }
+
     fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
         Box::pin(async move {
             let table = self.table(sql, usize::MAX).await?.unwrap_or_default();
@@ -351,57 +271,13 @@ impl Session for Host {
 mod tests {
     use super::*;
 
-    fn shadow() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        exec_shadow(&conn, "create table docs (id integer primary key, body text, title text); create view v as select title from docs").unwrap();
-        conn
-    }
-
-    fn indexes(conn: &rusqlite::Connection) -> Vec<String> {
-        let mut s = conn.prepare("select sql from sqlite_schema where type = 'index' order by name").unwrap();
-        s.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| shown(r.unwrap())).collect()
-    }
-
     #[test]
-    fn a_shadow_builds_an_index_of_turso_s_methods_as_an_ordinary_one_and_shows_turso_s_statement() {
-        let conn = shadow();
-        exec_shadow(&conn, "insert into docs (body) values ('kiwi');\n  -- the search\n  create index docs_fts on docs using fts (body) with (tokenizer = 'ngram'); create index docs_id on docs (id)").unwrap();
-        assert_eq!(indexes(&conn), ["CREATE INDEX docs_fts on docs using fts (body) with (tokenizer = 'ngram')", "CREATE INDEX docs_id on docs (id)"]);
-        // SQLite's own rules hold it, as Turso's engine does: a rename rewrites it, and its column can't be dropped.
-        exec_shadow(&conn, "alter table docs rename column body to content; alter table docs rename to articles").unwrap();
-        assert_eq!(indexes(&conn)[0], "CREATE INDEX docs_fts on \"articles\" using fts (content) with (tokenizer = 'ngram')");
-        assert!(exec_shadow(&conn, "alter table articles drop column content").is_err());
-        assert!(exec_shadow(&conn, "create index docs_fts on articles using fts (title)").is_err());
-        exec_shadow(&conn, "create index if not exists docs_fts on articles using fts (title)").unwrap();
-        exec_shadow(&conn, "drop index docs_fts").unwrap();
-        assert_eq!(indexes(&conn), ["CREATE INDEX docs_id on \"articles\" (id)"]);
-        // A view's column still can't be dropped from under it.
-        exec_shadow(&conn, "create index t_fts on articles using fts (content)").unwrap();
-        assert!(exec_shadow(&conn, "alter table articles drop column title").is_err());
-    }
-
-    #[test]
-    fn a_shadow_refuses_what_turso_s_engine_refuses_of_such_an_index() {
-        let conn = shadow();
-        let e = exec_shadow(&conn, "create index docs_x on docs using ftx (body)").unwrap_err();
-        assert_eq!(e.0, "unknown index method ftx: Turso's engine has fts and toy_vector_sparse_ivf");
-        assert!(exec_shadow(&conn, "create index docs_fts on nowhere using fts (body)").is_err());
-        assert!(exec_shadow(&conn, "create index docs_fts on docs using fts (nothing)").is_err());
-        assert!(exec_shadow(&conn, "create index docs on docs using fts (body)").is_err());
-    }
-
-    #[test]
-    fn a_project_s_sql_is_turso_s_own_where_it_holds_an_index_of_a_method() {
+    fn a_project_s_sql_is_turso_s_own_where_it_holds_an_index_of_one_of_its_methods() {
         assert!(uses_own_sql("create table t (a); create index t_fts on t using fts (a);"));
-        assert!(!uses_own_sql("create virtual table t using fts5 (a); select 'using x';"));
+        assert!(uses_own_sql("create unique index \"t v\" on t using toy_vector_sparse_ivf (e)"));
+        assert!(!uses_own_sql("create virtual table t using fts5 (a); select 'using fts (a)';"));
         assert!(!uses_own_sql("create index t_a on t (a)"));
         assert!(!uses_own_sql("create index t_x on t using ftx (a)"));
-    }
-
-    #[test]
-    fn what_a_shadow_keeps_in_comments_reads_back_as_turso_s_statement() {
-        assert_eq!(shown("create index x on t /*reylo:using fts*/ (a) /*reylo:with (k = 'v')*/".into()), "create index x on t using fts (a) with (k = 'v')");
-        assert_eq!(shown("select '/*reylo:'".into()), "select '/*reylo:'");
     }
 
     #[test]

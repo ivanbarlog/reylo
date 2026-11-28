@@ -178,6 +178,11 @@ pub(crate) fn sqlite_project(tbl: &str) -> String {
 /// them, so they are never the project's: no catalog, diff, dump or wipe reads them.
 pub const NOT_TURSO_OWN: &str = r"not like '\_\_turso\_internal\_%' escape '\'";
 
+/// A condition on a `sqlite_schema` row that holds for every one but an index of Turso's engine's
+/// own, `using backing_btree`, which holds another index's data: a vector index keeps two, named
+/// after it, on its table (`<name>_inverted_index`, `<name>_stats`), which go with it.
+pub const NOT_TURSO_STORAGE: &str = r"coalesce(sql, '') not like '%using backing\_btree%' escape '\'";
+
 /// The table Turso's engine keeps an `AUTOINCREMENT` table's sequence in: this, then the table's name
 /// in lowercase.
 const TURSO_SEQUENCE: &str = "__turso_internal_seq___turso_internal_autoincrement_";
@@ -2273,7 +2278,7 @@ const SQLITE_TABLE_CONSTRAINT: &[&str] = &["constraint", "primary", "unique", "c
 
 async fn sqlite(db: &mut Db) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    let rows = db.rows(&format!("select type, name, tbl_name as tbl, sql from sqlite_schema where {}", sqlite_project("tbl_name"))).await?;
+    let rows = db.rows(&format!("select type, name, tbl_name as tbl, sql from sqlite_schema where {} and {NOT_TURSO_STORAGE}", sqlite_project("tbl_name"))).await?;
     let options: BTreeMap<String, Row> = db.rows("select name, strict, wr from pragma_table_list where schema = 'main'").await?.into_iter().map(|r| (r.text("name").to_string(), r)).collect();
     for r in rows {
         let Some(sql) = r.get("sql") else { continue };
