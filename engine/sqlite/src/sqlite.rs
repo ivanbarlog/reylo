@@ -2261,7 +2261,7 @@ impl Analyzer<'_> {
             // A REAL with `'subsec'`, as the time value or a modifier (`unixepoch('subsec')`).
             "unixepoch" => {
                 let time = read_time(&n.args);
-                Fact::new(if time.subsec == Some(false) { "integer" } else { "real" }, time.always)
+                Fact::new(match time.subsec { Some(false) => "integer", Some(true) => "real", None => "number" }, time.always)
             }
             // A conversion it does not know makes `strftime` NULL (`strftime('%Q')`).
             "strftime" => Fact::new("text", n.args.first().and_then(literal_text).is_some_and(strftime_format) && read_time(n.args.get(1..).unwrap_or_default()).always),
@@ -3948,9 +3948,11 @@ fn total_nulls(arg: &Fact) -> Nulls {
 struct TimeRead {
     /// Whether it always reads them ([`read_time`]).
     always: bool,
-    /// Whether `'subsec'` or `'subsecond'`, in any case, stands as the time value (the current
-    /// time, as `'now'` is) or as a modifier, which makes `unixepoch` a REAL; `None` where a
-    /// modifier is no literal. A time value that is no literal is read as no `'subsec'`.
+    /// Whether `'subsec'` or `'subsecond'`, in any case, holds when the modifiers are read, which
+    /// makes `unixepoch` a REAL: set by the time value (the current time, as `'now'` is) or a
+    /// modifier, and cleared by a `'utc'` that converts the time, which SQLite reads it afresh
+    /// for; `None` where that may go either way. A time value that is no literal is read as no
+    /// `'subsec'`.
     subsec: Option<bool>,
 }
 
@@ -3969,19 +3971,18 @@ fn is_subsec(text: &str) -> bool {
 /// first `'unixepoch'`) whose modifiers keep it in range; and only for literal modifiers that
 /// cannot fail on it.
 fn read_time(args: &[Node]) -> TimeRead {
-    let subsec = match args.split_first() {
-        None => Some(false),
-        Some((value, modifiers)) => {
-            let set = |m: &Node| literal_text(m).is_some_and(is_subsec);
-            if set(value) || modifiers.iter().any(set) {
-                Some(true)
-            } else if modifiers.iter().all(|m| literal_text(m).is_some()) {
-                Some(false)
-            } else {
-                None
-            }
-        }
-    };
+    let mut subsec = Some(args.first().and_then(literal_text).is_some_and(is_subsec));
+    for m in args.iter().skip(1) {
+        subsec = match literal_text(m) {
+            Some(m) if is_subsec(m) => Some(true),
+            // `'utc'` converts a time not known to be UTC, after `'localtime'` or on SQLite before
+            // 3.46.0 the current time too, and the time it converts to has no `'subsec'`.
+            Some(m) if m.eq_ignore_ascii_case("utc") => subsec.filter(|s| !s),
+            Some(_) => subsec,
+            // A modifier that is no literal may be either.
+            None => None,
+        };
+    }
     TimeRead { always: always_reads(args), subsec }
 }
 
@@ -4835,12 +4836,17 @@ mod tests {
         }
         assert_eq!(typed("unixepoch()"), ("integer".into(), false));
         assert_eq!(typed("unixepoch('now', 'subsec')"), ("real".into(), false));
-        assert_eq!(typed("unixepoch('now', fmt)"), ("real".into(), true));
+        assert_eq!(typed("unixepoch('now', fmt)"), ("number".into(), true));
         // `'subsec'` as the time value is the current time, which `unixepoch` gives as a REAL.
         assert_eq!(typed("unixepoch('subsec')"), ("real".into(), false));
         assert_eq!(typed("unixepoch('SUBSECOND', 'start of day', '+0.125 seconds')"), ("real".into(), false));
         assert_eq!(typed("unixepoch(placed_at, 'subsec')"), ("real".into(), true));
         assert_eq!(typed("unixepoch('subsec ')"), ("integer".into(), true));
+        // A `'utc'` that converts the time reads it afresh, with no `'subsec'`.
+        assert_eq!(typed("unixepoch('subsec', 'localtime', 'utc')"), ("number".into(), false));
+        assert_eq!(typed("unixepoch('subsec', 'utc', 'subsec')"), ("real".into(), false));
+        assert_eq!(typed("unixepoch('now', 'utc')"), ("integer".into(), false));
+        assert_eq!(typed("unixepoch('now', 'subsec', fmt)"), ("number".into(), true));
         for expr in ["date('subsec')", "datetime('subsecond', 'localtime')", "julianday('SubSec')", "strftime('%f', 'subsec')", "timediff('subsec', 'now')"] {
             assert!(!nullable(expr), "{expr}");
         }
@@ -6851,7 +6857,7 @@ mod tests {
         /// or reads as another, `'subsec'` among them at either place.
         const TIMES: &[&str] = &[
             "'now'", "'NOW'", "'subsec'", "'SubSec'", "'subsecond'", "'subsec '", "'2020-01-02'", "'2020-01-02 03:04:05.5'", "'12:30'", "0", "2460000.5", "1700000000", "-1", "1e18", "'a'", "''",
-            "current_timestamp", "'unixepoch'", "'+1 day'", "'+0.125 seconds'", "'start of day'", "'localtime'", "'weekday 7'", "'auto'",
+            "current_timestamp", "'unixepoch'", "'utc'", "'+1 day'", "'+0.125 seconds'", "'start of day'", "'localtime'", "'weekday 7'", "'auto'",
         ];
 
         /// `k` arguments from [`TIMES`]: every combination of up to two, and 400 of three, the
@@ -6885,7 +6891,8 @@ mod tests {
                 let a = analyze_ddl(&format!("select {c} as v"), &[], &Extras::default()).analysis;
                 assert!(a.diagnostics.is_empty(), "{c}: {:?}", a.diagnostics);
                 let (ty, nullable) = col(&a, "v");
-                if answer == "null" && !nullable || answer != "null" && answer != ty {
+                let typed = answer == ty || ty == "number" && matches!(answer.as_str(), "integer" | "real");
+                if answer == "null" && !nullable || answer != "null" && !typed {
                     wrong.push(format!("{c}: typed {ty}{}, SQLite answers {answer}", if nullable { "?" } else { "" }));
                 }
             }
