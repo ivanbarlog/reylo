@@ -25,10 +25,10 @@ jobs:
   live:
     # The role, in the repository variable AWS_DSQL_ROLE_ARN, may create, read, tag and delete DSQL
     # clusters and connect as admin (dsql:CreateCluster, GetCluster, DeleteCluster, TagResource,
-    # DbConnectAdmin).
+    # DbConnectAdmin): the run's cluster, and the shadow clusters its migrations make.
     if: ${{ vars.AWS_DSQL_ROLE_ARN != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,7 +64,7 @@ jobs:
         env:
           DATABASE_URL: ${{ steps.cluster.outputs.url }}
           REYLO_ENGINE_PATH: ${{ github.workspace }}/target/release/reylo
-        run: ./run.sh
+        run: ./run.sh --shadows
       - if: always() && steps.cluster.outputs.id != ''
         env:
           ID: ${{ steps.cluster.outputs.id }}

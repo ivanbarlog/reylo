@@ -11,9 +11,10 @@ ln -sfn ../../.. node_modules/reylo   # nub install removes the link
 aws dsql create-cluster --no-deletion-protection-enabled --tags purpose=reylo-dsql
 export DATABASE_URL=postgres://<id>.dsql.<region>.on.aws/postgres AWS_PROFILE=<profile>
 ./run.sh                              # ends with "ok"
+./run.sh --shadows                    # also migrate new, dev and db introspect, on shadow clusters
 aws dsql delete-cluster --identifier <id>
 ```
 
 The URL carries no password: Reylo signs a token for `admin` from the AWS credentials it finds. The script drops what it made, but a cluster costs nothing idle, so delete it when done.
 
-The shadow clusters of `reylo migrate new`, `dev` and `db push` are not run here: each command makes and deletes clusters of its own.
+With `--shadows`, `reylo migrate new`, `dev` and `db introspect` run too. Each makes two or three shadow clusters and deletes them, so the run takes several minutes, and the AWS role needs `dsql:CreateCluster`, `GetCluster`, `TagResource` and `DeleteCluster`.

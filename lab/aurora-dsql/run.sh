@@ -31,5 +31,23 @@ nub run check
 echo "== a second deploy is up to date"
 "$reylo" migrate deploy | grep -q "Up to date"
 
-"$reylo" run "drop table books" "drop table authors" "drop table __reylo_migrations" >/dev/null
+if [ "${1:-}" = "--shadows" ]; then
+  # The commands that make shadow clusters: each makes and deletes two or three, a minute or more.
+  echo "== migrate new, with a new table and a column added with a default, on shadow clusters"
+  cp reylo/schema.sql /tmp/reylo-dsql-schema.sql
+  trap 'cp /tmp/reylo-dsql-schema.sql reylo/schema.sql; rm -f reylo/migrations/*_reviews*.sql' EXIT
+  sed -i.bak 's/  joined_at timestamptz not null default now()/  joined_at timestamptz not null default now(),\n  verified boolean default false/' reylo/schema.sql && rm -f reylo/schema.sql.bak
+  printf '\ncreate table reviews (\n  id uuid primary key default gen_random_uuid(),\n  book_id uuid not null references books (id),\n  stars int not null check (stars between 1 and 5)\n);\n\ncreate index async reviews_book_idx on reviews (book_id);\n' >> reylo/schema.sql
+  "$reylo" migrate new reviews
+  grep -q "create index async reviews_book_idx" reylo/migrations/*_reviews*.sql
+  grep -q "references books(id)" reylo/migrations/*_reviews*.sql
+  echo "== migrate dev applies them"
+  "$reylo" migrate dev
+  "$reylo" migrate status | grep -q "Unchanged since its last migration"
+  echo "== db introspect writes SQL DSQL runs"
+  "$reylo" db introspect | grep -q "create index async reviews_book_idx"
+  "$reylo" run "drop table reviews" >/dev/null
+fi
+
+"$reylo" run "drop table if exists reviews" "drop table books" "drop table authors" "drop table __reylo_migrations" >/dev/null
 echo "ok"
