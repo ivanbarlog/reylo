@@ -9486,7 +9486,7 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             }
             match follow.iter_mut().find(|(r, _, o, _)| r.as_str() == rel && o.as_str() == old) {
                 Some((_, _, _, names)) => {
-                    if !names.iter().any(|n| n == new) {
+                    if !names.iter().any(|n| *n == new) {
                         names.push(new.to_string());
                     }
                 }
