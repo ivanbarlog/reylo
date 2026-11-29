@@ -9471,17 +9471,32 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             where c.relkind in ('v', 'm') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
+    // Each view column of a renamed column's name, with every name the renames give it: a view's
+    // column is matched by its name alone, so two columns of that name renamed apart leave it
+    // ambiguous, and the view is made again as the plan writes it.
+    let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
     for (old, new) in renamed {
         let (old, new) = (bare(old), bare(new));
         for v in views.iter().filter(|v| quote_ident(v.text("name")) == old) {
             let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
             let id = format!("{word} {rel}");
             let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
-            // Once, where columns of one name in two tables are renamed alike.
-            let statement = format!("alter {word} {rel} rename column {old} to {new}");
-            if differs && !views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) && !out.contains(&statement) {
-                out.push(statement);
+            if !differs || views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
+                continue;
             }
+            match follow.iter_mut().find(|(r, _, o, _)| r.as_str() == rel && o.as_str() == old) {
+                Some((_, _, _, names)) => {
+                    if !names.iter().any(|n| n == new) {
+                        names.push(new.to_string());
+                    }
+                }
+                None => follow.push((rel.to_string(), word, old.to_string(), vec![new.to_string()])),
+            }
+        }
+    }
+    for (rel, word, old, names) in &follow {
+        if let [new] = names.as_slice() {
+            out.push(format!("alter {word} {rel} rename column {old} to {new}"));
         }
     }
     for (_, new) in renamed {
