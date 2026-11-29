@@ -1,4 +1,7 @@
 expression_collation.sql: many (e: text(¬NUL)) -> { id: int8 } key (id)
+expression_domain_collation.sql: many () -> { id: int4 } key (id)
+expression_named_like_collate.sql: at_most_one (r: text(¬NUL)) -> { id: int4 }
+expression_result_collation.sql: many () -> { id: int4 } key (id)
 partial_bpchar_literal.sql: many (e: text(¬NUL)) -> { id: int4 } key (id)
 partial_char_literal.sql: many (e: text(¬NUL)) -> { id: int4 } key (id)
 partial_literal.sql: at_most_one (e: text(¬NUL)) -> { id: int4 }

@@ -609,6 +609,7 @@ pub fn parse_plpgsql(sql: &str) -> Result<String, String> {
     crate::postgres::on_deep_stack(|| {
         let tree = crate::postgres::parse(sql, 0).map_err(|e| match e {
             crate::postgres::Error::Parse(m) | crate::postgres::Error::Scan(m) => m,
+            crate::postgres::Error::TooDeep => crate::postgres::TOO_DEEP.to_string(),
         })?;
         let mut out = String::from("[\n");
         let mut any = false;

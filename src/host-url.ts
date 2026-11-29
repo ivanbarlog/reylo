@@ -1,9 +1,9 @@
 // What the host does to a database's URL before its engine opens it (src/engine.ts). The files a
 // Postgres URL names (`sslrootcert`, `sslcert`, `sslkey`) are resolved as libpq resolves them, from
 // this process's working directory, so that the engine, a process of its own, reads the same file;
-// and a URL that names a Unix socket (Postgres's `host=/dir`, or `PGHOST=/dir` where the URL names
-// no host, and mysql2's `socketPath`) is opened through a bridge, a TCP port on the loopback
-// interface that this thread pipes to the socket, since the engine connects over TCP alone
+// and a URL that names a Unix socket (Postgres's `host=/dir` and mysql2's `socketPath`) is opened
+// through a bridge, a TCP port on the loopback interface that this thread pipes to the socket,
+// since the engine connects over TCP alone
 // (engine/native). The server sees a connection on its socket, which peer authentication
 // (Postgres's `peer`, MySQL's `auth_socket`) trusts as this process's user, so the bridge admits the
 // engine's own connections alone: each carries the bridge's token, which only the engine is given
@@ -33,7 +33,7 @@ const TOKEN_TIMEOUT = 10_000;
  * `url` as the engine opens it: files resolved, a Unix socket bridged. On Windows,
  * where Node opens no Unix socket, a Postgres URL that names one is an Unreachable that says so.
  */
-export async function hostUrl(url: string, env: Record<string, string | undefined> = process.env, platform: NodeJS.Platform = process.platform): Promise<HostUrl> {
+export async function hostUrl(url: string, platform: NodeJS.Platform = process.platform): Promise<HostUrl> {
   const postgres = /^postgres(ql)?:\/\//i.test(url);
   const mysql = /^mysql:\/\//i.test(url);
   if (!postgres && !mysql) return { url, close: () => {} };
@@ -44,7 +44,7 @@ export async function hostUrl(url: string, env: Record<string, string | undefine
     if (!FILES.includes(key) || value === "" || value === "system") return pair;
     return `${key}=${encodeURIComponent(resolve(value))}`;
   });
-  const socket = postgres ? postgresSocket(base, pairs, env) : mysqlSocket(pairs);
+  const socket = postgres ? postgresSocket(base, pairs) : mysqlSocket(pairs);
   if (!socket) return { url: join(base, pairs), close: () => {} };
   if (postgres && platform === "win32") {
     throw new Unreachable(new Error(`the URL names the Unix socket ${socket.path}, which Node cannot open on Windows: name the server's host and port, as host=localhost&port=5432`));
@@ -57,17 +57,18 @@ export async function hostUrl(url: string, env: Record<string, string | undefine
 
 /**
  * The socket file a Postgres URL names, as libpq reads it: a `host` that is a directory, in the
- * query or percent-encoded in the authority, or `PGHOST` where the URL names no host at all, and the
- * port's file in it (the URL's port, else `PGPORT`, else 5432).
+ * query or percent-encoded in the authority, and the port's file in it (the URL's port, else 5432).
+ * The URL alone names it: `PGHOST` and `PGPORT` are never read, as the engine reads none of libpq's
+ * variables.
  */
-function postgresSocket(base: string, pairs: string[], env: Record<string, string | undefined>): { path: string; params: string[] } | undefined {
+function postgresSocket(base: string, pairs: string[]): { path: string; params: string[] } | undefined {
   const params = Object.fromEntries(pairs.map(splitPair));
   const authority = /^[a-z]+:\/\/(?:[^@/?]*@)?([^/?]*)/i.exec(base)?.[1] ?? "";
   const [, encodedHost = "", authorityPort] = /^(.*?)(?::(\d+))?$/.exec(authority) ?? [];
-  const host = params.host ?? (encodedHost ? decodeURIComponent(encodedHost) : params.hostaddr ? undefined : env.PGHOST);
+  const host = params.host ?? (encodedHost ? decodeURIComponent(encodedHost) : undefined);
   if (!host?.startsWith("/") || host.includes(",")) return undefined;
-  // A `port=` the query names, even empty, takes no `PGPORT`: libpq reads an empty one as 5432.
-  const port = params.port !== undefined ? params.port || "5432" : authorityPort || env.PGPORT || "5432";
+  // A `port=` the query names, even empty, replaces the URL's: libpq reads an empty one as 5432.
+  const port = params.port !== undefined ? params.port || "5432" : authorityPort || "5432";
   // Its TLS settings too: a Unix socket carries none, and the bridge offers none.
   return { path: `${host.replace(/\/$/, "")}/.s.PGSQL.${port}`, params: ["host", "port", "sslmode", "ssl"] };
 }

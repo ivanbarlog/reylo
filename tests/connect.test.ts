@@ -5,8 +5,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect, createServer, type AddressInfo, type Server } from "node:net";
-import { libpqEnvironment, Session } from "../src/analyze.ts";
-import { engine, reason, Unreachable, withVariables } from "../src/engine.ts";
+import { Session } from "../src/analyze.ts";
+import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
@@ -40,7 +40,8 @@ test("reason reads a refused connection, an AggregateError with no message of it
 });
 
 test("the engine reports a connection the server refuses as Unreachable, on Postgres and on MySQL", async () => {
-  for (const [dialect, url] of [["postgres", "postgres://127.0.0.1:1/x"], ["mysql", "mysql://root@127.0.0.1:1/x"]] as const) {
+  // A URL that names its user, which a machine's PGUSER (a Windows runner's) would otherwise make a refusal.
+  for (const [dialect, url] of [["postgres", "postgres://postgres@127.0.0.1:1/x"], ["mysql", "mysql://root@127.0.0.1:1/x"]] as const) {
     const [r] = await Promise.allSettled([(await engine(dialect)).open(url)]);
     assert.equal(r!.status, "rejected", dialect);
     const e = (r as PromiseRejectedResult).reason;
@@ -570,29 +571,26 @@ test("the bridge opens the MySQL socket mysql2 would, socketPath before socket, 
   }
 });
 
-test("a session's variables stand in for the process's, in every case of a name on Windows", () => {
-  const env = { pgdatabase: "other", PGHOST: "h", PATH: "/bin" };
-  assert.deepEqual(withVariables(env, { PGDATABASE: undefined, PGHOST: "db" }, "win32"), { PGHOST: "db", PATH: "/bin" });
-  assert.deepEqual(withVariables(env, { PGDATABASE: undefined, PGHOST: "db" }, "linux"), { pgdatabase: "other", PGHOST: "db", PATH: "/bin" });
-  // A worker thread's copy of the environment matches names exactly, so a session reads its variables in any case there.
-  assert.deepEqual(libpqEnvironment(env, "win32"), { PGHOST: "h", PGDATABASE: "other" });
-  assert.deepEqual(libpqEnvironment(env, "linux"), { PGHOST: "h" });
-  // Of two spellings, the first in order, whichever the environment lists first.
-  assert.deepEqual(libpqEnvironment({ pgdatabase: "local", pgDatabase: "reporting" }, "win32"), { PGDATABASE: "reporting" });
-  assert.deepEqual(libpqEnvironment({ pgDatabase: "reporting", pgdatabase: "local" }, "win32"), { PGDATABASE: "reporting" });
-});
-
-test("PGHOST names the socket's directory where the URL names no host, as libpq reads it", async () => {
-  // As on a system with Unix sockets: the bridge itself is a TCP server, which every system opens.
-  const bridged = await hostUrl("postgres://u@/d", { PGHOST: "/var/run/postgresql", PGPORT: "5433" }, "linux");
-  assert.ok(bridged.bridge);
-  assert.match(bridged.url, /^postgres:\/\/u@127\.0\.0\.1:\d+\/d$/);
-  bridged.close();
-  // A `port=` the URL names, even empty, takes no PGPORT, as libpq reads it: the empty one is 5432.
-  await assert.rejects(hostUrl("postgres://u@/d?host=/var/run/postgresql&port=", { PGPORT: "5433" }, "win32"), (e: Error) => /\.s\.PGSQL\.5432,/.test(e.message));
-  // A host in the URL, or a TCP host in PGHOST, is no socket.
-  assert.equal((await hostUrl("postgres://u@db/d", { PGHOST: "/var/run/postgresql" })).bridge, undefined);
-  assert.equal((await hostUrl("postgres://u@/d", { PGHOST: "db.internal" })).bridge, undefined);
+test("the URL alone names a Unix socket: PGHOST and PGPORT are never read", async () => {
+  const saved = { PGHOST: process.env.PGHOST, PGPORT: process.env.PGPORT };
+  process.env.PGHOST = "/var/run/postgresql";
+  process.env.PGPORT = "5433";
+  try {
+    // As on a system with Unix sockets: the bridge itself is a TCP server, which every system opens.
+    assert.equal((await hostUrl("postgres://u@/d", "linux")).bridge, undefined);
+    const bridged = await hostUrl("postgres://u@/d?host=/var/run/postgresql", "linux");
+    assert.ok(bridged.bridge);
+    assert.match(bridged.url, /^postgres:\/\/u@127\.0\.0\.1:\d+\/d$/);
+    bridged.close();
+    // A port the URL leaves out is 5432, and a `port=` it names, even empty, replaces the URL's: libpq reads an empty one as 5432.
+    await assert.rejects(hostUrl("postgres://u@/d?host=/var/run/postgresql", "win32"), (e: Error) => /\.s\.PGSQL\.5432,/.test(e.message));
+    await assert.rejects(hostUrl("postgres://u@:6543/d?host=/var/run/postgresql&port=", "win32"), (e: Error) => /\.s\.PGSQL\.5432,/.test(e.message));
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
   // Node opens no Unix socket on Windows, so the URL is refused with what to write instead.
-  await assert.rejects(hostUrl("postgres://u@/d?host=/var/run/postgresql", {}, "win32"), (e: Error) => e instanceof Unreachable && /names the Unix socket \/var\/run\/postgresql\/\.s\.PGSQL\.5432, which Node cannot open on Windows: name the server's host and port/.test(e.message));
+  await assert.rejects(hostUrl("postgres://u@/d?host=/var/run/postgresql", "win32"), (e: Error) => e instanceof Unreachable && /names the Unix socket \/var\/run\/postgresql\/\.s\.PGSQL\.5432, which Node cannot open on Windows: name the server's host and port/.test(e.message));
 });

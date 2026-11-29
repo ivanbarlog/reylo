@@ -38,3 +38,18 @@ insert into vk values (1, 'a  '), (2, 'a '), (3, 'a');
 create table pidx (id int primary key, email text, status text);
 create unique index pidx_active on pidx (email) where status = 'a  ';
 insert into pidx values (1, 'a', 'a'), (2, 'a', 'a'), (3, 'a', 'a  ');
+-- An expression key is one wherever nothing it reads brings a nondeterministic collation in,
+-- whatever its text spells: `upper(collateral_ref)` names no COLLATE. A domain's collation and a
+-- function's result type's are the expression's as surely as a COLLATE: 'a' and 'A' are unique
+-- under "C", and equal under ci2.
+create table loans (id int4 primary key, collateral_ref text);
+create unique index loans_ref on loans ((upper(collateral_ref)));
+insert into loans values (1, 'a'), (2, 'b');
+create domain ci2_text as text collate ci2;
+create table dom_keys (id int4 primary key, email text);
+create unique index dom_keys_email on dom_keys (((email::ci2_text)) collate "C");
+insert into dom_keys values (1, 'a'), (2, 'A');
+create function label(int4) returns ci2_text language sql immutable as $$ select (case $1 when 1 then 'a' else 'A' end)::public.ci2_text $$;
+create table labelled (id int4 primary key, n int4);
+create unique index labelled_n on labelled ((label(n)) collate "C");
+insert into labelled values (1, 1), (2, 2);

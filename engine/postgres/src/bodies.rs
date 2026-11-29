@@ -711,6 +711,25 @@ fn split_arguments(text: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// A named argument's value, the text after its name's `=>` or `:=`, the first written outside a
+/// string, a quoted name or a comment (`x := '=>' || y`).
+fn named_value(text: &str) -> Option<&str> {
+    let lexed = lex::lex(text, Dialect::Postgres).ok()?;
+    let b = text.as_bytes();
+    let at = (0..b.len().saturating_sub(1)).find(|&i| matches!(&b[i..i + 2], b"=>" | b":=") && !lexed.opaque.iter().any(|&(s, e)| s <= i && i < e))?;
+    Some(&text[at + 2..])
+}
+
+/// A variadic argument's value, the text after the `VARIADIC` it opens with, past any comment
+/// before it (`/* why */ VARIADIC arr`).
+fn past_variadic(text: &str) -> Option<&str> {
+    let lexed = lex::lex(text, Dialect::Postgres).ok()?;
+    let start = lex::past_comments(text, &lexed, Dialect::Postgres, 0);
+    let rest = text.get(start..)?;
+    let after = rest.get(8..)?;
+    (rest[..8].eq_ignore_ascii_case("variadic") && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')).then_some(after)
+}
+
 /// Where a call's name starts and its parentheses are, in `sql`: `(name start, open, close)`.
 fn call_span(sql: &str, opaque: &[(usize, usize)], start: usize) -> Option<(usize, usize, usize)> {
     let b = sql.as_bytes();
@@ -911,8 +930,7 @@ fn arguments_of(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function,
         if let Some(("NamedArgExpr", named)) = node_of(node) {
             let name = named.get("name").and_then(Value::as_str)?;
             let at = f.input(name)?;
-            let split = text.find("=>").or_else(|| text.find(":="))?;
-            *slots.get_mut(at)? = Some(text[split + 2..].to_string());
+            *slots.get_mut(at)? = Some(named_value(text)?.to_string());
         } else {
             if position >= count && !f.variadic {
                 return None;
@@ -924,10 +942,7 @@ fn arguments_of(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function,
     if f.variadic {
         let last = count.checked_sub(1)?;
         if call.call.get("func_variadic").and_then(Value::as_bool).unwrap_or(false) {
-            let text = positional.last()?.trim();
-            let lower = text.to_ascii_lowercase();
-            let rest = lower.strip_prefix("variadic")?;
-            slots[last] = Some(text[text.len() - rest.len()..].to_string());
+            slots[last] = Some(past_variadic(positional.last()?)?.to_string());
             for (i, text) in positional[..positional.len() - 1].iter().enumerate() {
                 *slots.get_mut(i)? = Some((*text).clone());
             }
@@ -1621,6 +1636,16 @@ mod tests {
         assert_eq!(end("f.p + 1"), 3);
         assert_eq!(end("\"Odd Name\".p)"), 12);
         assert_eq!(end("\"a\"\"b\" x"), 6);
+    }
+
+    #[test]
+    fn a_named_or_variadic_argument_is_read_past_its_name_and_comments() {
+        assert_eq!(named_value(" x := '=>' || y"), Some(" '=>' || y"));
+        assert_eq!(named_value("\"a=>b\" => 1"), Some(" 1"));
+        assert_eq!(named_value("x /* := */ => 2"), Some(" 2"));
+        assert_eq!(past_variadic(" /* why */ VARIADIC arr"), Some(" arr"));
+        assert_eq!(past_variadic(" variadic\narr"), Some("\narr"));
+        assert_eq!(past_variadic(" variadics"), None);
     }
 
     #[test]

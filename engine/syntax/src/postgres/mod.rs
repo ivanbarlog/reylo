@@ -40,6 +40,9 @@ pub use walk::{Context, NodeRef};
 /// How deep a tree [`parse`] reads, in messages.
 const PARSE_DEPTH: u32 = 10_000;
 
+/// Why a tree past the bound has none.
+pub(crate) const TOO_DEEP: &str = "parse tree is nested too deeply to read";
+
 /// Why a statement has no tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -47,6 +50,8 @@ pub enum Error {
     Parse(String),
     /// The scanner refused it.
     Scan(String),
+    /// It nests deeper than the bound the caller read it to.
+    TooDeep,
 }
 
 impl std::fmt::Display for Error {
@@ -54,6 +59,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Parse(m) => write!(f, "Invalid statement: {m}"),
             Error::Scan(m) => write!(f, "Error scanning: {m}"),
+            Error::TooDeep => write!(f, "Invalid statement: {TOO_DEEP}"),
         }
     }
 }
@@ -110,7 +116,7 @@ pub fn parse_at_most(sql: &str, max_depth: u32) -> Result<pb::ParseResult> {
     match parse_statements(sql, max_depth) {
         Ok(stmts) => Ok(pb::ParseResult { version: generated::PG_VERSION_NUM, stmts }),
         Err(ParseError::Syntax(message)) => Err(Error::Parse(message)),
-        Err(ParseError::TooDeep) => Err(Error::Parse("parse tree is nested too deeply to read".to_string())),
+        Err(ParseError::TooDeep) => Err(Error::TooDeep),
     }
 }
 
@@ -470,7 +476,7 @@ pub fn parse_in_mode(text: &str, mode: i32) -> core::result::Result<nodes::V, St
     };
     parse_values_in(text, token).map_err(|e| match e {
         ParseError::Syntax(m) => m,
-        ParseError::TooDeep => "parse tree is nested too deeply to read".to_string(),
+        ParseError::TooDeep => TOO_DEEP.to_string(),
     })
 }
 

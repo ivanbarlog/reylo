@@ -1,0 +1,4 @@
+parenthesis_column.sql: many () -> { (: int4, control: int4 } key ((), (control)
+returning_domain.sql: many () -> { id: int4 } key (id)
+returning_integer.sql: at_most_one () -> { id: int4 }
+wrapped_returning_domain.sql: many () -> { id: int4 } key (id)

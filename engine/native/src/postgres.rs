@@ -1,5 +1,6 @@
-//! The Postgres program: connections over tokio-postgres, opened from a libpq URL with libpq's
-//! defaults from the environment (`PGHOST`, `PGUSER`, `PGPASSWORD`, …), with TLS as its `sslmode`,
+//! The Postgres program: connections over tokio-postgres, opened from a libpq URL alone (libpq's
+//! `PGHOST`, `PGPASSWORD` and the rest are never read, since each driver reads its own set of them
+//! its own way), with TLS as its `sslmode`,
 //! `sslrootcert`, `sslcert` and `sslkey` ask (crate::tls), and each statement analyzed over one by
 //! the replay loop of `reylo-engine`, which keeps the connection's answers between statements. A
 //! connection the server closed while it sat idle (a restart, an idle timeout) is opened again for
@@ -217,7 +218,7 @@ pub fn transaction_pooler(url: &str) -> Option<String> {
     })
 }
 
-/// Where a libpq URL connects, as this engine reads it with the variables `env` gives: its hosts,
+/// Where a libpq URL connects, as this engine reads it with the system's user that `env` gives: its hosts,
 /// host addresses, ports, user, database and options. A test holds the names of a cache's entries
 /// to it (rust/reylo-build/src/analysis.rs), so that two URLs named alike reach one database.
 #[doc(hidden)]
@@ -492,9 +493,19 @@ fn lost(message: &str) -> Value {
 /// knows it from any other local process's, and carries no TLS, which libpq does not use over a
 /// Unix socket either.
 async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
-    let Parsed { mut config, check, root, identity: client_cert } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
+    let Parsed { mut config, check, root, identity: client_cert, unread, .. } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
+    if let Some(message) = refusal(&unread) {
+        return Err(json!({ "status": "error", "message": message }));
+    }
+    // A connection that fails, however it fails, says which of libpq's variables it did not read.
+    let note = |mut answer: Value| {
+        if let Some(note) = unread_note(&unread) {
+            answer["message"] = json!(format!("{}; {note}", answer["message"].as_str().unwrap_or_default()));
+        }
+        answer
+    };
     #[cfg(not(target_family = "wasm"))]
-    dsql_login(&mut config).await.map_err(|message| json!({ "status": "error", "message": message }))?;
+    dsql_login(&mut config).await.map_err(|message| note(json!({ "status": "error", "message": message })))?;
     let identity = client_cert.as_ref().map(|(cert, key, password)| tls::Identity { cert, key, password: *password });
     let timeout = config.get_connect_timeout().copied().unwrap_or(CONNECT_TIMEOUT) + Duration::from_secs(1);
     let each = bridge.is_none().then(|| config.clone());
@@ -536,10 +547,10 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
         let _ = started.client.batch_execute("set jit = off").await;
         Ok::<Started, Value>(started)
     };
-    match tokio::time::timeout(timeout, connecting).await {
+    let outcome = match tokio::time::timeout(timeout, connecting).await {
         Err(_) => Err(json!({ "status": "unreachable", "message": "no answer within the connect timeout" })),
         Ok(Err(answer)) if answer["status"] == "unreachable" => {
-            let Some(config) = each else { return Err(answer) };
+            let Some(config) = each else { return Err(note(answer)) };
             let tls = match config.get_ssl_mode() {
                 SslMode::Disable => None,
                 _ => tls::config(check, root.as_deref(), client_cert.as_ref().map(|(cert, key, password)| tls::Identity { cert, key, password: *password })).ok().map(|mut tls| {
@@ -550,7 +561,8 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
             Err(tokio::time::timeout(timeout, each_address(&config, tls)).await.ok().flatten().unwrap_or(answer))
         }
         Ok(result) => result,
-    }
+    };
+    outcome.map_err(note)
 }
 
 /// The login of an Aurora DSQL endpoint, whose password is an IAM token: a URL that names one and
@@ -698,14 +710,18 @@ struct Parsed {
     check: Check,
     root: Option<String>,
     identity: Option<(String, String, bool)>,
+    /// libpq's variables set for parts the URL leaves out, which the connection does not read.
+    unread: Vec<&'static str>,
+    /// Whether the URL names no host, so that the connection is to `localhost`.
+    local: bool,
 }
 
 /// A URL's base without its hosts and ports, its hosts as the URL writes them, and its ports as a
 /// comma list in the hosts' order, as a query's `port` takes them. As libpq reads them, a port the
-/// URL leaves out of one of several hosts is empty, which tokio-postgres reads as 5432, and the
-/// ports are none where the URL writes one host and no port, which `PGPORT` then gives. An `@` in
-/// the login or the path is escaped, since tokio-postgres would end the login at the first, where
-/// libpq and node-postgres end it at the last.
+/// URL leaves out of one of several hosts is empty, and the ports are none where the URL writes one
+/// host and no port: tokio-postgres reads either as 5432. An `@` in the login or the path is
+/// escaped, since tokio-postgres would end the login at the first, where libpq and node-postgres
+/// end it at the last.
 fn authority(base: &str) -> (String, Vec<String>, Option<String>) {
     let Some((scheme, rest)) = base.split_once("://") else { return (base.to_string(), Vec::new(), None) };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -730,12 +746,10 @@ fn authority(base: &str) -> (String, Vec<String>, Option<String>) {
     (base, hosts, ports)
 }
 
-/// A libpq URL as tokio-postgres's configuration, what it leaves out read from the environment as
-/// libpq reads it (`env`): the host (`PGHOST`, else `localhost`, where postgres.js connects too),
-/// the port, the user (`PGUSER`, else the system's), the password, the database and the TLS settings.
 /// The endpoint and region of the Aurora DSQL cluster a connection goes to, where its first host is
-/// one (`<id>.dsql.<region>.on.aws`). Its TLS default, its login and what Reylo Migrate does on it
-/// are all decided by this, so that none of them can name a host the others do not.
+/// one (`<id>.dsql.<region>.on.aws`): the URL's, or a query's `host`. Its TLS default, its login and
+/// what Reylo Migrate does on it are all decided by this, so that none can name a host the others
+/// do not.
 fn dsql_region(config: &Config) -> Option<(String, String)> {
     #[cfg(target_family = "wasm")]
     return None;
@@ -751,7 +765,7 @@ fn dsql_region(config: &Config) -> Option<(String, String)> {
 }
 
 /// The endpoint, region and role of the Aurora DSQL cluster a libpq URL connects to, read as a
-/// connection reads it (a query's `host` and `PGHOST` included, `admin` where it names no role);
+/// connection reads it (a query's `host` included, `admin` where it names no role);
 /// none for any other server, or a URL that cannot be read.
 pub fn dsql_endpoint_of(url: &str) -> Option<(String, String, String)> {
     let parsed = parse(url, &|key| std::env::var(key).ok()).ok()?;
@@ -764,6 +778,12 @@ pub fn dsql_region_of(url: &str) -> Option<String> {
     dsql_endpoint_of(url).map(|(_, region, _)| region)
 }
 
+/// A libpq URL as tokio-postgres's configuration. The URL alone names the connection: a host it
+/// leaves out is `localhost`, where postgres.js connects too, and a user the system's (`USER`, from
+/// `env`), as libpq takes one. libpq's own variables (`PGHOST`, `PGDATABASE`, `PGPASSWORD`, …) are
+/// never read, since node-postgres, postgres.js and libpq each read their own set of them their own
+/// way, so a connection that took them would be one driver's and not another's. Those `env` sets
+/// for a part the URL leaves out are named, for a failed connection to say so (`unread`).
 fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, String> {
     let env = |key: &str| env(key).filter(|v| !v.is_empty());
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
@@ -773,11 +793,9 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     let last = |at: usize| !named[at + 1..].iter().any(|(name, _)| *name == named[at].0);
     let named: Vec<(&str, &str)> = named.iter().enumerate().filter(|(at, _)| last(*at)).map(|(_, (name, pair))| (name.as_str(), *pair)).collect();
     // The URL's own hosts and ports, which the query's replace as libpq's and node-postgres's do:
-    // tokio-postgres would add the two together, and give a host the URL writes without a port 5432
-    // before `PGPORT`. Each host is a `host` of its own, since tokio-postgres reads a query's
-    // `host=a,b` as one host named `a,b`, where libpq reads two.
+    // tokio-postgres would add the two together. Each host is a `host` of its own, since
+    // tokio-postgres reads a query's `host=a,b` as one host named `a,b`, where libpq reads two.
     let (base, hosts, ports) = authority(base);
-    let named_user = named.iter().any(|(name, _)| *name == "user");
     let (mut mode, mut flag, mut root, mut binding, mut cert, mut key_file, mut password) = (None, None, None, None, None, None, false);
     let mut kept = Vec::new();
     if !named.iter().any(|(name, _)| *name == "host") {
@@ -819,10 +837,20 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
         Some(mode @ ("disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full")) => Some(mode.to_string()),
         Some(other) => return Err(format!("ssl={other} is none of true, false, no-verify and a mode sslmode takes: write sslmode=require, sslmode=verify-ca or sslmode=verify-full")),
     };
-    let mode = mode.or(flag).or_else(|| env("PGSSLMODE"));
+    // libpq's variables set for what the URL leaves out, which a failed connection names.
+    let mut unread: Vec<&'static str> = Vec::new();
+    let mut unread_where = |name: &'static str, left_out: bool| {
+        if left_out && env(name).is_some() {
+            unread.push(name);
+        }
+    };
+    unread_where("PGSSLMODE", mode.is_none() && flag.is_none());
+    unread_where("PGSSLROOTCERT", root.is_none());
+    unread_where("PGSSLCERT", cert.is_none());
+    unread_where("PGSSLKEY", key_file.is_none());
+    let mode = mode.or(flag);
     let mode_given = mode.is_some();
-    let root = root.or_else(|| env("PGSSLROOTCERT"));
-    let identity = match (cert.or_else(|| env("PGSSLCERT")), key_file.or_else(|| env("PGSSLKEY"))) {
+    let identity = match (cert, key_file) {
         (Some(cert), Some(key)) => Some((cert, key, password)),
         (None, None) => None,
         _ => return Err("sslcert and sslkey name a client certificate together: name both".to_string()),
@@ -843,20 +871,20 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     let ssl = if binding.as_deref() == Some("require") { SslMode::Require } else { ssl };
     let text = if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) };
     let mut config: Config = text.parse().map_err(|e: tokio_postgres::Error| format!("cannot read the URL: {e}"))?;
-    if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
-        for host in env("PGHOST").unwrap_or_else(|| "localhost".to_string()).split(',') {
-            config.host(host);
-        }
+    unread_where("PGHOST", config.get_hosts().is_empty() && config.get_hostaddrs().is_empty());
+    unread_where("PGPORT", config.get_ports().is_empty());
+    unread_where("PGUSER", config.get_user().is_none_or(str::is_empty));
+    unread_where("PGPASSWORD", config.get_password().is_none());
+    unread_where("PGDATABASE", config.get_dbname().is_none());
+    unread_where("PGOPTIONS", config.get_options().is_none());
+    let local = config.get_hosts().is_empty() && config.get_hostaddrs().is_empty();
+    if local {
+        config.host("localhost");
     }
-    if config.get_ports().is_empty() {
-        if let Some(port) = env("PGPORT") {
-            config.port(port.parse().map_err(|_| format!("PGPORT={port} is not a port"))?);
-        }
-    }
-    // An Aurora DSQL endpoint, as the hosts the connection goes to name it (the URL's, a query's
-    // `host` or `PGHOST`), the one place it is decided: it takes TLS only, with a certificate of
-    // Amazon's public roots, so the default is to check it, and a login token never goes over a
-    // connection that was not; and its one built-in role is `admin`, which no system user is named after.
+    // An Aurora DSQL endpoint, as the hosts the connection goes to name it (the URL's or a query's
+    // `host`), the one place it is decided: it takes TLS only, with a certificate of Amazon's public
+    // roots, so the default is to check it, and a login token never goes over a connection that was
+    // not; and its one built-in role is `admin`, which no system user is named after.
     let dsql = dsql_region(&config).is_some();
     // Its login token is signed for its one endpoint, and a connection that fell back to another host
     // would be no DSQL's, though read as one: an endpoint is the URL's only host.
@@ -866,30 +894,13 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     }
     let (ssl, check) = if dsql && !mode_given && file.is_none() && !system { (SslMode::Require, Check::Full) } else { (ssl, check) };
     #[cfg(not(target_family = "wasm"))]
-    if dsql && config.get_user().is_none_or(str::is_empty) && !named_user && env("PGUSER").is_none() {
+    if dsql && config.get_user().is_none_or(str::is_empty) {
         config.user(crate::dsql::ADMIN);
     }
-    // An empty user is none, as libpq reads `postgres://:secret@h/d`; an empty `user=` is the
-    // system's, as libpq reads it too.
+    // An empty user is none, as libpq reads `postgres://:secret@h/d`: the system's, as libpq takes one.
     if config.get_user().is_none_or(str::is_empty) {
-        let given = if named_user { None } else { env("PGUSER") };
-        if let Some(user) = given.or_else(|| env("USER")).or_else(|| env("USERNAME")) {
+        if let Some(user) = env("USER").or_else(|| env("USERNAME")) {
             config.user(user);
-        }
-    }
-    if config.get_password().is_none() {
-        if let Some(password) = env("PGPASSWORD") {
-            config.password(password);
-        }
-    }
-    if config.get_dbname().is_none() {
-        if let Some(dbname) = env("PGDATABASE") {
-            config.dbname(dbname);
-        }
-    }
-    if config.get_options().is_none() {
-        if let Some(options) = env("PGOPTIONS") {
-            config.options(options);
         }
     }
     // WASI has sockets for TCP and UDP alone: a Unix socket is opened by the host, which bridges it
@@ -909,7 +920,55 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(CONNECT_TIMEOUT);
     }
-    Ok(Parsed { config, check, root: file, identity })
+    // The variables in libpq's order, as a reader looks for them.
+    const ORDER: [&str; 10] = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"];
+    unread.sort_by_key(|name| ORDER.iter().position(|o| o == name));
+    Ok(Parsed { config, check, root: file, identity, unread, local })
+}
+
+/// What a connection that failed says of libpq's variables set for parts its URL leaves out, which
+/// Reylo never reads: how to name each in the URL's query instead, as the parameter that names its
+/// part, which holds a socket's directory or a TLS file as well as a host or a database. The engine
+/// knows neither where its URL came from nor, behind the bridge to a Unix socket, its whole query,
+/// so it names the parameters alone.
+fn unread_note(unread: &[&str]) -> Option<String> {
+    let (last, rest) = unread.split_last()?;
+    let names = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
+    let (verb, them) = if rest.is_empty() { ("is", "it") } else { ("are", "them") };
+    fn parameter(name: &str) -> &str {
+        match name {
+            "PGHOST" => "host",
+            "PGPORT" => "port",
+            "PGUSER" => "user",
+            "PGPASSWORD" => "password",
+            "PGDATABASE" => "dbname",
+            "PGOPTIONS" => "options",
+            other => &other[2..],
+        }
+    }
+    let pairs: Vec<String> = unread.iter().map(|name| format!("{}=${{{name}}}", parameter(name).to_ascii_lowercase())).collect();
+    Some(format!("{names} {verb} set, and Reylo reads the connection from its URL alone: add {them} to its query, as {} (direct_url in .reylo.yaml can name the variables)", pairs.join("&")))
+}
+
+/// libpq's variables that choose which server, role, database or schema a connection reaches.
+const TARGET: [&str; 5] = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGOPTIONS"];
+
+/// Why a URL is refused before it connects: it leaves out a part one of libpq's variables names,
+/// one that chooses where the connection goes, so it would reach somewhere other than where libpq
+/// and the drivers that read the variable would, and a migration would run there. A password or a
+/// TLS setting it leaves out chooses nothing: a connection that needs one fails, and says so.
+fn refusal(unread: &[&str]) -> Option<String> {
+    unread.iter().any(|name| TARGET.contains(name)).then(|| unread_note(unread)).flatten()
+}
+
+/// What pg_dump's environment holds for a URL once every one of libpq's variables is removed from
+/// it, so that it reaches what the engine's connection does: `localhost` for a URL with no host,
+/// where libpq would take the default Unix socket, and the system's user for one with no user.
+pub fn libpq_defaults(url: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let Parsed { config, local, .. } = parse(url, &|key| std::env::var(key).ok())?;
+    let mut defaults: Vec<_> = local.then(|| ("PGHOST", "localhost".to_string())).into_iter().collect();
+    defaults.extend(config.get_user().map(|user| ("PGUSER", user.to_string())));
+    Ok(defaults)
 }
 
 /// What a failed call means to the host: a refused login (class 28), a database that cannot be
@@ -993,7 +1052,7 @@ mod tests {
 
     #[test]
     fn a_url_keeps_what_tokio_postgres_reads_and_reads_the_tls_parameters_itself() {
-        let Parsed { config, check, root, identity } = parse("postgres://app:p%40ss@db.example.com:5433/app?sslmode=verify-ca&sslrootcert=%2Ftmp%2Froot.pem&sslcert=%2Ftmp%2Fc.pem&sslkey=%2Ftmp%2Fc.key&sslpassword=x&application_name=x", &no_env).unwrap();
+        let Parsed { config, check, root, identity, .. } = parse("postgres://app:p%40ss@db.example.com:5433/app?sslmode=verify-ca&sslrootcert=%2Ftmp%2Froot.pem&sslcert=%2Ftmp%2Fc.pem&sslkey=%2Ftmp%2Fc.key&sslpassword=x&application_name=x", &no_env).unwrap();
         assert_eq!(config.get_ssl_mode(), SslMode::Require);
         assert_eq!(check, Check::Chain);
         assert_eq!(root.as_deref(), Some("/tmp/root.pem"));
@@ -1018,18 +1077,18 @@ mod tests {
         assert_eq!(hosts("postgres://u@localhost/d?host=/var/run/postgresql", &no_env).0, vec![Host::Unix("/var/run/postgresql".into())]);
         // The query's port alone, for the URL's one host.
         assert_eq!(hosts("postgres://u@h/d?port=6543", &no_env), (vec![tcp("h")], vec![6543], Some("d".to_string())));
-        // A port the URL leaves out is PGPORT's, as libpq reads it.
+        // A port the URL leaves out is 5432's, whatever PGPORT says.
         let env = |key: &str| (key == "PGPORT").then(|| "6544".to_string());
-        assert_eq!(hosts("postgres://u@h/d", &env).1, vec![6544]);
+        assert!(hosts("postgres://u@h/d", &env).1.is_empty());
         // Several hosts, their ports in order, an IPv6 address, and a host without a port.
         assert_eq!(hosts("postgres://u@a:1,[::1]:2,b/d", &no_env), (vec![tcp("a"), tcp("::1"), tcp("b")], vec![1, 2, 5432], Some("d".to_string())));
-        // Several hosts from the query, each its own; several from the URL with no port keep 5432 under PGPORT, as libpq's do.
+        // Several hosts from the query, each its own; several from the URL with no port keep 5432, as libpq's do.
         assert_eq!(hosts("postgres://u@/d?host=a,b&port=1,2", &no_env).0, vec![tcp("a"), tcp("b")]);
         assert_eq!(hosts("postgres://u@a,b/d", &env).1, vec![5432, 5432]);
         // An `@` in the password without a host, or in the database's name, and an escaped comma in a host's list.
         let Parsed { config, .. } = parse("postgres://u:p@ss@/my@db?host=%2Fa%2C%2Fb", &no_env).unwrap();
         assert_eq!((config.get_password(), config.get_dbname(), config.get_hosts().len()), (Some(&b"p@ss"[..]), Some("my@db"), 2));
-        // An empty `user=` is the system's user, never PGUSER's.
+        // An empty `user=` is the system's user.
         assert_eq!(parse("postgres://h/d?user=", &|key| match key { "PGUSER" => Some("ci".to_string()), "USER" => Some("me".to_string()), _ => None }).unwrap().config.get_user(), Some("me"));
         // An `@` in the password or in a value, written unescaped.
         let Parsed { config, .. } = parse("postgres://u:p@ss@h/d?user=me@tenant", &no_env).unwrap();
@@ -1044,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_url_leaves_out_is_read_from_the_environment_as_libpq_reads_it() {
+    fn the_url_alone_names_the_connection_and_libpqs_variables_are_never_read() {
         let env = |key: &str| match key {
             "PGHOST" => Some("db.internal".to_string()),
             "PGPORT" => Some("6543".to_string()),
@@ -1055,21 +1114,46 @@ mod tests {
             "PGOPTIONS" => Some("-c search_path=tenant".to_string()),
             _ => None,
         };
-        let Parsed { config, .. } = parse("postgres:///", &env).unwrap();
-        assert_eq!(config.get_hosts(), &[tokio_postgres::config::Host::Tcp("db.internal".to_string())]);
-        assert_eq!(config.get_ports(), &[6543]);
-        assert_eq!(config.get_user(), Some("ci"));
-        assert_eq!(config.get_password(), Some(&b"secret"[..]));
-        assert_eq!(config.get_dbname(), Some("app"));
-        assert_eq!(config.get_ssl_mode(), SslMode::Require);
-        assert_eq!(config.get_options(), Some("-c search_path=tenant"));
-        // An empty user is none.
-        assert_eq!(parse("postgres://:p@h/d", &env).unwrap().config.get_user(), Some("ci"));
-        // The URL's own settings come first, and a URL with no host connects to localhost.
-        let Parsed { config, .. } = parse("postgres://u:p@h:1/d?sslmode=disable", &env).unwrap();
+        // Each driver reads its own set of libpq's variables its own way, so the engine reads none:
+        // a URL that leaves everything out connects to localhost, as the system's user.
+        let with_user = |key: &str| if key == "USER" { Some("me".to_string()) } else { env(key) };
+        let Parsed { config, unread, .. } = parse("postgres:///", &with_user).unwrap();
+        assert_eq!(config.get_hosts(), &[tokio_postgres::config::Host::Tcp("localhost".to_string())]);
+        assert!(config.get_ports().is_empty());
+        assert_eq!((config.get_user(), config.get_password(), config.get_dbname(), config.get_options()), (Some("me"), None, None, None));
+        assert_eq!(config.get_ssl_mode(), SslMode::Prefer);
+        // What the URL leaves out and a variable sets, which a failed connection names, in libpq's order.
+        assert_eq!(unread, ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE"]);
+        assert_eq!(unread_note(&unread).unwrap(), "PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGOPTIONS and PGSSLMODE are set, and Reylo reads the connection from its URL alone: add them to its query, as host=${PGHOST}&port=${PGPORT}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}&options=${PGOPTIONS}&sslmode=${PGSSLMODE} (direct_url in .reylo.yaml can name the variables)");
+        // A part the URL names is no variable's to name.
+        let Parsed { config, unread, .. } = parse("postgres://u:p@h:1/d?sslmode=disable&options=-c%20x%3D1", &env).unwrap();
         assert_eq!((config.get_user(), config.get_ports(), config.get_ssl_mode()), (Some("u"), &[1u16][..], SslMode::Disable));
-        let Parsed { config, .. } = parse("postgres:///d", &|key| (key == "USER").then(|| "me".to_string())).unwrap();
-        assert_eq!((config.get_hosts(), config.get_user()), (&[tokio_postgres::config::Host::Tcp("localhost".to_string())][..], Some("me")));
+        assert!(unread.is_empty());
+        assert_eq!(unread_note(&["PGSSLROOTCERT"]).unwrap(), "PGSSLROOTCERT is set, and Reylo reads the connection from its URL alone: add it to its query, as sslrootcert=${PGSSLROOTCERT} (direct_url in .reylo.yaml can name the variables)");
+        assert_eq!(unread_note(&[]), None);
+        // A URL is refused where a variable would choose a different server, role, database or
+        // schema than it does, and only a failed connection names a password or a TLS file.
+        assert_eq!(refusal(&["PGPASSWORD", "PGDATABASE"]), unread_note(&["PGPASSWORD", "PGDATABASE"]));
+        for name in TARGET {
+            assert!(refusal(&[name]).is_some(), "{name}");
+        }
+        assert_eq!(refusal(&["PGPASSWORD", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"]), None);
+        // An empty user is none, and the system's.
+        assert_eq!(parse("postgres://:p@h/d", &with_user).unwrap().config.get_user(), Some("me"));
+        let Parsed { config, local, .. } = parse("postgres:///d", &|key| (key == "USER").then(|| "me".to_string())).unwrap();
+        assert_eq!((config.get_hosts(), config.get_user(), local), (&[tokio_postgres::config::Host::Tcp("localhost".to_string())][..], Some("me"), true));
+        // A host the URL names, in its authority, its query or as an address, is no default.
+        for url in ["postgres://h/d", "postgres:///d?host=%2Ftmp", "postgres:///d?hostaddr=127.0.0.1"] {
+            assert!(!parse(url, &no_env).unwrap().local, "{url}");
+        }
+    }
+
+    #[test]
+    fn pg_dump_takes_the_engines_defaults() {
+        // pg_dump would take the default Unix socket where the engine connects to localhost.
+        assert!(libpq_defaults("postgres:///d").unwrap().contains(&("PGHOST", "localhost".to_string())));
+        assert_eq!(libpq_defaults("postgres://u@h/d").unwrap(), [("PGUSER", "u".to_string())]);
+        assert_eq!(libpq_defaults("postgres://u@/d?host=%2Ftmp").unwrap(), [("PGUSER", "u".to_string())]);
     }
 
     #[test]
@@ -1135,6 +1219,7 @@ mod tests {
         assert_eq!(check("postgres://h/d?sslmode=require&ssl=true"), (SslMode::Require, Check::Nothing));
         let env = |key: &str| (key == "PGSSLMODE").then(|| "disable".to_string());
         assert_eq!(parse("postgres://h/d?ssl=true", &env).unwrap().config.get_ssl_mode(), SslMode::Require);
+        assert_eq!(parse("postgres://h/d", &env).unwrap().config.get_ssl_mode(), SslMode::Prefer);
         assert!(parse("postgres://h/d?ssl=sometimes", &no_env).is_err_and(|e| e.contains("sslmode=verify-full")));
     }
 
@@ -1143,14 +1228,15 @@ mod tests {
     fn an_aurora_dsql_endpoint_is_known_by_the_host_the_connection_goes_to() {
         let read = |url: &str, env: &dyn Fn(&str) -> Option<String>| parse(url, env).map(|p| (p.config.get_ssl_mode(), p.check, p.config.get_user().map(String::from), dsql_region(&p.config).map(|(_, r)| r))).unwrap();
         let dsql = (SslMode::Require, Check::Full, Some("admin".to_string()), Some("us-east-1".to_string()));
-        // The URL's host, a query's `host`, and `PGHOST`: each is checked over TLS and signed for as admin.
+        // The URL's host and a query's `host`: each is checked over TLS and signed for as admin.
         assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres", &no_env), dsql);
         assert_eq!(read("postgres://ABC123.DSQL.US-EAST-1.ON.AWS/postgres", &no_env), dsql);
         // An endpoint is named alone, or the connection could fall back to a host that is no DSQL's.
         assert!(parse("postgres://abc123.dsql.us-east-1.on.aws,db.example.com/postgres", &no_env).is_err_and(|e| e.contains("Aurora DSQL endpoint beside other hosts")));
         assert!(parse("postgres:///postgres?host=db.example.com,abc123.dsql.us-east-1.on.aws", &no_env).is_err());
         assert_eq!(read("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
-        assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())), dsql);
+        // libpq's variables name no host, a DSQL one neither.
+        assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())).3, None);
         // A query's `host` replaces the URL's, so the host the connection goes to decides, either way.
         assert_eq!(read("postgres://db.example.com/postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
         assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?host=db.example.com", &no_env).3, None);
@@ -1166,7 +1252,8 @@ mod tests {
         assert_eq!(mode("postgres://u@/d?host=/tmp"), SslMode::Disable);
         assert_eq!(mode("postgres://u@/d?host=/tmp&sslmode=require"), SslMode::Disable);
         assert_eq!(mode("postgres://u@db.example.com/d"), SslMode::Prefer);
+        // PGHOST names no socket: the URL alone does.
         let env = |key: &str| (key == "PGHOST").then(|| "/var/run/postgresql".to_string());
-        assert_eq!(parse("postgres:///d", &env).unwrap().config.get_ssl_mode(), SslMode::Disable);
+        assert_eq!(parse("postgres:///d", &env).unwrap().config.get_ssl_mode(), SslMode::Prefer);
     }
 }

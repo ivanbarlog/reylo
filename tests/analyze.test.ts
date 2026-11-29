@@ -486,7 +486,7 @@ test("an entry is named by its server and the URL's parameters that choose the d
   );
   const root = mkdtempSync(join(tmpdir(), "reylo-entry-names-"));
   writeFileSync(join(root, "package.json"), "{}");
-  // The variables libpq reads, which the engine reads from this process's environment: each case's own, and none of the machine's.
+  // libpq's variables, set for a case that sets them, and none of the machine's: a name holds none of them.
   const variables = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGOPTIONS"];
   const saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
   try {
@@ -510,74 +510,37 @@ test("an entry is named by its server and the URL's parameters that choose the d
   }
 });
 
-test("a session names its entries by libpq's variables as it started, as its connection reads them", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-entry-environment-"));
+test("a URL that leaves out what a PG variable would choose is refused, and a failed connection names the PG variables it didn't read", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-unread-variables-"));
   writeFileSync(join(root, "package.json"), "{}");
-  const saved = process.env.PGDATABASE;
-  process.env.PGDATABASE = "first";
-  const session = await Session.open(root, { DATABASE_URL: "postgres://app@db.internal/" });
-  try {
-    const before = session.entryFile("select 1");
-    process.env.PGDATABASE = "second";
-    assert.equal(session.entryFile("select 1"), before);
-    const later = await Session.open(root, { DATABASE_URL: "postgres://app@db.internal/" });
-    assert.notEqual(later.entryFile("select 1"), before);
-    await later.close();
-  } finally {
-    if (saved === undefined) delete process.env.PGDATABASE;
-    else process.env.PGDATABASE = saved;
-    await session.close();
-  }
-});
-
-test("a session's connection reads libpq's variables as the session started, so its analysis is of the database its entries name", { skip: live }, async () => {
-  const first = await postgresDatabase("reylo_env_first", "create table t (v int not null)");
-  const second = await postgresDatabase("reylo_env_second", "create table t (v text)");
-  const root = mkdtempSync(join(tmpdir(), "reylo-entry-environment-"));
-  writeFileSync(join(root, "package.json"), "{}");
-  const saved = process.env.PGDATABASE;
-  // The URL names no database: PGDATABASE does.
-  const url = new URL(first.url);
-  url.pathname = "/";
-  try {
-    process.env.PGDATABASE = new URL(first.url).pathname.slice(1);
-    const session = await Session.open(root, { DATABASE_URL: url.href });
-    // Changed before the session's first connection, which still opens the database its entries name.
-    process.env.PGDATABASE = new URL(second.url).pathname.slice(1);
+  // Only the variables each case sets, whatever the machine sets.
+  const variables = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"];
+  const saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
+  // A port nothing listens on: the URL names no database and no password, which the variables would.
+  const message = async (set: Record<string, string>) => {
+    for (const name of variables) delete process.env[name];
+    Object.assign(process.env, set);
+    const session = await Session.open(root, { DATABASE_URL: "postgres://app@127.0.0.1:1/" });
     try {
-      const typed = await session.analyze("select v from t");
-      assert.ok(typed.ok);
-      // The first database's `v`, which is never null, where the second's may be.
-      assert.ok(!typed.analysis.columns[0]!.nullable);
+      const failed = await session.analyze("select 1");
+      assert.ok(!failed.ok);
+      return failed.message;
     } finally {
       await session.close();
     }
-  } finally {
-    if (saved === undefined) delete process.env.PGDATABASE;
-    else process.env.PGDATABASE = saved;
-    await first.drop();
-    await second.drop();
-  }
-});
-
-test("a project whose env file names its database by PGDATABASE analyzes that database, as an app that loads the file connects to it", { skip: live }, async () => {
-  const first = await postgresDatabase("reylo_envfile_first", "create table t (v int not null)");
-  const root = mkdtempSync(join(tmpdir(), "reylo-env-file-"));
-  writeFileSync(join(root, "package.json"), "{}");
-  // The URL names the server alone; the file names the database, as libpq reads PGDATABASE.
-  const server = new URL(first.url);
-  server.pathname = "/";
-  writeFileSync(join(root, ".env"), `DATABASE_URL=${server.href}\nPGDATABASE=${new URL(first.url).pathname.slice(1)}\n`);
-  const session = await Session.open(root, {});
+  };
   try {
-    const typed = await session.analyze("select v from t");
-    assert.ok(typed.ok, typed.ok ? "" : typed.message);
-    assert.ok(!typed.analysis.columns[0]!.nullable);
-    assert.match(session.project.urlSource, /^DATABASE_URL in \.env, PGDATABASE in \.env$/);
-    assert.match(session.where(), /\/reylo_envfile_first_\d+$/);
+    // The database PGDATABASE names is not the one the URL reaches, so nothing connects.
+    const refused = await message({ PGDATABASE: "shop", PGPASSWORD: "s3cret" });
+    assert.ok(!refused.includes("; PG") && refused.includes("PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: add them to its query, as password=${PGPASSWORD}&dbname=${PGDATABASE} (direct_url in .reylo.yaml can name the variables)"), refused);
+    // A password chooses nothing: the connection is tried, and its failure names the variable.
+    const failed = await message({ PGPASSWORD: "s3cret" });
+    assert.ok(failed.includes("; PGPASSWORD is set, and Reylo reads the connection from its URL alone: add it to its query, as password=${PGPASSWORD} (direct_url in .reylo.yaml can name the variables)"), failed);
   } finally {
-    await session.close();
-    await first.drop();
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
 });
 
@@ -642,7 +605,7 @@ test("on a server, a URL that fails reads that server's own entry and no other's
     assert.ok(bare.ok);
     assert.deepEqual([bare.source, bare.entry], ["cache", typed.entry]);
     assert.match(bare.unverified ?? "", /^no database URL is set; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d$/);
-    // A build step prints the line once a run, however many modules it builds, and the type check's hover carries it. The process's own PG variables, as a CI runner may set, are named after the file.
+    // A build step prints the line once a run, however many modules it builds, and the type check's hover carries it. A PG variable a CI runner sets adds a note after the reason, which the line allows.
     const warned: string[] = [];
     t.mock.method(console, "warn", (line: string) => void warned.push(line));
     writeFileSync(join(root, ".env"), `DATABASE_URL=${through.href}\n`);
@@ -655,13 +618,13 @@ test("on a server, a URL that fails reads that server's own entry and no other's
       await sqlModule(join(root, "b.sql"), statement);
       const declared = (await mapper.transform!({ fileName: join(root, "a.sql"), content: statement, projectHandle })) as { text: string } & Reported;
       assert.deepEqual(reportedDiagnostics(declared), []);
-      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env(?:, PG[A-Z]+ in the environment)*\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const query: /);
+      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const query: /);
     } finally {
       await mapper.closeProject!({ projectHandle });
       for (const session of Session.opened()) await session.close();
     }
     assert.equal(warned.length, 1);
-    assert.match(warned[0]!, /^reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env(?:, PG[A-Z]+ in the environment)*\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d$/);
+    assert.match(warned[0]!, /^reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d$/);
   } finally {
     proxy.close();
     await drop();

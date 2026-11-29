@@ -942,9 +942,8 @@ pub fn transaction_pooler(url: &str, key: &str) -> Option<String> {
             None => chunk.split_once(':').map_or((chunk.to_string(), None), |(host, port)| (host.to_string(), Some(port.to_string()))),
         })
         .unzip();
-    // The query's hosts and ports replace the URL's own, as libpq reads them (a project's env files
-    // write their PGHOST and PGPORT there), and the driver tries each host in turn: every one is
-    // checked, with its own port or the one port.
+    // The query's hosts and ports replace the URL's own, as libpq reads them, and the driver tries
+    // each host in turn: every one is checked, with its own port or the one port.
     let query = url.split_once('?').map_or("", |(_, q)| q);
     let param = |name: &str| query.split('&').filter_map(|pair| pair.split_once('=')).filter(|(n, _)| crate::percent_decode(n) == name).map(|(_, v)| crate::percent_decode(v).to_ascii_lowercase()).last();
     if let Some(given) = param("host") {
@@ -1163,12 +1162,25 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     };
     let mut command = std::process::Command::new(binary);
     command.args(args).arg(&bare);
+    // pg_dump is libpq's, which would read its variables (every one named `PG…`, in any case on
+    // Windows) and its password file for what the URL leaves out: the URL alone names the
+    // connection, as every other Reylo connection's does.
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("PG"))) {
+            command.env_remove(name);
+        }
+    }
+    // A password file that does not exist, which libpq skips without a word (a device such as
+    // /dev/null it warns of, on stderr, ahead of pg_dump's own error).
+    command.env("PGPASSFILE", std::env::temp_dir().join("reylo-no-password-file").join("none"));
+    // What the engine's connection takes for what the URL leaves out, which libpq would take
+    // elsewhere: a Unix socket for no host.
+    #[cfg(feature = "cli")]
+    for (name, value) in reylo_engine::postgres::libpq_defaults(url).map_err(Error::new)? {
+        command.env(name, value);
+    }
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
-    }
-    // DSQL's one built-in role, which a URL with no user signs in as.
-    if names_dsql(url) && !bare.split_once("://").is_some_and(|(_, rest)| host_start(rest) > 0) {
-        command.env("PGUSER", "admin");
     }
     let out = command.output()?;
     if !out.status.success() {
@@ -2613,7 +2625,7 @@ mod url_tests {
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
-        // The query's port and host replace the URL's own, as a project's env files write PGPORT and PGHOST.
+        // The query's port and host replace the URL's own.
         assert!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com/postgres?port=6543", "").is_some());
         assert!(transaction_pooler("postgres://u@/neondb?host=ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
         assert_eq!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:6543/postgres?port=5432", ""), None);
@@ -2664,7 +2676,7 @@ mod tests {
     fn pg_dump_takes_a_password_from_the_query_or_the_login_in_its_environment() {
         use super::without_password;
         assert_eq!(without_password("postgres://u:p%40ss@h/db"), ("postgres://u@h/db".to_string(), Some("p@ss".to_string())));
-        // A project's env files write PGPASSWORD into the query, which wins over the login's, as libpq reads it.
+        // A password the query names wins over the login's, as libpq reads it.
         assert_eq!(without_password("postgres://u:old@h/db?sslmode=require&password=s3cret"), ("postgres://u@h/db?sslmode=require".to_string(), Some("s3cret".to_string())));
         assert_eq!(without_password("postgres://u@h/db"), ("postgres://u@h/db".to_string(), None));
     }

@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type Engine, type Lexed, type Schema } from "./engine.ts";
-import { environmentValue, packageDir, resolveProject, sqlitePath, type Dialect, type ResolvedProject } from "./project.ts";
+import { packageDir, resolveProject, sqlitePath, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
 import { NotPrepared, openProjectDrivers, placeRefusal, projectDriverVersions, type SqliteDriver } from "./sqlite-drivers.ts";
@@ -102,8 +102,6 @@ export class Session {
   /** Where the project was resolved from, and with what environment, for `#reread`. */
   readonly #dir: string;
   readonly #env: Record<string, string | undefined>;
-  /** The variables of `ENVIRONMENT` as the session started, which its connection reads too: its entries keep one name however the process's environment changes after. */
-  readonly #libpq = libpqEnvironment();
   #io: Promise<Io> | undefined;
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
@@ -152,8 +150,7 @@ export class Session {
     const { project, engine } = await openProject(dir, env);
     // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, and `dir`, which places the cache) is part of
     // the key, so a change to it in the project file reaches a running watch process.
-    // So are libpq's variables, which choose the database the connection reaches and name its entries.
-    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.cache, engine instanceof MissingEngine ? engine.message : null, libpqEnvironment()]);
+    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.cache, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
     if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env)));
     return session;
@@ -516,7 +513,7 @@ export class Session {
     const { dialect, url, root } = this.project;
     if (!url) return "";
     if (dialect === "sqlite") return sqlitePath(url, root);
-    return serverName(url, dialect, this.#libpq);
+    return serverName(url, dialect);
   }
 
   /** The database as a person names it: host, port and database, or the SQLite file. */
@@ -636,9 +633,8 @@ export class Session {
     // The engine opens the database itself: on SQLite the file the project names, and the statement
     // is prepared on the app's own SQLite drivers too, which are the app's, not the engine's.
     const target = dialect === "sqlite" ? sqlitePath(url, root) : url;
-    // libpq's variables as the session started, which name its entries, set and unset alike. On
-    // SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
-    const c = await this.#engine.open(target, Object.fromEntries(ENVIRONMENT.map((name) => [name, this.#libpq[name]])), dialect === "sqlite" ? { project: packageDir(root) } : {});
+    // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
+    const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
     let drivers: SqliteDriver[] | undefined;
     try {
       drivers = dialect === "sqlite" ? await openProjectDrivers(root, target) : undefined;
@@ -678,10 +674,10 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
  * value are kept as written, since their readers decode a value each their own way (libpq reads a
  * `+` as a plus, ClickHouse and mysql2 as a space), so that a database written two ways is at most
  * analyzed again under a name of its own. They keep the URL's order, which decides which of
- * `socket` and `socketPath` the engine opens. On Postgres, the variables the engine and the bridge
- * read for a part the URL leaves out (`ENVIRONMENT`) follow them, encoded.
+ * `socket` and `socketPath` the engine opens. The URL alone names the connection: no variable of
+ * the environment is part of it.
  */
-function serverName(url: string, dialect: Dialect, env: Record<string, string | undefined>): string {
+function serverName(url: string, dialect: Dialect): string {
   const q = url.indexOf("?");
   const [base, query] = q < 0 ? [url, ""] : [url.slice(0, q), url.slice(q + 1)];
   const s = base.indexOf("://");
@@ -691,45 +687,7 @@ function serverName(url: string, dialect: Dialect, env: Record<string, string | 
   const a = authority.lastIndexOf("@");
   const [user, host] = a < 0 ? ["", authority] : [authority.slice(0, a).split(":")[0]!, authority.slice(a + 1)];
   const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(listed(pair))) : [];
-  if (dialect === "postgres") {
-    const named = new Set(chosen.map(listed));
-    // The authority's hosts, each with its port where it writes one: an IPv6 address in brackets.
-    const hosts = host.split(",").filter(Boolean).map((chunk) => /^\[[^\]]*\](?::(.*))?$/.exec(chunk)?.[1] ?? (chunk.startsWith("[") ? undefined : chunk.split(":")[1]));
-    const leftOut: Record<(typeof ENVIRONMENT)[number], boolean> = {
-      PGHOST: hosts.length === 0 && !named.has("host") && !named.has("hostaddr"),
-      // Several hosts with no port take 5432 each, as libpq reads them.
-      PGPORT: hosts.length <= 1 && !hosts.some((port) => port) && !named.has("port"),
-      PGUSER: !user && !named.has("user"),
-      PGDATABASE: (path === "" || path === "/") && !named.has("dbname"),
-      PGOPTIONS: !named.has("options"),
-    };
-    // Each as the parameter that would name the part, so that a database has one name whether a variable or the URL names it.
-    for (const name of ENVIRONMENT) if (leftOut[name] && env[name]) chosen.push(`${PARAMETER[name]}=${encodeURIComponent(env[name])}`);
-  }
   return `${scheme}://${user}@${host}${path}${chosen.length ? `?${chosen.join("&")}` : ""}`;
-}
-
-/**
- * The variables libpq reads for a part of the URL it leaves out, as the engine reads them
- * (engine/native/src/postgres.rs), but for the system's user name, which a URL with no user takes
- * on every machine it is copied to, so that a cache built in CI is still read on a laptop.
- */
-const ENVIRONMENT = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGOPTIONS"] as const;
-
-/** The URL parameter that names the part each of `ENVIRONMENT` gives. */
-const PARAMETER: Record<(typeof ENVIRONMENT)[number], string> = { PGHOST: "host", PGPORT: "port", PGUSER: "user", PGDATABASE: "dbname", PGOPTIONS: "options" };
-
-/**
- * The variables of `ENVIRONMENT` this process has, as the engine's connection reads them when it
- * opens (src/engine.ts): on Windows in any case of a name, as Windows reads one, since a worker
- * thread's copy of the environment, as the preload's, matches names exactly, and of two spellings
- * the first in order, as Node passes a child.
- */
-export function libpqEnvironment(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Record<string, string> {
-  return Object.fromEntries(ENVIRONMENT.flatMap((name) => {
-    const value = environmentValue(env, name, platform);
-    return value ? [[name, value]] : [];
-  }));
 }
 
 /**

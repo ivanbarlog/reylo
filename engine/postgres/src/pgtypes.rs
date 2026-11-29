@@ -194,6 +194,16 @@ macro_rules! composite_fields {
     };
 }
 
+/// The oid of `array_in`, the input function of every array type: what makes a type an array is
+/// that its values are written in the array literal's grammar (`int2vector` and `oidvector` have
+/// an element type and a subscript, and are written as numbers apart by spaces).
+macro_rules! array_in {
+    () => {
+        "'pg_catalog.array_in'::pg_catalog.regproc::pg_catalog.oid"
+    };
+}
+pub(crate) use array_in;
+
 /// The columns of one `pg_type` row `t` as [`TypeRegistry::insert_rows`] reads them: the oid, the
 /// name, `typtype`, the element and base types, an enum's labels, the name a cast spells, and a
 /// composite's columns from `pg_attribute` as three arrays in attribute order (names, type oids,
@@ -220,7 +230,8 @@ macro_rules! type_columns {
     composite_fields!("(SELECT ds.description FROM pg_catalog.pg_description ds WHERE ds.objoid OPERATOR(pg_catalog.=) t.typrelid \
       AND ds.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND ds.objsubid OPERATOR(pg_catalog.=) a.attnum::pg_catalog.int4)"), ", \
     (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) t.oid \
-      AND c.casttarget OPERATOR(pg_catalog.=) ANY ('{114,3802}'::pg_catalog.oid[])))")
+      AND c.casttarget OPERATOR(pg_catalog.=) ANY ('{114,3802}'::pg_catalog.oid[]))), \
+    t.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!())
     };
 }
 
@@ -360,6 +371,9 @@ impl TypeRegistry {
             .map(|(oid, name, typtype, elem, base, cast)| {
                 let mut row = vec![Value::from(*oid), Value::from(*name), Value::from(*typtype), Value::from(*elem), Value::from(*base), Value::Null, Value::from(*cast)];
                 row.extend([Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::from("pg_catalog"), subtype(*oid)]);
+                // pg_catalog's arrays are the types it names after their elements, as `_int4`: a
+                // fixed list, whose every other type is written in a grammar of its own.
+                row.extend([Value::from(-1), Value::Null, Value::Null, Value::from(false), Value::from(*elem != 0 && name.starts_with('_'))]);
                 row
             })
             .collect();
@@ -397,9 +411,10 @@ impl TypeRegistry {
             let subtype = row.get(14).and_then(as_u32).filter(|s| *s != 0);
             let typmod = row.get(15).map_or(-1, as_i32);
             let json_cast = row.get(18).and_then(as_bool).unwrap_or(false);
+            let array = row.get(19).and_then(as_bool).unwrap_or(false);
             let name = name.to_string();
             let kind = match typtype {
-                "b" | "p" if elem != 0 && name.starts_with('_') => TypeKind::Array,
+                "b" | "p" if elem != 0 && array => TypeKind::Array,
                 "b" => TypeKind::Base,
                 "e" => TypeKind::Enum,
                 "d" => TypeKind::Domain,
@@ -922,9 +937,18 @@ mod tests {
         vec![json!(90001), json!("users"), json!("c"), json!(0), json!(0), Value::Null, json!("users"), json!(["id", "name", "tags"]), oids, json!([true, false, false])]
     }
 
-    /// The fifteen columns of TYPE_QUERY for a type with no composite columns.
+    /// The columns of TYPE_QUERY for a type with no composite columns, and that is no array.
     fn row(oid: u32, name: &str, typtype: &str, elem: u32, base: u32, delimiter: &str, namespace: &str, subtype: u32) -> Vec<Value> {
-        vec![json!(oid), json!(name), json!(typtype), json!(elem), json!(base), Value::Null, json!(name), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, json!(delimiter), json!(namespace), json!(subtype)]
+        let mut row = vec![json!(oid), json!(name), json!(typtype), json!(elem), json!(base), Value::Null, json!(name), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, json!(delimiter), json!(namespace), json!(subtype)];
+        row.extend([json!(-1), Value::Null, Value::Null, json!(false), json!(false)]);
+        row
+    }
+
+    /// The columns of TYPE_QUERY for an array of `elem`, whose input function is `array_in`.
+    fn array_row(oid: u32, name: &str, elem: u32) -> Vec<Value> {
+        let mut row = row(oid, name, "b", elem, 0, ",", "public", 0);
+        row[19] = json!(true);
+        row
     }
 
     #[test]
@@ -967,7 +991,7 @@ mod tests {
         let mut out = Vec::new();
         registry.missing(90001, &mut out);
         assert_eq!(out, vec![90002, 90003]);
-        registry.insert_rows(&[row(90002, "user_id", "d", 0, 20, ",", "public", 0), row(90003, "_mood", "b", 90004, 0, ",", "public", 0)]);
+        registry.insert_rows(&[row(90002, "user_id", "d", 0, 20, ",", "public", 0), array_row(90003, "_mood", 90004)]);
         let mut out = Vec::new();
         registry.missing(90001, &mut out);
         assert_eq!(out, vec![90004]);
@@ -990,9 +1014,9 @@ mod tests {
         // its base type's delimiter.
         registry.insert_rows(&[
             row(90001, "geometry", "b", 0, 0, ":", "public", 0),
-            row(90002, "_geometry", "b", 90001, 0, ",", "public", 0),
+            array_row(90002, "_geometry", 90001),
             row(90003, "place", "d", 0, 90001, ":", "public", 0),
-            row(90004, "_place", "b", 90003, 0, ",", "public", 0),
+            array_row(90004, "_place", 90003),
         ]);
         assert_eq!(registry.delimiter(90002).as_deref(), Some(":"));
         assert_eq!(registry.delimiter(90004).as_deref(), Some(":"));
@@ -1000,6 +1024,17 @@ mod tests {
         assert_eq!(registry.render(90004).short(), "public.place?[]");
         // A comma, and a host that predates the column, leave it out.
         assert_eq!(registry.delimiter(1009), None);
+    }
+
+    #[test]
+    fn an_array_is_a_type_written_as_an_array_literal_whatever_its_name() {
+        let mut registry = TypeRegistry::with_builtins();
+        // A base type of a user's named with an underscore, whose elements are int4 and whose
+        // values are written by its own input function, and an array named with none, as a
+        // renamed element's array may be.
+        registry.insert_rows(&[row(90001, "_pair", "b", 23, 0, ",", "public", 0), array_row(90002, "pairs", 90001)]);
+        assert_eq!(registry.get(90001).unwrap().kind, TypeKind::Base);
+        assert_eq!(registry.get(90002).unwrap().kind, TypeKind::Array);
     }
 
     /// Each type modifier as Postgres 18 stores it (`atttypmod`, read off a table of these columns)

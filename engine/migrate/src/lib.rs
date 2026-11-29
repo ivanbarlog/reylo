@@ -155,7 +155,7 @@ pub fn redact(url: &str) -> String {
 }
 
 /// The URL without a `password` its query names (a name read decoded, as libpq reads one), and the
-/// last of them, decoded, as libpq takes it: a project's env files write their `PGPASSWORD` there.
+/// last of them, decoded, as libpq takes it.
 /// A credential in the query is as secret as one in the login, so whatever leaves out the login's
 /// for a command line, a message or a cache's key leaves out this one too.
 pub fn without_query_password(url: &str) -> (String, Option<String>) {
@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(redact("mysql://u:pa/ss@h:3306/db?charset=utf8mb4"), "mysql://…@h:3306/db?charset=utf8mb4");
         assert_eq!(redact("mysql://u:pa?ss@h:3306/db"), "mysql://…@h:3306/db");
         assert_eq!(redact("sqlite://app.db"), "sqlite://app.db");
-        // A password the query names, as a project's env files write PGPASSWORD, is left out too.
+        // A password the query names is left out too.
         assert_eq!(redact("postgres://u@h/db?sslmode=require&password=s3cret"), "postgres://…@h/db?sslmode=require");
         // In a Postgres URL a `#` is part of a value, as libpq reads it, so a password after one still goes.
         assert_eq!(redact("postgres://h/db?%70assword=s3cret#x"), "postgres://h/db");

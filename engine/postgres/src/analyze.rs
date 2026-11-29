@@ -148,9 +148,9 @@ thread_local! {
 }
 
 fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
-    let parsed = crate::stack::parse(sql).map_err(|e| match clean_parse_error(&e.to_string()) {
-        m if crate::stack::too_deep(&m) => AnalyzeError::TooDeep,
-        m => AnalyzeError::Parse(m),
+    let parsed = crate::stack::parse(sql).map_err(|e| match e {
+        syntax::postgres::Error::TooDeep => AnalyzeError::TooDeep,
+        e => AnalyzeError::Parse(clean_parse_error(&e.to_string())),
     })?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(AnalyzeError::NotOneStatement(parsed.protobuf.stmts.len()));

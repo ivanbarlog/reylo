@@ -40,12 +40,7 @@ macro_rules! catalog {
     };
 }
 
-/// The oid of `array_in`, the input function of every array type.
-macro_rules! array_in {
-    () => {
-        "'pg_catalog.array_in'::pg_catalog.regproc::pg_catalog.oid"
-    };
-}
+use crate::pgtypes::array_in;
 
 /// The name of the relation of oid `$oid`, as text.
 macro_rules! relname {

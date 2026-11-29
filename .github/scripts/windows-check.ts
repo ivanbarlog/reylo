@@ -154,7 +154,8 @@ if (pg && certs) {
   check("Postgres, relative TLS files", `${pg}?sslmode=verify-ca&sslrootcert=certs/root.crt&sslcert=certs/client.crt&sslkey=certs/client.key`, { tsc: false });
   // Direct TLS, which the server takes only with the ALPN protocol `postgresql` (Postgres 17 and later).
   check("Postgres, direct TLS negotiation", `${pg}?sslmode=verify-full&sslnegotiation=direct&sslrootcert=${encodeURIComponent(join(elsewhere, "root.crt"))}${client(elsewhere)}`, { tsc: false });
-  check("Postgres, PGSSL* in the environment", pg, { tsc: false, env: { PGSSLMODE: "verify-ca", PGSSLROOTCERT: join(elsewhere, "root.crt"), PGSSLCERT: "certs\\client.crt", PGSSLKEY: join(project, "certs", "client.key") } });
+  // libpq's TLS variables are never read: the server refuses a login with no certificate, and the refusal names them.
+  check("Postgres, PGSSL* in the environment", pg, { tsc: false, env: { PGSSLMODE: "verify-ca", PGSSLROOTCERT: join(elsewhere, "root.crt"), PGSSLCERT: "certs\\client.crt", PGSSLKEY: join(project, "certs", "client.key") }, refused: /PGSSLMODE, PGSSLROOTCERT, PGSSLCERT and PGSSLKEY are set, and Reylo reads the connection from its URL alone/ });
   check("Postgres, NODE_EXTRA_CA_CERTS", `${pg}?sslrootcert=system${client(join(project, "certs"))}`, { tsc: false, env: { NODE_EXTRA_CA_CERTS: join(elsewhere, "root.crt") } });
   // MySQL over TCP and over a named pipe, as mysql2's socketPath names one on Windows; Postgres's
   // socket directory, which Node cannot open on Windows, is refused with what to write instead.

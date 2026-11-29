@@ -85,10 +85,6 @@ fn needed_here(sql: &str) -> bool {
             _ => false,
         }
     }
-    // A subquery is a second SELECT at the least.
-    if sql.to_ascii_lowercase().matches("select").count() < 2 {
-        return false;
-    }
     crate::stack::parse(sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_some_and(|tree| walk(&tree))
 }
 
@@ -625,5 +621,9 @@ mod tests {
         assert!(!needed("select id from users where id in (select user_id from posts)"));
         assert!(!needed("select count(name) from users"));
         assert!(!needed("with p as (select 1) select * from p"));
+        // A subquery with no second SELECT written: a RETURNING's, an ARRAY of a TABLE, a VALUES.
+        assert!(needed("update posts set title = $1 returning (select count(body) from comments where post_id = posts.id)"));
+        assert!(needed("select array(table tags)"));
+        assert!(needed("select (values (1))"));
     }
 }

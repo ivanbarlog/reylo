@@ -45,11 +45,20 @@ DATABASE_URL=sqlite:./app.db
 DATABASE_URL=clickhouse+http://default@localhost:8123/app
 ```
 
-Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query. You can interpolate other variables from your environment to construct a connection string.
+Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
+
+Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD` or the other PG variables. Interpolate variables from your environment to build it:
 
 ```yaml title=".reylo.yaml"
 # the default is ${DATABASE_URL}
-direct_url: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:5432/app
+direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
+```
+
+A variable goes into the URL as written, so keep a value that holds `&`, `#` or `%` percent-encoded in a variable of its own:
+
+```yaml title=".reylo.yaml"
+# DB_PASSWORD holds p%26ss, for the password p&ss
+direct_url: postgres://app:${DB_PASSWORD}@db:5432/app
 ```
 
 A variable can fall back, as in a shell, when it is unset or empty:

@@ -144,20 +144,8 @@ pub const CHECKS_QUERY: &str = concat!(
     " OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.int2'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.int4'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.float4'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.float8'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.numeric'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.uuid'::pg_catalog.regtype::pg_catalog.oid]) \
         OR t.typcategory OPERATOR(pg_catalog.=) 'A'::pg_catalog.\"char\")"
 );
-/// Whether each column of the named relations refuses null in a row the relation itself holds, for
-/// a parameter written to it ([`Engine::nullable_params`]): `(relation, attnum, column, whether its
-/// NOT NULL or a domain of its type's declared NOT NULL refuses it, or the relation is a view, whose
-/// columns say nothing of what the table or the rule or trigger behind it takes, the enforced CHECKs
-/// of the table that read the column, the CHECKs of every domain of its type, a generated column's
-/// expression, the relation's partitions and children at every depth, whether it is partitioned,
-/// where its partitioning may route a NULL in the column to no partition, its partitions' bounds
-/// ([`routes_null_nowhere`]), and whether it is a view)`, each CHECK and expression as the server
-/// prints it. A CHECK refuses null where it is false wherever the column is NULL ([`refuses_null`]); a NOT VALID one still checks every row
-/// written. A foreign table's CHECKs and generated columns check nothing, and are left out. A CHECK
-/// `NOT ENFORCED` (PostgreSQL 18), which checks nothing, is the one the server prints with those
-/// words last. `$1` is `text[]` of relation names as the statement writes them, schema-qualified or
-/// resolved through the search path, `$2` how many; the relation is named as `$1` names it.
-pub const REFUSES_NULL_QUERY: &str = concat!(
+// The query of the rows [`REFUSES_NULL_QUERY`] documents, with `$enforced` the condition a CHECK meets to count.
+macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
     "WITH RECURSIVE rels(name, oid) AS (SELECT DISTINCT x.name, c.oid FROM ",
     cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "x"),
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
@@ -178,8 +166,9 @@ pub const REFUSES_NULL_QUERY: &str = concat!(
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum AND t.typnotnull), \
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
         WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) \
-          AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" \
-          AND NOT (pg_catalog.pg_get_constraintdef(k.oid) OPERATOR(pg_catalog.~~) '% NOT ENFORCED'::pg_catalog.text)), \
+          AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" ",
+    $enforced,
+    "), \
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
@@ -196,7 +185,28 @@ pub const REFUSES_NULL_QUERY: &str = concat!(
       c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
-);
+) } }
+/// Whether each column of the named relations refuses null in a row the relation itself holds, for
+/// a parameter written to it ([`Engine::nullable_params`]): `(relation, attnum, column, whether its
+/// NOT NULL or a domain of its type's declared NOT NULL refuses it, or the relation is a view, whose
+/// columns say nothing of what the table or the rule or trigger behind it takes, the enforced CHECKs
+/// of the table that read the column, the CHECKs of every domain of its type, a generated column's
+/// expression, the relation's partitions and children at every depth, whether it is partitioned,
+/// where its partitioning may route a NULL in the column to no partition, its partitions' bounds
+/// ([`routes_null_nowhere`]), and whether it is a view)`, each CHECK and expression as the server
+/// prints it. A CHECK refuses null where it is false wherever the column is NULL ([`refuses_null`]); a NOT VALID one still checks every row
+/// written. A foreign table's CHECKs and generated columns check nothing, and are left out, and so
+/// is a CHECK `NOT ENFORCED`, which `conenforced` says (PostgreSQL 18; before it every CHECK is
+/// enforced, and the column does not exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1`
+/// is `text[]` of relation names as the statement writes them, schema-qualified or resolved
+/// through the search path, `$2` how many; the relation is named as `$1` names it.
+pub const REFUSES_NULL_QUERY: &str = refuses_null_query!("AND k.conenforced ");
+/// [`REFUSES_NULL_QUERY`] for a server before PostgreSQL 18 ([`Trust::jsonb_casts_raise`] says which).
+pub const REFUSES_NULL_QUERY_BEFORE_18: &str = refuses_null_query!("");
+/// The query of [`REFUSES_NULL_QUERY`]'s rows for the server `trust` was read from.
+fn refusals_query(trust: &Trust) -> &'static str {
+    if trust.jsonb_casts_raise { REFUSES_NULL_QUERY_BEFORE_18 } else { REFUSES_NULL_QUERY }
+}
 /// The comment of each column that has one (`COMMENT ON COLUMN`): `(relation, attnum, the
 /// comment)`. `$1` is a relation's oid.
 pub const COMMENTS_QUERY: &str = concat!(
@@ -820,6 +830,19 @@ fn catalog_rows(host: &Host, functions: &[String], relations: &[String]) -> Lazy
     Some(CatalogRows { keys: keys.unwrap_or_default(), columns: columns.unwrap_or_default(), functions: functions.unwrap_or_default(), triggers })
 }
 
+/// Whether an index's expression part, as the server prints it, holds a SQL/JSON output clause
+/// (`RETURNING`), or does not parse.
+fn returns_sql_json(part: &str) -> bool {
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.get("output").is_some_and(|o| o.get("type_name").is_some_and(|t| !t.is_null())) || map.values().any(walk),
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    crate::stack::parse(&format!("SELECT {part}")).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_none_or(|tree| walk(&tree))
+}
+
 /// The rows of the row-count proof's catalog queries, as the host answered them.
 struct CatalogRows {
     keys: Vec<Vec<Value>>,
@@ -1265,9 +1288,11 @@ impl<'a> Engine<'a> {
         let columns: Vec<Column> = raw.columns.iter().map(|c| Column { delimiter: registry.delimiter(c.oid), ..Column::new(c.name.clone(), registry.render(c.oid), true) }).collect();
         let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), registry.render(o)) }).collect();
         // A CALL returns its OUT parameters' values as one row, and a procedure with none no row.
+        let call = crate::stack::parse(&rewritten.sql)
+            .is_ok_and(|parsed| matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CallStmt(_))));
         let cardinality = match columns.is_empty() {
             true => Cardinality::None,
-            false if kind.eq_ignore_ascii_case("call") => Cardinality::One,
+            false if call => Cardinality::One,
             false => Cardinality::Many,
         };
         Some(Analysis {
@@ -1453,9 +1478,11 @@ impl<'a> Engine<'a> {
         }
         written.sort();
         written.dedup();
-        let refusing = by_relation(self.host, REFUSES_NULL_QUERY, &written);
-        let prefetched = self.prefetch(relations);
         let trust = trust(self.host);
+        // Which CHECKs are enforced is a column only PostgreSQL 18 has, so the query waits on the
+        // server's version, which `trust` holds.
+        let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
+        let prefetched = self.prefetch(relations);
         let (refusing, (), trust) = (refusing?, prefetched?, trust?);
         let rows = refusing.unwrap_or_default();
         // A write lands in the rows of the tables it reaches, and meets each one's own constraints:
@@ -1473,7 +1500,7 @@ impl<'a> Engine<'a> {
         }
         below.sort();
         below.dedup();
-        let below_rows = if below.is_empty() { Some(Ok(Vec::new())) } else { by_relation(self.host, REFUSES_NULL_QUERY, &below) };
+        let below_rows = if below.is_empty() { Some(Ok(Vec::new())) } else { by_relation(self.host, refusals_query(&trust), &below) };
         let below_rows = below_rows?.unwrap_or_default();
         let own = own_refusals(&rows, &trust);
         let theirs = own_refusals(&below_rows, &trust);
@@ -5018,6 +5045,14 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
     }
     for row in rows.keys {
         if let (Some(rel), Some(parts)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
+            // SQL/JSON's RETURNING (`JSON_VALUE(doc, '$.e' RETURNING ci_text)`) converts to its type
+            // with no dependency of the index on it, at any depth, so the catalog cannot say which
+            // collation the part compares under: an expression part with a collation that holds
+            // one is no key. A host that does not say which parts have one takes each to.
+            let collated: Vec<bool> = row.get(4).and_then(Value::as_array).map(|a| a.iter().map(|b| as_bool(b).unwrap_or(true)).collect()).unwrap_or_default();
+            if parts.iter().enumerate().any(|(k, part)| collated.get(k).copied().unwrap_or(true) && part.starts_with('(') && returns_sql_json(part)) {
+                continue;
+            }
             // An expression part's type goes under the part's own name (`(lower(email))`), beside
             // the relation's columns, for the comparison with it.
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();

@@ -653,22 +653,10 @@ fn statement_key(dialect: Dialect, sql: &str) -> Option<String> {
 /// loader's bridge to a Unix socket read it. A name and its value are kept as written, since each
 /// reader of the URL decodes a value its own way, so that a database written two ways is at most
 /// analyzed again under a name of its own. They keep the URL's order, which decides which of
-/// `socket` and `socketPath` the engine opens. On Postgres, the variables the engine reads for a
-/// part the URL leaves out (`ENVIRONMENT`) follow them, encoded.
+/// `socket` and `socketPath` the engine opens. The URL alone names the connection: no variable of
+/// the environment is part of it.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 fn server(url: &str) -> String {
-    server_in(url, &|name| std::env::var(name).ok())
-}
-
-/// The variables libpq reads for a part of the URL it leaves out, as the engine reads them, but for
-/// the system's user name, which a URL with no user takes on every machine it is copied to, so that
-/// a cache built in CI is still read on a laptop (`ENVIRONMENT` in `src/analyze.ts`).
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-const ENVIRONMENT: [(&str, &str); 5] = [("PGHOST", "host"), ("PGPORT", "port"), ("PGUSER", "user"), ("PGDATABASE", "dbname"), ("PGOPTIONS", "options")];
-
-/// [`server`], with the variables `env` gives.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-fn server_in(url: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
     let (authority, path) = rest.split_once('/').map_or((rest, String::new()), |(a, p)| (a, format!("/{p}")));
@@ -680,34 +668,9 @@ fn server_in(url: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
         _ => &[],
     };
     let listed = |pair: &str| decoded(pair.split('=').next().unwrap_or_default());
-    let mut chosen: Vec<String> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).map(String::from).collect();
-    if matches!(Dialect::of(url), Ok(Dialect::Postgres)) {
-        let named = |name: &str| chosen.iter().any(|pair| listed(pair) == name);
-        // The authority's hosts, each with its port where it writes one.
-        let hosts: Vec<(&str, Option<&str>)> = host.split(',').filter(|h| !h.is_empty()).map(|chunk| match chunk.strip_prefix('[').and_then(|c| c.split_once(']')) {
-            Some((name, rest)) => (name, rest.strip_prefix(':')),
-            None => chunk.split_once(':').map_or((chunk, None), |(name, port)| (name, Some(port))),
-        }).collect();
-        let left_out = [
-            hosts.is_empty() && !named("host") && !named("hostaddr"),
-            // Several hosts with no port take 5432 each, as libpq reads them.
-            hosts.len() <= 1 && !hosts.iter().any(|(_, port)| port.is_some_and(|p| !p.is_empty())) && !named("port"),
-            user.is_empty() && !named("user"),
-            (path.is_empty() || path == "/") && !named("dbname"),
-            !named("options"),
-        ];
-        // Each as the parameter that would name the part, so that a database has one name whether a variable or the URL names it.
-        let found: Vec<String> = ENVIRONMENT.iter().zip(left_out).filter(|(_, out)| *out).filter_map(|((name, parameter), _)| env(name).filter(|v| !v.is_empty()).map(|value| format!("{parameter}={}", encoded(&value)))).collect();
-        chosen.extend(found);
-    }
+    let chosen: Vec<&str> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).collect();
     let query = if chosen.is_empty() { String::new() } else { format!("?{}", chosen.join("&")) };
     format!("{scheme}://{user}@{host}{path}{query}")
-}
-
-/// A value as `encodeURIComponent` writes it.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-fn encoded(value: &str) -> String {
-    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A URL parameter's name decoded as `decodeURIComponent` decodes it, or as written where that
@@ -830,39 +793,47 @@ mod tests {
             if super::Dialect::of(url).is_err() {
                 continue;
             }
-            let env = |name: &str| case["env"][name].as_str().map(String::from);
-            assert_eq!(super::server_in(url, &env), case["server"].as_str().unwrap(), "{}", case["case"]);
+            assert_eq!(super::server(url), case["server"].as_str().unwrap(), "{}", case["case"]);
         }
     }
 
     #[test]
     #[cfg(any(feature = "postgres", feature = "mysql"))]
     fn urls_named_alike_reach_one_database_as_the_engine_reads_them() {
-        // Every case under its own variables, under none and under all of them: a name two of these
-        // share is one database to the engine, so that a build that cannot reach it never reads
-        // another database's entry.
+        // A name two cases share is one database to the engine, so that a build that cannot reach it
+        // never reads another database's entry; and no variable of the environment moves where a URL
+        // reaches, since a name holds none of them.
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("entry-name-cases.json")).unwrap();
-        let every = serde_json::json!({ "PGHOST": "elsewhere", "PGPORT": "7777", "PGUSER": "ci", "PGDATABASE": "other", "PGOPTIONS": "-c search_path=other" });
+        let every = |name: &str| match name {
+            "PGHOST" => Some("elsewhere".to_string()),
+            "PGPORT" => Some("7777".to_string()),
+            "PGUSER" => Some("ci".to_string()),
+            "PGPASSWORD" => Some("secret".to_string()),
+            "PGDATABASE" => Some("other".to_string()),
+            "PGOPTIONS" => Some("-c search_path=other".to_string()),
+            "PGSSLMODE" => Some("require".to_string()),
+            _ => None,
+        };
+        let none = |_: &str| None;
         let mut reached: Vec<(String, String, String)> = Vec::new();
-        for (case, variables) in cases.iter().flat_map(|case| [(case, case["env"].clone()), (case, serde_json::Value::Null), (case, every.clone())]) {
+        for case in &cases {
             let url = case["url"].as_str().unwrap();
-            let env = |name: &str| variables[name].as_str().map(String::from);
-            let target = match super::Dialect::of(url) {
+            let target = |env: &dyn Fn(&str) -> Option<String>| match super::Dialect::of(url) {
                 #[cfg(feature = "postgres")]
-                Ok(super::Dialect::Postgres) => reylo_engine::postgres::target(url, &env),
+                Ok(super::Dialect::Postgres) => Some(reylo_engine::postgres::target(url, env)),
                 #[cfg(feature = "mysql")]
-                Ok(super::Dialect::Mysql) => reylo_engine::mysql::target(url),
-                _ => continue,
+                Ok(super::Dialect::Mysql) => Some(reylo_engine::mysql::target(url)),
+                _ => None,
             };
-            // A URL the engine refuses reaches nothing.
-            let Ok(target) = target else { continue };
-            let name = super::server_in(url, &env);
+            let Some(Ok(bare)) = target(&none) else { continue };
+            assert_eq!(target(&every), Some(Ok(bare.clone())), "{}: the PG variables moved where it reaches", case["case"]);
+            let name = super::server(url);
             for (other, reaches, said) in &reached {
                 if *other == name {
-                    assert_eq!(*reaches, target, "{} and {} share the name {name}", case["case"], said);
+                    assert_eq!(*reaches, bare, "{} and {} share the name {name}", case["case"], said);
                 }
             }
-            reached.push((name, target, format!("{} under {variables}", case["case"])));
+            reached.push((name, bare, case["case"].to_string()));
         }
     }
 
@@ -879,7 +850,7 @@ mod tests {
         assert_eq!(place("mysql://root@127.0.0.1:3306"), "127.0.0.1:3306");
         assert_eq!(place("postgres:///shop?host=/var/run/postgresql"), "/var/run/postgresql/shop");
         assert_eq!(place("postgres:///shop"), "localhost/shop");
-        // A database `?dbname=` names, as a project's env files write PGDATABASE, over the path's, and a host decoded.
+        // A database `?dbname=` names, over the path's, and a host decoded.
         assert_eq!(place("postgres://app@db.internal/?dbname=shop"), "db.internal/shop");
         assert_eq!(place("postgres://app@db.internal/other?dbname=shop"), "db.internal/shop");
         assert_eq!(place("postgres:///shop?host=%2Fvar%2Frun%2Fpostgresql"), "/var/run/postgresql/shop");

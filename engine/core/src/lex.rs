@@ -1121,7 +1121,7 @@ pub fn first_word(sql: &str, lexed: &Lexed, dialect: Dialect) -> String {
 }
 
 /// The first byte at or after `i` that is neither whitespace nor inside a comment.
-fn past_comments(sql: &str, lexed: &Lexed, dialect: Dialect, mut i: usize) -> usize {
+pub fn past_comments(sql: &str, lexed: &Lexed, dialect: Dialect, mut i: usize) -> usize {
     let rules = Rules::of(dialect);
     loop {
         i = rules.skip_spaces(sql.as_bytes(), i);
