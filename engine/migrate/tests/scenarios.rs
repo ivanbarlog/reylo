@@ -5960,10 +5960,13 @@ mod adversarial {
         assert!(!sql.contains("drop view"), "{sql}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select rating from v").await[0].text("rating"), "5");
-        // Renamed apart, the view's column is the target's by remaking the view, never by renaming it twice.
+        // Renamed apart, the view's column follows the column it reads, and the view stays in place.
         p.schema("create table a (id integer primary key, stars integer); create table b (id integer primary key, points integer); create view v as select stars from a;");
         let choices = reylo_migrate::Choices { rename: vec![("a.rating".into(), "stars".into()), ("b.rating".into(), "points".into())], ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "apart", &choices, log).await).await, 0, "{}", p.peek());
+        let sql = written(&p, "apart").join("\n");
+        assert!(sql.contains("rename column rating to stars") && !sql.contains("drop view"), "{sql}");
+        assert_eq!(sql.matches("rename column rating to points").count(), 1, "{sql}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select stars from v").await[0].text("stars"), "5");
     }

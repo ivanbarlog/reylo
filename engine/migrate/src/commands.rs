@@ -9471,13 +9471,24 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             where c.relkind in ('v', 'm') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
-    // Each view column of a renamed column's name, with every name the renames give it: a view's
-    // column is matched by its name alone, so two columns of that name renamed apart leave it
+    // The table columns each view reads, by their names now, after the renames ran.
+    let reads = db
+        .rows(
+            r"select distinct format('%I.%I', vn.nspname, v.relname) as rel, format('%I.%I', tn.nspname, t.relname) || '.' || quote_ident(ta.attname) as source
+            from pg_depend d join pg_rewrite r on r.oid = d.objid join pg_class v on v.oid = r.ev_class join pg_namespace vn on vn.oid = v.relnamespace
+            join pg_class t on t.oid = d.refobjid join pg_namespace tn on tn.oid = t.relnamespace join pg_attribute ta on ta.attrelid = t.oid and ta.attnum = d.refobjsubid
+            where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0 and v.relkind in ('v', 'm') and v.oid <> t.oid",
+        )
+        .await?;
+    // Each view column of a renamed column's name, on a view that reads that column, with every name
+    // the renames give it: two columns the view reads, of that name, renamed apart leave it
     // ambiguous, and the view is made again as the plan writes it.
     let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
-    for (old, new) in renamed {
-        let (old, new) = (bare(old), bare(new));
-        for v in views.iter().filter(|v| quote_ident(v.text("name")) == old) {
+    for (old, new_id) in renamed {
+        let (old, new) = (bare(old), bare(new_id));
+        let source = new_id.strip_prefix("column ").unwrap_or(new_id);
+        let reads_it = |rel: &str| reads.iter().any(|r| r.text("rel") == rel && r.text("source") == source);
+        for v in views.iter().filter(|v| quote_ident(v.text("name")) == old && reads_it(v.text("rel"))) {
             let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
             let id = format!("{word} {rel}");
             let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
