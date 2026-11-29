@@ -556,8 +556,7 @@ async fn dsql_login(config: &mut Config) -> Result<(), String> {
     if config.get_password().is_some() {
         return Ok(());
     }
-    let Some(tokio_postgres::config::Host::Tcp(host)) = config.get_hosts().first().cloned() else { return Ok(()) };
-    let Some(region) = crate::dsql::region(&host).map(String::from) else { return Ok(()) };
+    let Some((host, region)) = dsql_region(config) else { return Ok(()) };
     if config.get_user().is_none_or(str::is_empty) {
         config.user(crate::dsql::ADMIN);
     }
@@ -728,6 +727,26 @@ fn authority(base: &str) -> (String, Vec<String>, Option<String>) {
 /// A libpq URL as tokio-postgres's configuration, what it leaves out read from the environment as
 /// libpq reads it (`env`): the host (`PGHOST`, else `localhost`, where postgres.js connects too),
 /// the port, the user (`PGUSER`, else the system's), the password, the database and the TLS settings.
+/// The endpoint and region of the Aurora DSQL cluster a connection goes to, where its first host is
+/// one (`<id>.dsql.<region>.on.aws`). Its TLS default, its login and what Reylo Migrate does on it
+/// are all decided by this, so that none of them can name a host the others do not.
+fn dsql_region(config: &Config) -> Option<(String, String)> {
+    #[cfg(target_family = "wasm")]
+    return None;
+    #[cfg(not(target_family = "wasm"))]
+    match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => crate::dsql::region(host).map(|region| (host.clone(), region.to_string())),
+        _ => None,
+    }
+}
+
+/// The region of the Aurora DSQL cluster a libpq URL connects to, read as a connection reads it
+/// (a query's `host` and `PGHOST` included); none for any other server, or a URL that cannot be read.
+pub fn dsql_region_of(url: &str) -> Option<String> {
+    let parsed = parse(url, &|key| std::env::var(key).ok()).ok()?;
+    dsql_region(&parsed.config).map(|(_, region)| region)
+}
+
 fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, String> {
     let env = |key: &str| env(key).filter(|v| !v.is_empty());
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
@@ -805,13 +824,6 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     };
     // Channel binding needs TLS to bind to.
     let ssl = if binding.as_deref() == Some("require") { SslMode::Require } else { ssl };
-    // An Aurora DSQL endpoint takes TLS only, with a certificate of Amazon's public roots: the default
-    // is to check it, and a login token never goes over a connection that was not.
-    #[cfg(not(target_family = "wasm"))]
-    let dsql = !mode_given && file.is_none() && !system && hosts.first().is_some_and(|host| crate::dsql::region(host).is_some());
-    #[cfg(target_family = "wasm")]
-    let dsql = false;
-    let (ssl, check) = if dsql { (SslMode::Require, Check::Full) } else { (ssl, check) };
     let text = if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) };
     let mut config: Config = text.parse().map_err(|e: tokio_postgres::Error| format!("cannot read the URL: {e}"))?;
     if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
@@ -824,9 +836,14 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
             config.port(port.parse().map_err(|_| format!("PGPORT={port} is not a port"))?);
         }
     }
-    // A DSQL cluster's one built-in role is `admin`, which no system user is named after.
+    // An Aurora DSQL endpoint, as the hosts the connection goes to name it (the URL's, a query's
+    // `host` or `PGHOST`), the one place it is decided: it takes TLS only, with a certificate of
+    // Amazon's public roots, so the default is to check it, and a login token never goes over a
+    // connection that was not; and its one built-in role is `admin`, which no system user is named after.
+    let dsql = dsql_region(&config).is_some();
+    let (ssl, check) = if dsql && !mode_given && file.is_none() && !system { (SslMode::Require, Check::Full) } else { (ssl, check) };
     #[cfg(not(target_family = "wasm"))]
-    if config.get_user().is_none_or(str::is_empty) && !named_user && env("PGUSER").is_none() && matches!(config.get_hosts().first(), Some(tokio_postgres::config::Host::Tcp(host)) if crate::dsql::region(host).is_some()) {
+    if dsql && config.get_user().is_none_or(str::is_empty) && !named_user && env("PGUSER").is_none() {
         config.user(crate::dsql::ADMIN);
     }
     // An empty user is none, as libpq reads `postgres://:secret@h/d`; an empty `user=` is the
@@ -1096,6 +1113,23 @@ mod tests {
         let env = |key: &str| (key == "PGSSLMODE").then(|| "disable".to_string());
         assert_eq!(parse("postgres://h/d?ssl=true", &env).unwrap().config.get_ssl_mode(), SslMode::Require);
         assert!(parse("postgres://h/d?ssl=sometimes", &no_env).is_err_and(|e| e.contains("sslmode=verify-full")));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_aurora_dsql_endpoint_is_known_by_the_host_the_connection_goes_to() {
+        let read = |url: &str, env: &dyn Fn(&str) -> Option<String>| parse(url, env).map(|p| (p.config.get_ssl_mode(), p.check, p.config.get_user().map(String::from), dsql_region(&p.config).map(|(_, r)| r))).unwrap();
+        let dsql = (SslMode::Require, Check::Full, Some("admin".to_string()), Some("us-east-1".to_string()));
+        // The URL's host, a query's `host`, and `PGHOST`: each is checked over TLS and signed for as admin.
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres", &no_env), dsql);
+        assert_eq!(read("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
+        assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())), dsql);
+        // A query's `host` replaces the URL's, so the host the connection goes to decides, either way.
+        assert_eq!(read("postgres://db.example.com/postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?host=db.example.com", &no_env).3, None);
+        // A mode the URL states is kept, and any other server is no DSQL endpoint.
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?sslmode=require", &no_env).1, Check::Nothing);
+        assert_eq!(read("postgres://u@db.example.com/postgres", &no_env), (SslMode::Prefer, Check::Nothing, Some("u".to_string()), None));
     }
 
     #[cfg(unix)]

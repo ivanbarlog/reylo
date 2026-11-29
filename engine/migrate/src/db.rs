@@ -66,8 +66,10 @@ impl Table {
 }
 
 pub enum Db {
+    /// A Postgres server's connection, and whether it is an Aurora DSQL cluster's, which the URL it
+    /// was opened from decides ([`names_dsql`]), as it decides the connection's login and TLS.
     #[cfg(feature = "cli")]
-    Postgres(tokio_postgres::Client),
+    Postgres(tokio_postgres::Client, bool),
     #[cfg(feature = "cli")]
     Mysql(mysql_async::Conn),
     #[cfg(feature = "cli")]
@@ -452,7 +454,7 @@ impl Db {
     #[cfg(feature = "cli")]
     pub async fn connect(url: &str, base: &Path) -> Result<Db, Error> {
         match Dialect::of_url(url)? {
-            Dialect::Postgres => Ok(Db::Postgres(crate::db::open_postgres(url).await?)),
+            Dialect::Postgres => Ok(Db::Postgres(crate::db::open_postgres(url).await?, names_dsql(url))),
             Dialect::Mysql => Ok(Db::Mysql(crate::db::open_mysql(url).await?)),
             Dialect::Sqlite if crate::libsql::is_url(url) => Ok(Db::Libsql(crate::libsql::Remote::open(url)?)),
             Dialect::Sqlite => {
@@ -523,23 +525,21 @@ impl Db {
         false
     }
 
-    /// Whether the database is Amazon Aurora DSQL's: a Postgres 16 whose catalog carries the `sys.jobs` view
-    /// of its asynchronous jobs, which no other server has. It is read off the server, not the URL's host,
-    /// so that a proxy or a custom domain in front of a cluster is known for what it reaches.
-    pub async fn is_dsql(&mut self) -> bool {
-        if self.dialect() != Dialect::Postgres {
-            return false;
-        }
-        match self.rows("select pg_catalog.to_regclass('sys.jobs') is not null as dsql").await {
-            Ok(rows) => rows.first().is_some_and(|row| row.text("dsql") == "t"),
-            Err(_) => false,
+    /// Whether the database is an Amazon Aurora DSQL cluster's: decided by the endpoint its URL connects
+    /// to, never by what its catalog holds, since an ordinary Postgres database may have a `sys.jobs`
+    /// of its own. A connection a host holds is never one.
+    pub fn is_dsql(&self) -> bool {
+        match self {
+            #[cfg(feature = "cli")]
+            Db::Postgres(_, dsql) => *dsql,
+            _ => false,
         }
     }
 
     pub fn dialect(&self) -> Dialect {
         match self {
             #[cfg(feature = "cli")]
-            Db::Postgres(_) => Dialect::Postgres,
+            Db::Postgres(..) => Dialect::Postgres,
             #[cfg(feature = "cli")]
             Db::Mysql(_) => Dialect::Mysql,
             #[cfg(feature = "cli")]
@@ -554,7 +554,7 @@ impl Db {
         match self {
             Db::Host(session) => session.rows(sql).await,
             #[cfg(feature = "cli")]
-            Db::Postgres(client) => pg_rows(client, sql).await,
+            Db::Postgres(client, _) => pg_rows(client, sql).await,
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => {
                 let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(mysql_error)?;
@@ -595,7 +595,7 @@ impl Db {
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
-            Db::Postgres(client) => client.batch_execute(sql).await.map_err(pg_error),
+            Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(pg_error),
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => conn.query_drop(sql).await.map_err(mysql_error),
             #[cfg(feature = "cli")]
@@ -612,7 +612,7 @@ impl Db {
     pub async fn script(&mut self, sql: &str) -> Result<(), Error> {
         // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is.
         #[cfg(feature = "cli")]
-        if matches!(self, Db::Postgres(_)) && crate::sql::split_statements(sql, Dialect::Postgres).len() > 1 && self.is_dsql().await {
+        if self.is_dsql() {
             return crate::dsql::run_statements(self, sql).await.map_err(|ran| match ran {
                 Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
             });
@@ -679,7 +679,7 @@ impl Db {
         }
         let mut tables: Vec<Table> = Vec::new();
         match self {
-            Db::Postgres(client) => {
+            Db::Postgres(client, _) => {
                 use futures_util::StreamExt;
                 let mut messages = std::pin::pin!(client.simple_query_raw(sql).await.map_err(pg_error)?);
                 while let Some(message) = messages.next().await {
@@ -761,7 +761,7 @@ impl Db {
     pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
         match self {
             #[cfg(feature = "cli")]
-            Db::Postgres(client) => client.batch_execute(sql).await.map_err(|e| {
+            Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| {
                 let waited = e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE);
                 let breach = pg_breach(&e);
                 let e = pg_error(e);
@@ -825,7 +825,7 @@ impl Db {
     #[cfg(feature = "cli")]
     pub(crate) async fn rows_or_breach(&mut self, sql: &str) -> Result<Vec<Row>, Ran> {
         match self {
-            Db::Postgres(client) => {
+            Db::Postgres(client, _) => {
                 let mut out = Vec::new();
                 let messages = client.simple_query(sql).await.map_err(|e| {
                     let breach = pg_breach(&e);
@@ -853,7 +853,7 @@ impl Db {
         match self {
             Db::Host(session) => session.exec_with(sql, params).await,
             #[cfg(feature = "cli")]
-            Db::Postgres(client) => {
+            Db::Postgres(client, _) => {
                 let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
                 client.execute(sql, &params).await.map(|_| ()).map_err(pg_error)
             }
@@ -893,15 +893,12 @@ impl Db {
 
 pub const SHADOW_PREFIX: &str = "reylo_shadow_";
 
-/// Whether a URL names an Aurora DSQL cluster by its endpoint, `<id>.dsql.<region>.on.aws`: what a
-/// check that runs before any connection knows of the target. Once connected, [`Db::is_dsql`] reads
-/// it off the server.
+/// Whether a URL connects to an Aurora DSQL cluster's endpoint, `<id>.dsql.<region>.on.aws`, read
+/// as the connection reads it (a query's `host` and `PGHOST` included): the one test of DSQL, which
+/// the engine's login and TLS default make too.
 #[cfg(feature = "cli")]
 pub fn names_dsql(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let rest = &rest[host_start(rest)..];
-    let host = &rest[..rest.find([':', '/', '?', ',']).unwrap_or(rest.len())];
-    reylo_engine::dsql::region(host).is_some()
+    reylo_engine::postgres::dsql_region_of(url).is_some()
 }
 
 #[cfg(not(feature = "cli"))]
@@ -1664,18 +1661,12 @@ impl Server {
     /// target, which `target` is connected to.
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
-        if shadow_url.is_some() && target.is_dsql().await {
+        if shadow_url.is_some() && target.is_dsql() {
             return Err(Error("shadow_url names a server for this Aurora DSQL database's shadows, but a DSQL database's shadow is a cluster of its own, which Reylo makes in its region: unset shadow_url".into()));
         }
-        if target.is_dsql().await {
-            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-            let rest = &rest[host_start(rest)..];
-            let host = rest[..rest.find([':', '/', '?', ',']).unwrap_or(rest.len())].to_string();
-            let region = reylo_engine::dsql::region(&host).ok_or_else(|| {
-                Error(format!("this Aurora DSQL database is reached at {host}, which names no region: connect to the cluster's endpoint, <id>.dsql.<region>.on.aws, so that its shadows are made beside it"))
-            })?;
+        if let Some(region) = target.is_dsql().then(|| reylo_engine::postgres::dsql_region_of(url)).flatten() {
             let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
-            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(region), user });
+            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(&region), user });
         }
         match target.dialect() {
             Dialect::Postgres => {
@@ -1893,7 +1884,7 @@ impl Server {
             Server::Dsql { plane, user } => {
                 let (id, endpoint) = plane.create().await?;
                 match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
-                    Ok(client) => Ok(Shadow { db: Db::Postgres(client), name: id }),
+                    Ok(client) => Ok(Shadow { db: Db::Postgres(client, true), name: id }),
                     Err(e) => {
                         plane.delete(&id).await;
                         Err(e)
@@ -1956,7 +1947,7 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
-        let mut db = Db::Postgres(client);
+        let mut db = Db::Postgres(client, false);
         // For the session too, where the database may not take the setting from the role connected.
         mark_platform_names(&mut db, settings).await;
         if template.is_none() {
@@ -2441,7 +2432,7 @@ async fn pg_move(admin: &tokio_postgres::Client, url: &str, settings: &[String],
         }
     }
     let at = if moved.is_ok() { to } else { from };
-    let mut db = Db::Postgres(open_postgres(&with_database(url, at)).await?);
+    let mut db = Db::Postgres(open_postgres(&with_database(url, at)).await?, false);
     mark_platform_names(&mut db, settings).await;
     Ok((db, moved))
 }

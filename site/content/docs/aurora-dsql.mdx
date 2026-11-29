@@ -94,13 +94,13 @@ A transaction changes 3,000 rows at most. Split a larger write into batches.
 
 ## Migrations
 
-Reylo Migrate reads DSQL off the server, and works within its rules:
+On a DSQL endpoint, Reylo Migrate works within its rules:
 
 - Each file holds one DDL statement, since DSQL runs one in a transaction, with no row changed beside it. `reylo migrate new` writes a file for each.
 - An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
 - A new table's foreign keys go in its `create table`. One added to a table that exists is `not valid`: DSQL validates none, but each holds for every row written after it.
 - A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
-- Two deploys at once are told apart by the history table, as DSQL has no advisory locks.
+- A migration one deploy has started holds every other deploy back, since DSQL has no advisory locks.
 
 Write an index this way in `schema.sql` too:
 
@@ -138,9 +138,9 @@ What that needs:
 - Each command makes two or three, and builds each `async` index in each. So `reylo migrate new` and `dev` take about two minutes, where Postgres takes seconds.
 - Clusters count against your region's quota, 20 by default.
 
-`reylo migrate deploy` and `status` make no shadow, so a deploy role needs `dsql:DbConnectAdmin` alone.
+Deploys and status checks make no shadow, so a deploy role needs `dsql:DbConnectAdmin` alone.
 
-`reylo db introspect` writes the schema only as Reylo's own SQL, checked on a shadow cluster. It can't fall back on `pg_dump`, which DSQL refuses.
+Introspection writes the schema only as Reylo's own SQL, checked on a shadow cluster. It can't fall back on `pg_dump`, which DSQL refuses.
 
 ## Limits
 

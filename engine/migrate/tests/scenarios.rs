@@ -4425,6 +4425,7 @@ on!(
     a_role_a_database_ran_is_refused_before_its_replay,
     an_object_the_comparison_does_not_read_is_not_a_match,
     a_failed_concurrent_index_leaves_nothing,
+    a_database_with_its_own_sys_jobs_migrates_as_postgres,
     a_failed_lone_statement_may_leave_its_change,
     a_platforms_objects_are_left_out,
     reylo_run_runs_inline_sql_and_files,
@@ -5524,6 +5525,24 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
 
 mod adversarial {
     use super::*;
+
+    /// A database with a `sys.jobs` table of its own, the name of Aurora DSQL's view of its jobs, is
+    /// migrated as any Postgres database is, which DSQL is known by its endpoint and not its catalog:
+    /// under the lock, a migration in one transaction, so one that fails leaves nothing.
+    pub async fn a_database_with_its_own_sys_jobs_migrates_as_postgres(mut p: P) {
+        let jobs = "create schema sys; create table sys.jobs (job_id text primary key, status text);";
+        p.schema(&format!("{jobs} create table a (id integer);"));
+        p.file("20261027100000_a.sql", &format!("{jobs} create table a (id integer);"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into a values (null)").await;
+        p.file("20261027110000_b.sql", "create table b (id integer); alter table a alter column id set not null;");
+        p.schema(&format!("{jobs} create table a (id integer not null); create table b (id integer);"));
+        p.output();
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert!(p.output().contains("Nothing was recorded, so the next deploy runs it again."));
+        assert!(p.try_rows("select 1 from b").await.is_err(), "b rolled back with the file");
+        assert_eq!(p.history().await, ["20261027100000_a.sql"]);
+    }
 
     /// A table renamed to a name Postgres must quote, or one so long that it shortens the names it
     /// makes from it: what Postgres named after the table takes the name it would make from the new

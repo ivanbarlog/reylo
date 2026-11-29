@@ -795,25 +795,25 @@ const PINNED: [(&str, &str); 7] = [
 /// ones. Aurora DSQL numbers its built-in casts from 20000 and refuses `create cast`, so none is
 /// there (and it compares oids as signed numbers, so no bound above 2^31 tells them apart).
 pub(crate) async fn user_cast(db: &mut Db, alias: &str) -> String {
-    if db.is_dsql().await { "false".to_string() } else { format!("{alias}.oid >= 16384") }
+    if db.is_dsql() { "false".to_string() } else { format!("{alias}.oid >= 16384") }
 }
 
 /// The table access method `a` (a `pg_am` row) names where it is no default: none for Postgres's
 /// heap, and on Aurora DSQL none for its `btree_table`, which every table there is.
 pub(crate) async fn table_access_method(db: &mut Db) -> &'static str {
-    if db.is_dsql().await { "nullif(nullif(a.amname, 'heap'), 'btree_table')" } else { "nullif(a.amname, 'heap')" }
+    if db.is_dsql() { "nullif(nullif(a.amname, 'heap'), 'btree_table')" } else { "nullif(a.amname, 'heap')" }
 }
 
 /// Whether the column `a` (a `pg_attribute` row) has a compression of its own: on Aurora DSQL, lz4
 /// is every text column's.
 pub(crate) async fn compressed(db: &mut Db) -> &'static str {
-    if db.is_dsql().await { "a.attcompression not in ('', 'l')" } else { "a.attcompression <> ''" }
+    if db.is_dsql() { "a.attcompression not in ('', 'l')" } else { "a.attcompression <> ''" }
 }
 
 /// The constraint `co` (a `pg_constraint` row) as `pg_get_constraintdef` writes it, but on Aurora
 /// DSQL without the INCLUDE of a primary key, whose index there holds every column of its table.
 pub(crate) async fn constraint_def(db: &mut Db) -> &'static str {
-    if db.is_dsql().await {
+    if db.is_dsql() {
         r"case when co.contype = 'p' then regexp_replace(pg_get_constraintdef(co.oid, false), ' INCLUDE \(.*\)$', '') else pg_get_constraintdef(co.oid, false) end"
     } else {
         "pg_get_constraintdef(co.oid, false)"
@@ -824,7 +824,7 @@ pub(crate) async fn constraint_def(db: &mut Db) -> &'static str {
 /// B-tree, which its `btree_index` is to a reader, and without the INCLUDE of a primary key's index,
 /// which holds every column of its table there.
 pub(crate) async fn index_def(db: &mut Db) -> &'static str {
-    if db.is_dsql().await {
+    if db.is_dsql() {
         r"replace(case when i.indisprimary then regexp_replace(pg_get_indexdef(i.indexrelid), ' INCLUDE \(.*\)$', '') else pg_get_indexdef(i.indexrelid) end, ' USING btree_index (', ' USING btree (')"
     } else {
         "pg_get_indexdef(i.indexrelid)"
@@ -837,7 +837,7 @@ const DSQL_FIXED: [&str; 3] = ["bytea_output", "quote_all_identifiers", "standar
 async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
     // Each put back as it was, since the session goes on to run migrations.
     let mut was = Vec::new();
-    let dsql = db.is_dsql().await;
+    let dsql = db.is_dsql();
     for (name, value) in PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))) {
         let before = db.rows(&format!("select current_setting({}) as v", literal(name))).await?.first().map(|r| r.text("v").to_string()).unwrap_or_default();
         db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(value))).await?;

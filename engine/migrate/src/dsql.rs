@@ -46,28 +46,55 @@ async fn run_one(db: &mut Db, statement: &Statement) -> Result<(), Ran> {
     // `create index async` answers the job that builds the index, which fails on its own, as a
     // unique index does on a duplicate: the index it leaves is invalid, and dropped.
     let Some(job) = rows.first().and_then(|r| r.get("job_id")).map(String::from) else { return Ok(()) };
-    wait_for_job(db, &job).await.map_err(Ran::Failed)
+    // Once the job is submitted, a failure leaves nothing in place only where its index is known gone.
+    wait_for_job(db, &job).await.map_err(|failed| if failed.gone { Ran::Failed(failed.error) } else { Ran::Partly(failed.error) })
 }
 
-/// Waits for an asynchronous job of DSQL's (`sys.wait_for_job`), and says why one failed.
-pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), Error> {
+/// An index build that did not succeed, and whether the index it was building is known to be gone:
+/// where it isn't, as when the wait itself failed, the index may be in place, building or invalid.
+pub(crate) struct JobFailed {
+    pub(crate) error: Error,
+    pub(crate) gone: bool,
+}
+
+/// Waits for an asynchronous job of DSQL's (`sys.wait_for_job`), and says why one failed. A failed
+/// build leaves its index invalid, which is dropped: it is found by the job's `object_name` read as a
+/// name (`schema.index`), and dropped only where it is an index that is not valid.
+pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), JobFailed> {
+    let unknown = |error: Error| JobFailed { error, gone: false };
     let job = crate::db::literal(job);
-    let done = db.rows(&format!("call sys.wait_for_job({job})")).await?;
+    let done = db.rows(&format!("call sys.wait_for_job({job})")).await.map_err(unknown)?;
     if done.first().is_some_and(|r| r.flag("succeeded")) {
         return Ok(());
     }
-    let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await?;
+    let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await.map_err(unknown)?;
     let row = why.first();
     let index = row.map(|r| r.text("object_name").to_string()).filter(|n| !n.is_empty());
-    if let Some(index) = &index {
-        let _ = db.exec(&format!("drop index if exists {}", quote(index))).await;
-    }
-    Err(Error(format!(
+    let error = Error(format!(
         "the index build {} {}: {}",
-        index.map(|i| format!("of {i}")).unwrap_or_else(|| format!("job {job}")),
+        index.as_ref().map(|i| format!("of {i}")).unwrap_or_else(|| format!("job {job}")),
         row.map_or("did not finish", |r| r.text("status")),
         row.map(|r| r.text("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given")
-    )))
+    ));
+    let gone = match &index {
+        Some(index) => drop_invalid(db, index).await,
+        None => false,
+    };
+    Err(JobFailed { error, gone })
+}
+
+/// Drops the index `name` names where it is one that is not valid, and says whether it is gone: false
+/// where it is valid, or can't be found or dropped, which leaves it to the person who settles the run.
+async fn drop_invalid(db: &mut Db, name: &str) -> bool {
+    let at = format!("pg_catalog.to_regclass({})", crate::db::literal(name));
+    let invalid = format!("select format('%I.%I', n.nspname, c.relname) as name, i.indisvalid as valid from pg_catalog.pg_index i join pg_catalog.pg_class c on c.oid = i.indexrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where i.indexrelid = {at}");
+    match db.rows(&invalid).await.as_deref() {
+        Ok([row]) if !row.flag("valid") => {
+            let quoted = row.text("name").to_string();
+            db.exec(&format!("drop index if exists {quoted}")).await.is_ok() && db.rows(&format!("select {at} is null as gone")).await.is_ok_and(|r| r.first().is_some_and(|r| r.flag("gone")))
+        }
+        _ => false,
+    }
 }
 
 /// Whether DSQL ended a transaction for a conflict with another (SQLSTATE 40001, `OC000` for rows,
@@ -584,40 +611,46 @@ pub(crate) fn planned(statement: &str) -> String {
     let tokens = lower.split_whitespace().collect::<Vec<_>>();
     let index = matches!(tokens.as_slice(), ["create", "index", ..] | ["create", "unique", "index", ..]);
     if index {
-        let words: Vec<&str> = statement.split_whitespace().collect();
-        let at = if tokens[1] == "unique" { 3 } else { 2 };
-        let mut out: Vec<&str> = words[..at].to_vec();
-        out.push("async");
-        let mut rest = &words[at..];
-        if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("concurrently") || w.eq_ignore_ascii_case("async")) {
-            rest = &rest[1..];
-        }
-        let mut k = 0;
-        while k < rest.len() {
-            // `using btree_index`, as DSQL's catalog renders its one kind of index.
-            if rest[k].eq_ignore_ascii_case("using") && rest.get(k + 1).is_some_and(|m| m.eq_ignore_ascii_case("btree_index") || m.eq_ignore_ascii_case("btree") || m.to_ascii_lowercase().starts_with("btree_index(") || m.to_ascii_lowercase().starts_with("btree(")) {
-                let method = rest[k + 1];
-                let paren = method.find('(').map(|p| &method[p..]);
-                k += 2;
-                if let Some(paren) = paren {
-                    out.push(paren);
-                }
-                continue;
-            }
-            if rest[k].eq_ignore_ascii_case("only") && k > 0 && rest[k - 1].eq_ignore_ascii_case("on") {
-                k += 1;
-                continue;
-            }
-            out.push(rest[k]);
-            k += 1;
-        }
-        return out.join(" ");
+        return index_async(statement);
     }
     let adds_constraint = tokens.first() == Some(&"alter") && tokens.get(1) == Some(&"table") && lower.contains(" add constraint ") && (lower.contains(" foreign key") || lower.contains(" check ") || lower.contains(" check("));
     if adds_constraint && !lower.trim_end().trim_end_matches(';').ends_with("not valid") {
         return format!("{} not valid", statement.trim_end().trim_end_matches(';'));
     }
     statement.to_string()
+}
+
+/// `create [unique] index` as DSQL builds one: `async` after `index` (in place of `concurrently`),
+/// and the header's `only` and `using btree_index` (or `btree`) left out. Only those words of the
+/// header go, each with the space after it: the rest, the keys and the predicate with every string
+/// in them, is kept as written.
+fn index_async(statement: &str) -> String {
+    let tokens = crate::sql::tokenize(statement, Dialect::Postgres);
+    let word = |at: usize, w: &str| tokens.get(at).is_some_and(|t| t.kind == crate::sql::TokenKind::Word && t.text.eq_ignore_ascii_case(w));
+    let Some(index) = (0..tokens.len()).find(|&at| word(at, "index")) else { return statement.to_string() };
+    // The header ends at the first parenthesis: the keys.
+    let keys = tokens.iter().position(|t| t.text == "(").unwrap_or(tokens.len());
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let through = |at: usize| (tokens[at].start, tokens.get(at + 1).map_or(tokens[at].end, |next| next.start));
+    if word(index + 1, "concurrently") || word(index + 1, "async") {
+        cut.push(through(index + 1));
+    }
+    for at in index + 1..keys {
+        if word(at, "only") && word(at - 1, "on") {
+            cut.push(through(at));
+        }
+        if word(at, "using") && (word(at + 1, "btree_index") || word(at + 1, "btree")) {
+            cut.push((tokens[at].start, tokens.get(at + 2).map_or(tokens[at + 1].end, |next| next.start)));
+        }
+    }
+    let mut out = format!("{} async", &statement[..tokens[index].end]);
+    let mut from = tokens[index].end;
+    for (start, end) in cut {
+        out.push_str(&statement[from..start]);
+        from = end;
+    }
+    out.push_str(&statement[from..]);
+    out
 }
 
 /// A plan's statements as DSQL runs them ([`planned`]), with each foreign key the plan adds to a
@@ -799,6 +832,9 @@ mod tests {
         assert_eq!(planned("CREATE UNIQUE INDEX users_email_key ON public.users USING btree_index (email) INCLUDE (name)"), "CREATE UNIQUE INDEX async users_email_key ON public.users (email) INCLUDE (name)");
         assert_eq!(planned("create index i on only t using btree_index(a) where a > 0"), "create index async i on t (a) where a > 0");
         assert_eq!(planned("create index async i on t (a)"), "create index async i on t (a)");
+        // The keys and the predicate are kept as written, a string's spaces among them.
+        assert_eq!(planned("create unique index i on t using btree (label) where label = 'a  b'"), "create unique index async i on t (label) where label = 'a  b'");
+        assert_eq!(planned("create index i on t (\"using  btree\") where note <> 'only  this'"), "create index async i on t (\"using  btree\") where note <> 'only  this'");
         assert_eq!(planned("alter table posts add constraint posts_author_fkey foreign key (author) references users(id)"), "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid");
         assert_eq!(planned("alter table t add constraint c check (n > 0) not valid"), "alter table t add constraint c check (n > 0) not valid");
         assert_eq!(planned("alter table t add column c int"), "alter table t add column c int");
@@ -864,6 +900,9 @@ mod tests {
         assert!(crate::db::names_dsql("postgresql://admin:tok%2Fen@abc123.dsql.eu-central-1.on.aws:5432/postgres?sslmode=require"));
         assert!(!crate::db::names_dsql("postgres://localhost/app"));
         assert!(!crate::db::names_dsql("postgres://u@db.example.com/abc.dsql.us-east-1.on.aws"));
+        // The host the connection goes to decides: a query's `host` replaces the URL's.
+        assert!(crate::db::names_dsql("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws"));
+        assert!(!crate::db::names_dsql("postgres://abc123.dsql.us-east-1.on.aws/postgres?host=db.example.com"));
     }
 
     #[test]
