@@ -11043,7 +11043,8 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
     let d = db.dialect();
     let expect = crate::catalog::without_comments(expect);
     let expect = &expect[..];
-    let transactional = d != Dialect::Mysql;
+    // MySQL and Aurora DSQL commit each DDL statement on its own.
+    let transactional = d != Dialect::Mysql && !db.is_dsql().await;
     if d == Dialect::Sqlite {
         db.exec("pragma foreign_keys = off").await?;
     }
@@ -12198,6 +12199,7 @@ async fn db_push_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Optio
 #[cfg(feature = "cli")]
 async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, applied: &[Migration], schema_sql: &str, push: &Push, asked: &Asked, log: Log<'_>) -> Result<i32, Error> {
     let d = db.dialect();
+    let dsql = db.is_dsql().await;
     let fail = |m: &str, error: String, log: Log<'_>| {
         let partway = error.contains(COMMITTED);
         let problem = Problem::new("db-push-failed", m.to_string()).note(error.replace(&format!("\n{COMMITTED}"), ""));
@@ -12205,8 +12207,8 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             print_problems(&[problem.note(COMMITTED)], log);
             return Ok(1);
         }
-        if d == Dialect::Mysql {
-            print_problems(&[problem.note("MySQL commits each statement, so part of the push may be in place.")], log);
+        if d == Dialect::Mysql || dsql {
+            print_problems(&[problem.note(if dsql { "Aurora DSQL commits each statement, so part of the push may be in place." } else { "MySQL commits each statement, so part of the push may be in place." })], log);
             return Ok(1);
         }
         Ok(refuse(&[problem], log))
@@ -12224,7 +12226,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &wanted, Some((push, asked))).await {
-            Err(e) => return fail(if d == Dialect::Mysql { "reylo db push failed partway" } else { "reylo db push failed" }, e.0, log),
+            Err(e) => return fail(if d == Dialect::Mysql || dsql { "reylo db push failed partway" } else { "reylo db push failed" }, e.0, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
                 let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
