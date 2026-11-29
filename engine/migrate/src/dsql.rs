@@ -58,8 +58,7 @@ pub(crate) struct JobFailed {
 }
 
 /// Waits for an asynchronous job of DSQL's (`sys.wait_for_job`), and says why one failed. A failed
-/// build leaves its index invalid, which is dropped: it is found by the job's `object_name` read as a
-/// name (`schema.index`), and dropped only where it is an index that is not valid.
+/// build leaves its index invalid, which is dropped ([`drop_invalid`]).
 pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), JobFailed> {
     let unknown = |error: Error| JobFailed { error, gone: false };
     let job = crate::db::literal(job);
@@ -76,25 +75,22 @@ pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), JobFailed
         row.map_or("did not finish", |r| r.text("status")),
         row.map(|r| r.text("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given")
     ));
-    let gone = match &index {
-        Some(index) => drop_invalid(db, index).await,
-        None => false,
-    };
+    let gone = drop_invalid(db, &job).await;
     Err(JobFailed { error, gone })
 }
 
-/// Drops the index `name` names where it is one that is not valid, and says whether it is gone: false
-/// where it is valid, or can't be found or dropped, which leaves it to the person who settles the run.
-async fn drop_invalid(db: &mut Db, name: &str) -> bool {
-    let at = format!("pg_catalog.to_regclass({})", crate::db::literal(name));
-    let invalid = format!("select format('%I.%I', n.nspname, c.relname) as name, i.indisvalid as valid from pg_catalog.pg_index i join pg_catalog.pg_class c on c.oid = i.indexrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where i.indexrelid = {at}");
-    match db.rows(&invalid).await.as_deref() {
-        Ok([row]) if !row.flag("valid") => {
-            let quoted = row.text("name").to_string();
-            db.exec(&format!("drop index if exists {quoted}")).await.is_ok() && db.rows(&format!("select {at} is null as gone")).await.is_ok_and(|r| r.first().is_some_and(|r| r.flag("gone")))
-        }
-        _ => false,
+/// Drops the index the failed job `job` was building, found by its oid (`sys.jobs.object_id`), where
+/// it is one that is not valid, and says whether it is gone: false where it is valid, or the job names
+/// no index, or it can't be dropped, which leaves it to the person who settles the run.
+async fn drop_invalid(db: &mut Db, job: &str) -> bool {
+    let read = format!("select j.object_id is not null as known, (select format('%I.%I', n.nspname, c.relname) from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.oid = j.object_id) as name, (select i.indisvalid from pg_catalog.pg_index i where i.indexrelid = j.object_id) as valid from sys.jobs j where j.job_id = {job}");
+    let Ok(rows) = db.rows(&read).await else { return false };
+    let Some(row) = rows.first().filter(|r| r.flag("known")) else { return false };
+    let Some(name) = row.get("name").map(String::from) else { return true };
+    if row.get("valid") != Some("f") || db.exec(&format!("drop index if exists {name}")).await.is_err() {
+        return false;
     }
+    db.rows(&read).await.is_ok_and(|rows| rows.first().is_some_and(|r| r.get("name").is_none()))
 }
 
 /// Whether DSQL ended a transaction for a conflict with another (SQLSTATE 40001, `OC000` for rows,

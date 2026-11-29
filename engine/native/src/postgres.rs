@@ -852,6 +852,12 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     // Amazon's public roots, so the default is to check it, and a login token never goes over a
     // connection that was not; and its one built-in role is `admin`, which no system user is named after.
     let dsql = dsql_region(&config).is_some();
+    // Its login token is signed for its one endpoint, and a connection that fell back to another host
+    // would be no DSQL's, though read as one: an endpoint is the URL's only host.
+    #[cfg(not(target_family = "wasm"))]
+    if config.get_hosts().len() > 1 && config.get_hosts().iter().any(|h| matches!(h, tokio_postgres::config::Host::Tcp(name) if crate::dsql::region(&name.to_ascii_lowercase()).is_some())) {
+        return Err("the URL names an Aurora DSQL endpoint beside other hosts: a DSQL cluster is reached at its one endpoint, so name it alone".to_string());
+    }
     let (ssl, check) = if dsql && !mode_given && file.is_none() && !system { (SslMode::Require, Check::Full) } else { (ssl, check) };
     #[cfg(not(target_family = "wasm"))]
     if dsql && config.get_user().is_none_or(str::is_empty) && !named_user && env("PGUSER").is_none() {
@@ -1134,6 +1140,9 @@ mod tests {
         // The URL's host, a query's `host`, and `PGHOST`: each is checked over TLS and signed for as admin.
         assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres", &no_env), dsql);
         assert_eq!(read("postgres://ABC123.DSQL.US-EAST-1.ON.AWS/postgres", &no_env), dsql);
+        // An endpoint is named alone, or the connection could fall back to a host that is no DSQL's.
+        assert!(parse("postgres://abc123.dsql.us-east-1.on.aws,db.example.com/postgres", &no_env).is_err_and(|e| e.contains("Aurora DSQL endpoint beside other hosts")));
+        assert!(parse("postgres:///postgres?host=db.example.com,abc123.dsql.us-east-1.on.aws", &no_env).is_err());
         assert_eq!(read("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
         assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())), dsql);
         // A query's `host` replaces the URL's, so the host the connection goes to decides, either way.

@@ -7221,6 +7221,12 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     let history = history_table(db).await?;
     db.exec(if d == Dialect::Mysql { "start transaction" } else { "begin" }).await?;
     let written = async {
+        // Aurora DSQL has no lock to hold a deploy off meanwhile: where the history changed since it
+        // was read, as a deploy marking a migration started changes it, nothing is written. A row
+        // written after this transaction began is outside what it reads, and so what it deletes.
+        if db.is_dsql() && read_history(db).await?.iter().map(|r| (&r.name, r.applied)).ne(before.iter().map(|r| (&r.name, r.applied))) {
+            return Err(Error("another run changed this database's history while history push read it: look again once it finishes".into()));
+        }
         let names: Vec<String> = recorded[..kept].iter().map(|f| crate::db::literal(&f.name)).collect();
         if names.is_empty() {
             db.exec(&format!("delete from {history}")).await?;
@@ -9278,8 +9284,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
     // that names it, which a plan from before the rename would drop and make again.
     let (mut after_tables, mut after_columns) = (None, None);
     let settled = match settled {
-        // Not on Aurora DSQL, which has no savepoint to run them in and commits each: they stay in the plan.
-        Ok(Ok((plan, assumed, dropped))) if d == Dialect::Postgres && !db.is_dsql() && !plan.renamed.is_empty() => {
+        Ok(Ok((plan, assumed, dropped))) if d == Dialect::Postgres && !plan.renamed.is_empty() => {
             if !renamed_tables.is_empty() {
                 after_tables = Some(catalog(db).await?);
             }
@@ -9342,6 +9347,11 @@ fn column_rename_statements(plan: &crate::diff::Plan, renamed: &[&(String, Strin
 /// `db` is in one already (`live`: a push's). Whether it ran.
 #[cfg(feature = "cli")]
 async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> {
+    // Aurora DSQL has no savepoint, and commits each statement: what runs stays, and a failure part
+    // way is said as one, with what ran in place.
+    if db.is_dsql() {
+        return db.script(sql).await.map(|()| true);
+    }
     let (open, keep, undo) = if live { ("savepoint reylo_renames", "release savepoint reylo_renames", "rollback to savepoint reylo_renames") } else { ("begin", "commit", "rollback") };
     db.exec(open).await?;
     if db.script(sql).await.is_ok() {
