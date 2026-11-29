@@ -882,6 +882,12 @@ fn failure(e: &tokio_postgres::Error) -> Value {
     match e.as_db_error() {
         Some(d) => {
             let code = d.code().code();
+            // Aurora DSQL refuses a login token as a connection failure (08006): one it would not
+            // take for the role, or one signed by an identity that may not connect as it.
+            let dsql_refused = code == "08006" && d.message() == "unable to accept connection, access denied";
+            if dsql_refused {
+                return json!({ "status": "refused", "code": code, "message": "Aurora DSQL refused the login token: the AWS identity it was signed with may not connect as this role (dsql:DbConnectAdmin for admin, dsql:DbConnect and an `aws iam grant` for another), or the token expired" });
+            }
             let status = if code.starts_with("28") {
                 "refused"
             } else if code.starts_with("08") || matches!(d.severity(), "FATAL" | "PANIC") {
