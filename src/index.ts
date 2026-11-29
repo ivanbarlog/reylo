@@ -1,18 +1,20 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { compile, EFFECT_SQL, execute, executeSync, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { compile, execute, refuseSync, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
-import type { Libraries, Plan } from "./codecs.ts";
+import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
 import type { Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
-import { DecodeError, ParameterError, type Columns, type JsonNumbers } from "./values.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { postgresTypes } from "./postgres-types.ts";
+import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
-import { postgres } from "./decode.ts";
-import { mysql } from "./decode-mysql.ts";
-import { sqlite } from "./decode-sqlite.ts";
+import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
+import { mysql, mysqlDrivers } from "./decode-mysql.ts";
+import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
@@ -21,6 +23,9 @@ export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, Postgre
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export { checks } from "./checks.ts";
+export { codecRuntime, type CodecRuntime } from "./codecs.ts";
+export { postgresTypes } from "./postgres-types.ts";
+export type { PostgresTypes } from "./values.ts";
 export { migrate, type MigrationStorage, type MigrationConnection } from "./migrate.ts";
 export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
@@ -113,24 +118,18 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as `.run()`. A ClickHouse query maps no values, and runs through `.run()` alone (src/standard-query.ts). */
   readonly "~standard": StandardQueryV1.Props<Params, Materialize<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Materialize<Row, C> } };
   readonly "~reylo": ReyloTypes<Params, Row, C>;
-  /** Runs the statement on the client `setDefaultClient` set, as `getUser.run({ id: 1 })`. */
-  run(...params: DefaultArgs<Params>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on the client, or on a transaction or connection taken from it. The
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
    */
   run(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<Materialize<Row, C>>;
-  /** `runSync` on the client `setDefaultClient` set. */
-  runSync(...params: D extends "sqlite" ? DefaultArgs<Params> : never): Materialize<Row, C>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
    * `db.transaction(fn)`, whose function cannot await.
    */
   runSync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): Materialize<Row, C>;
-  /** `try` on the client `setDefaultClient` set. */
-  try(...params: DefaultArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /**
    * Runs the statement as `run` does, and resolves to `{ value }`, or to `{ error }` where the
    * database raised an error: its code from the database's own list, and the constraint, table or
@@ -138,8 +137,6 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Reylo cannot run on, a value Reylo refuses.
    */
   try(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
-  /** `trySync` on the client `setDefaultClient` set. */
-  trySync(...params: D extends "sqlite" ? DefaultArgs<Params> : never): TryResult<Materialize<Row, C>, E>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
@@ -148,59 +145,6 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
-
-/**
- * The parameters argument of a call that runs on the default client: an object with string keys,
- * which no client's type is, or nothing, never `undefined` written out, which a missing client is.
- */
-type DefaultArgs<Params> = {} extends Params ? [] | [params: Params & Record<string, unknown>] : [params: Params & Record<string, unknown>];
-
-/** Each dialect's default client: a client of one dialect's driver may take another's statements, so a query runs only on its own dialect's. */
-const defaults: Partial<Record<Dialect, unknown>> = {};
-
-/**
- * Sets the client a query of the dialect runs on when `.run()`, `.runSync()`, `.try()` or
- * `.trySync()` is given none, as `getUser.run({ id: 1 })`. A client passed to the call, such as a
- * transaction, still runs it. `undefined` unsets it.
- */
-export function setDefaultClient(client: ClientFor<"postgres"> | undefined, dialect: "postgres"): void;
-export function setDefaultClient(client: ClientFor<"mysql"> | undefined, dialect: "mysql"): void;
-export function setDefaultClient(client: ClientFor<"sqlite"> | SyncClientFor<"sqlite"> | undefined, dialect: "sqlite"): void;
-export function setDefaultClient(client: ClientFor<"clickhouse"> | undefined, dialect: "clickhouse"): void;
-/** Unsets the dialect's default client. */
-export function setDefaultClient(client: undefined, dialect: Dialect): void;
-export function setDefaultClient(client: unknown, dialect: Dialect): void {
-  defaults[dialect] = client;
-}
-
-/**
- * The client and the parameters of a call: the first of two arguments is the client, and one
- * argument is the client where it is one (or `undefined` or null, a client missing, as no
- * parameters are), else the parameters, which run on the dialect's default client, as no
- * argument does.
- */
-function callArgs<T>(dialect: Dialect, args: readonly unknown[], where: string): [client: T, params: unknown] {
-  if (args.length > 1 || (args.length === 1 && (args[0] == null || isClient(args[0])))) return [args[0] as T, args[1]];
-  const client = defaults[dialect];
-  if (client === undefined) throw new TypeError(`${where}No client to run the query on: pass one, as .run(db, params), or set one for every ${dialect} query with setDefaultClient(db, "${dialect}").`);
-  return [client as T, args[0]];
-}
-
-/**
- * Whether a value is a client, as the drivers find one: a function (postgres.js, Bun.sql, Neon's
- * neon(), Knex), Effect's client, or an object with a method a driver runs a statement through. Read
- * through `get`, so a proxy (a binding in Wrangler's local dev, a pool made on first use) is one too;
- * no parameter holds a function.
- */
-function isClient(v: unknown): boolean {
-  if (typeof v === "function") return true;
-  if (typeof v !== "object" || v === null) return false;
-  if (EFFECT_SQL in v) return true;
-  const c = v as Record<string, unknown>;
-  return CLIENT_METHODS.some((name) => typeof c[name] === "function");
-}
-
-const CLIENT_METHODS = ["query", "execute", "unsafe", "prepare", "exec", "all", "select", "manyOrNone"];
 
 export type QueryDefinition = {
   dialect: Dialect;
@@ -235,6 +179,18 @@ export type QueryDefinition = {
   codecs?: Readonly<Record<string, Plan>>;
   /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library), which a build step's module imports from the app's install where a codec needs one. */
   libraries?: Libraries;
+  /** `js.codecs` at run time, `codecRuntime` from "reylo": a build step passes it where `codecs` or a parameter names a codec, so that an app none of whose statements holds such a value bundles none of it. A query defined with `defineQuery` has it. */
+  codecRuntime?: CodecRuntime;
+  /** Postgres's rarer types at run time, `postgresTypes` from "reylo": a build step passes it where the statement reads or binds a row value, a range, a geometric type, an hstore or a money, so that an app none of whose statements does bundles none of it. A query defined with `defineQuery` has it. */
+  postgresTypes?: PostgresTypes;
+  /** Postgres's readers of the kinds its columns hold whose text is not the value itself (`readInt8`, `readTimestamptz`, …, from "reylo"), by kind: a build step passes the ones the statement reads, so that an app bundles the readers its statements use and no other. A query defined with `defineQuery` has every one. */
+  readers?: Readers;
+  /** The reading of the numbers inside a JSON column's document, `nonFinite`'s plans: a build step passes it where a column has one. A query defined with `defineQuery` has it. */
+  jsonNumbers?: typeof numbersInJson;
+  /** The writer of a JSON parameter's text: a build step passes it where a parameter is JSON. A query defined with `defineQuery` has it. */
+  jsonWriter?: typeof writeJson;
+  /** The drivers the statement runs on, in the order they are tried: a build step passes the ones its project installs, so that an app bundles those drivers' code and no other. A query defined with `defineQuery` runs on every one. */
+  drivers?: readonly DriverClient<any, any>[];
   /** Each structured parameter in a MySQL insert, with the lists of `text` the run time writes again for the keys a call carries (a Postgres or SQLite insert copies its defaults instead). */
   structured?: readonly Structured[];
   /** The `.sql` file, relative to the project's root and written with `/`: the query's `source`. Every build step puts it in the module. */
@@ -258,6 +214,19 @@ function onlyValue(row: unknown): unknown {
   return undefined;
 }
 
+/** A Postgres query's readers, installed for the process where they cover every kind its columns hold; a query whose own readers leave one out is refused, as one an earlier reylo wrote would be. */
+function checkReaders(columns: Columns | undefined, readers: Readers | undefined, source: string | undefined): void {
+  if (readers) installReaders(readers);
+  for (const [, kind] of columns ?? []) {
+    for (const k of scalarKinds(kind)) {
+      if (READ_KINDS.test(k) && !readers?.[k]) throw new TypeError(`${source ? `${source}: ` : ""}This statement reads a Postgres ${k}, which Reylo reads with a reader a module a build step writes passes (readers): build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand passes every reader with defineQuery({ dialect: "postgres", … }).`);
+    }
+  }
+}
+
+/** Each dialect's drivers, every one, for a query defined by hand; a dialect whose module names none runs on its runtime's own. */
+const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined };
+
 /** Each dialect's half of the run time, for a query defined by hand, which names its dialect. */
 const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse };
 
@@ -268,11 +237,18 @@ const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sql
  * so that a bundle holds no other dialect's drivers and error codes.
  */
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> {
-  return define(RUNTIMES[def.dialect] as Runtime<D>, def);
+  // A query defined by hand may name no columns, whose created types the catalog says.
+  if (def.dialect === "postgres") installPostgresCatalog(postgresCatalog);
+  const drivers = def.drivers ?? DRIVERS[def.dialect];
+  const postgres = def.dialect === "postgres" ? { postgresTypes: def.postgresTypes ?? postgresTypes, readers: def.readers ?? allReaders } : {};
+  if (def.dialect === "postgres") installReaders(postgres.readers!);
+  const inputs = withKinds(def.inputs, def.dialect);
+  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, ...(drivers ? { drivers } : {}), ...postgres });
 }
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
 export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> {
+  checkReaders(def.columns, def.readers, def.source);
   return define(postgres, def);
 }
 
@@ -293,6 +269,7 @@ export function defineClickhouseQuery<Params, Row, C extends Cardinality>(def: O
 
 function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: Runtime<D>, def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, D> {
   const dialect = runtime.dialect;
+  if (def.postgresTypes) installPostgresTypes(def.postgresTypes);
   const cardinality = (def.cardinality ?? "many") as C;
   // Reylo's own errors about the query start with its file.
   const where = def.source ? `${def.source}: ` : "";
@@ -316,11 +293,15 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     value: def.value,
     codecs: def.codecs,
     libraries: def.libraries,
+    codecRuntime: def.codecRuntime,
     structured: def.structured,
     source: def.source,
     sqlcommenter: def.sqlcommenter,
     nestedArrays: def.nestedArrays,
     checks: def.checks,
+    drivers: def.drivers,
+    jsonNumbers: def.jsonNumbers,
+    jsonWriter: def.jsonWriter,
   };
   const query: Query<Params, Row, C, D> = {
     dialect,
@@ -336,13 +317,13 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       query: standardQuery(module, (rows) => materialize(rows as Row[])) as ReturnType<typeof standardQuery<D, Materialize<Row, C>>> & { readonly cardinality: C },
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
-    run: ((...args: unknown[]) => runArgs(args)) as Query<Params, Row, C, D>["run"],
-    runSync: ((...args: unknown[]) => {
-      const [client, params] = callArgs<SyncClientFor<D>>(dialect, args, where);
+    run: ((client: ClientFor<D>, params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["run"],
+    runSync: ((client: SyncClientFor<D>, params?: Params) => {
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
-          return materialize(executeSync(client, module, values) as Row[]);
+          if (!runtime.executeSync) throw refuseSync(`a ${dialect} statement has none`);
+          return materialize(runtime.executeSync(client, module, values) as Row[]);
         } catch (error) {
           throw named(error);
         }
@@ -350,8 +331,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       const tracing = listening();
       return tracing ? tracing.traceSync(runOnce, trace(client, values, true)) : runOnce();
     }) as Query<Params, Row, C, D>["runSync"],
-    try: ((...args: unknown[]) =>
-      runArgs(args).then(
+    try: ((client: ClientFor<D>, params?: Params) =>
+      run(client, params ?? ({} as Params)).then(
         (value) => ({ value }),
         async (error) => {
           const read = await runtime.readError(error);
@@ -359,9 +340,9 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
           throw error;
         },
       )) as Query<Params, Row, C, D>["try"],
-    trySync: ((...args: unknown[]) => {
+    trySync: ((client: SyncClientFor<D>, params?: Params) => {
       try {
-        return { value: (query.runSync as (...args: unknown[]) => Materialize<Row, C>)(...args) };
+        return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
       } catch (error) {
         const read = runtime.readErrorSync?.(error);
         if (read) return { error: read };
@@ -370,14 +351,6 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     }) as Query<Params, Row, C, D>["trySync"],
     with: ((client: ClientFor<D>) => (params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["with"],
   };
-  function runArgs(args: readonly unknown[]): Promise<Materialize<Row, C>> {
-    try {
-      const [client, params] = callArgs<ClientFor<D>>(dialect, args, where);
-      return run(client, (params ?? {}) as Params);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
   function run(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {

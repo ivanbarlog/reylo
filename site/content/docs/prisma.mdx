@@ -91,10 +91,10 @@ One production app migrated about 750 Prisma Client calls. A billing report went
 
 ## Before you start
 
-- **Install Reylo's agent skill**, so every session that converts a query has Reylo's rules:
+- **Install Reylo's agent skills**, so every session that converts a query or a migration has Reylo's rules:
 
   ```sh
-  npx skills add reylosql/reylo --skill reylo
+  npx skills add reylosql/reylo --skill reylo --skill reylo-migrate
   ```
 - **[Set Reylo up](/docs/typescript#setup).**
 - **Count what moves:** every Prisma Client call, raw query and transaction, and every folder that holds them. A folder that `tsconfig.json` leaves out is never type-checked. Give it a `tsconfig` of its own.

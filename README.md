@@ -172,6 +172,10 @@ Reylo is bring-your-own-driver. Pass `.run()` a client from any of these, or a D
 
 [reylo.dev/docs](https://reylo.dev/docs) covers the rest: every plugin and editor, configuration, errors, each database's data types and edge cases, and [Reylo Migrate](https://reylo.dev/docs/migrate) for SQL-first schema migrations. Agents can read it all as Markdown at [reylo.dev/llms.txt](https://reylo.dev/llms.txt), or fetch any page with `Accept: text/markdown`. To move a Prisma project's queries to Reylo, see [Migrating from Prisma](https://reylo.dev/docs/prisma).
 
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers what Reylo takes and how to report a bug or open a pull request.
+
 ## License
 
 [MIT](LICENSE)

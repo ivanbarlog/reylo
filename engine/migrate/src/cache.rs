@@ -36,8 +36,12 @@ pub(crate) const CACHE_PREFIX: &str = "reylo_cache_";
 /// prefix it starts from, the prefix it ends at, `schema.sql`'s), and a draft on Supabase two more
 /// (`schema.sql`'s and the migrations' on shadows that take no default privileges).
 const KEEP: usize = 5;
-/// The database caches kept on one server, whatever their targets.
+/// The database caches kept on one server, whatever their targets, beside those [`BUSY_MS`] keeps.
 const KEEP_ON_SERVER: usize = 32;
+/// How recently a run used a cache that no other target's runs may drop for the server's limit: the
+/// run that made or used it may be about to use it again (a check reads the prefix it starts from
+/// more than once), and projects busy on one server at once would otherwise take each other's.
+const BUSY_MS: u128 = 10 * 60 * 1000;
 /// The lines kept in a project, and its SQLite databases.
 const KEEP_LINES: usize = 16;
 const KEEP_SQLITE: usize = 3;
@@ -80,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 19;
+const READER: u32 = 20;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -314,6 +318,11 @@ impl Cache {
                 }
                 let shadow = server.pg_shadow(Some(&name)).await;
                 if let Server::Postgres { admin, .. } = server {
+                    // Its use marked now, while no run may drop it, so that the server's limit keeps
+                    // it for the rest of this run ([`BUSY_MS`]), not only once the run finishes.
+                    if shadow.is_ok() {
+                        mark_used(admin, &name, &self.target).await;
+                    }
                     let _ = admin.batch_execute(&format!("select pg_advisory_unlock_shared(hashtextextended('{name}', 0))")).await;
                 }
                 let shadow = shadow.ok()?;
@@ -688,6 +697,68 @@ async fn caches(admin: &tokio_postgres::Client) -> Result<Vec<(String, Option<BT
     Ok(rows.iter().map(|r| (r.text("datname").to_string(), parse_meta(r.get("meta")))).collect())
 }
 
+/// Marks the cache `name` as used by `target` now.
+#[cfg(feature = "cli")]
+async fn mark_used(admin: &tokio_postgres::Client, name: &str, target: &str) {
+    let now = now_ms();
+    update_marks(admin, name, Leave::Kept, |marks| {
+        marks.insert(target.to_string(), now);
+    })
+    .await;
+}
+
+/// What [`update_marks`] does with a cache whose marks, once changed, keep it for no target.
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Kept,
+    Dropped,
+}
+
+/// Changes the marks of the cache `name` (each target's last use), read and written under the
+/// lock of its comment, so that two runs marking or unmarking it at once keep each other's change;
+/// with [`Leave::Dropped`], a cache its marks leave to no target is dropped under the same lock, so
+/// that no run marks it in between. The marks it leaves, or None where it has none to read (gone).
+#[cfg(feature = "cli")]
+async fn update_marks(admin: &tokio_postgres::Client, name: &str, leave: Leave, change: impl FnOnce(&mut BTreeMap<String, u128>)) -> Option<BTreeMap<String, u128>> {
+    admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 1))")).await.ok()?;
+    let marks = async {
+        let rows = pg_rows(admin, &format!("select shobj_description(oid, 'pg_database') as meta from pg_database where datname = {}", literal(name))).await.ok()?;
+        let row = rows.first()?;
+        let mut marks = parse_meta(row.get("meta")).unwrap_or_default();
+        change(&mut marks);
+        if marks.is_empty() && leave == Leave::Dropped {
+            drop_cache(admin, name).await;
+        } else {
+            let list: Vec<(String, u128)> = marks.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            let _ = admin.batch_execute(&format!("comment on database \"{name}\" is {}", literal(&meta(&list)))).await;
+        }
+        Some(marks)
+    }
+    .await;
+    unlock(admin, name, 1).await;
+    marks
+}
+
+/// Drops the cache `name` for the server's limit unless a run used it in the last [`BUSY_MS`], as
+/// its marks say now, read under their lock: a run may have marked it since the eviction read them.
+#[cfg(feature = "cli")]
+async fn drop_unless_busy(admin: &tokio_postgres::Client, name: &str, now: u128) {
+    if admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 1))")).await.is_err() {
+        return;
+    }
+    let busy = pg_rows(admin, &format!("select shobj_description(oid, 'pg_database') as meta from pg_database where datname = {}", literal(name)))
+        .await
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| parse_meta(r.get("meta"))))
+        .and_then(|marks| marks.values().max().copied())
+        .is_some_and(|used| now.saturating_sub(used) <= BUSY_MS);
+    if !busy {
+        drop_cache(admin, name).await;
+    }
+    unlock(admin, name, 1).await;
+}
+
 #[cfg(feature = "cli")]
 async fn drop_cache(admin: &tokio_postgres::Client, name: &str) -> bool {
     if !try_lock(admin, name, 0).await {
@@ -698,46 +769,44 @@ async fn drop_cache(admin: &tokio_postgres::Client, name: &str) -> bool {
     dropped
 }
 
-#[cfg(feature = "cli")]
-async fn write_meta(admin: &tokio_postgres::Client, name: &str, targets: &BTreeMap<String, u128>) {
-    if try_lock(admin, name, 1).await {
-        let list: Vec<(String, u128)> = targets.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        let _ = admin.batch_execute(&format!("comment on database \"{name}\" is {}", literal(&meta(&list)))).await;
-        unlock(admin, name, 1).await;
-    }
-}
 
 /// Marks `used` as used by `target` now, then keeps the target's newest `KEEP` and the server's
-/// newest `KEEP_ON_SERVER`; a cache no target keeps is dropped.
+/// newest `KEEP_ON_SERVER`, with every cache used in the last [`BUSY_MS`]; a cache no target keeps is
+/// dropped.
 #[cfg(feature = "cli")]
 async fn evict(admin: &tokio_postgres::Client, target: &str, used: &[String]) -> Result<(), Error> {
     let now = now_ms();
     let mut all = caches(admin).await?;
     for (name, targets) in all.iter_mut() {
         if used.contains(name) {
-            let mut map = targets.clone().unwrap_or_default();
-            map.insert(target.to_string(), now);
-            write_meta(admin, name, &map).await;
-            *targets = Some(map);
+            *targets = update_marks(admin, name, Leave::Kept, |marks| {
+                marks.insert(target.to_string(), now);
+            })
+            .await;
         }
     }
     let mut mine: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((*t.as_ref()?.get(target)?, n.clone()))).collect();
     mine.sort_by(|a, b| b.cmp(a));
     for (_, name) in mine.iter().skip(KEEP) {
-        let Some((_, Some(targets))) = all.iter_mut().find(|(n, _)| n == name) else { continue };
-        targets.remove(target);
-        if targets.is_empty() {
-            drop_cache(admin, name).await;
-        } else {
-            write_meta(admin, name, targets).await;
-        }
+        let Some((_, targets)) = all.iter_mut().find(|(n, _)| n == name) else { continue };
+        *targets = update_marks(admin, name, Leave::Dropped, |marks| {
+            marks.remove(target);
+        })
+        .await
+        .filter(|marks| !marks.is_empty());
     }
-    let mut kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
-    kept.sort_by(|a, b| b.cmp(a));
-    for (_, name) in kept.iter().skip(KEEP_ON_SERVER) {
-        drop_cache(admin, name).await;
+    let kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
+    for name in over_the_server_limit(kept, now) {
+        drop_unless_busy(admin, &name, now).await;
     }
     Ok(())
+}
+
+/// The caches the server's limit drops, of `kept`, each with when a run last used it: all but the
+/// `KEEP_ON_SERVER` used last, and none used in the last [`BUSY_MS`].
+fn over_the_server_limit(mut kept: Vec<(u128, String)>, now: u128) -> Vec<String> {
+    kept.sort_by(|a, b| b.cmp(a));
+    kept.into_iter().skip(KEEP_ON_SERVER).filter(|(used, _)| now.saturating_sub(*used) > BUSY_MS).map(|(_, name)| name).collect()
 }
 
 /// Drops the caches no run will use: one whose comment is missing (a run cut off between making it
@@ -768,14 +837,11 @@ pub async fn forget(url: &str) -> Result<(), Error> {
     let admin = crate::db::open_postgres(&with_database(url, "postgres")).await?;
     let target = hex(&Sha256::new().part(crate::redact(url).as_bytes()).finish()[..8]);
     for (name, targets) in caches(&admin).await? {
-        let Some(mut targets) = targets else { continue };
-        if targets.remove(&target).is_none() {
-            continue;
-        }
-        if targets.is_empty() {
-            drop_cache(&admin, &name).await;
-        } else {
-            write_meta(&admin, &name, &targets).await;
+        if targets.is_some_and(|t| t.contains_key(&target)) {
+            update_marks(&admin, &name, Leave::Dropped, |marks| {
+                marks.remove(&target);
+            })
+            .await;
         }
     }
     Ok(())
@@ -800,8 +866,18 @@ mod tests {
         assert_eq!(hex(&Sha256::new().update(&million).finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 
+    #[test]
+    fn the_server_limit_spares_a_cache_in_use() {
+        let now = 100 * BUSY_MS;
+        // The limit's worth used a moment ago, by other projects, and two older caches.
+        let mut kept: Vec<(u128, String)> = (0..KEEP_ON_SERVER).map(|k| (now - k as u128, format!("busy{k}"))).collect();
+        kept.push((now - BUSY_MS / 2, "mine".to_string()));
+        kept.push((now - 2 * BUSY_MS, "idle".to_string()));
+        assert_eq!(over_the_server_limit(kept, now), ["idle"]);
+    }
+
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "4f99c3a6507d";
+    const READER_CODE: &str = "f94a7e2909ab";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {
