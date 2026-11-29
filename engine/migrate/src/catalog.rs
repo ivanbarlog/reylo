@@ -792,6 +792,39 @@ pub(crate) async fn user_cast(db: &mut Db, alias: &str) -> String {
     if db.is_dsql().await { "false".to_string() } else { format!("{alias}.oid >= 16384") }
 }
 
+/// The table access method `a` (a `pg_am` row) names where it is no default: none for Postgres's
+/// heap, and on Aurora DSQL none for its `btree_table`, which every table there is.
+pub(crate) async fn table_access_method(db: &mut Db) -> &'static str {
+    if db.is_dsql().await { "nullif(nullif(a.amname, 'heap'), 'btree_table')" } else { "nullif(a.amname, 'heap')" }
+}
+
+/// Whether the column `a` (a `pg_attribute` row) has a compression of its own: on Aurora DSQL, lz4
+/// is every text column's.
+pub(crate) async fn compressed(db: &mut Db) -> &'static str {
+    if db.is_dsql().await { "a.attcompression not in ('', 'l')" } else { "a.attcompression <> ''" }
+}
+
+/// The constraint `co` (a `pg_constraint` row) as `pg_get_constraintdef` writes it, but on Aurora
+/// DSQL without the INCLUDE of a primary key, whose index there holds every column of its table.
+pub(crate) async fn constraint_def(db: &mut Db) -> &'static str {
+    if db.is_dsql().await {
+        r"case when co.contype = 'p' then regexp_replace(pg_get_constraintdef(co.oid, false), ' INCLUDE \(.*\)$', '') else pg_get_constraintdef(co.oid, false) end"
+    } else {
+        "pg_get_constraintdef(co.oid, false)"
+    }
+}
+
+/// The index `i` (a `pg_index` row) as `pg_get_indexdef` writes it, but on Aurora DSQL as Postgres's
+/// B-tree, which its `btree_index` is to a reader, and without the INCLUDE of a primary key's index,
+/// which holds every column of its table there.
+pub(crate) async fn index_def(db: &mut Db) -> &'static str {
+    if db.is_dsql().await {
+        r"replace(case when i.indisprimary then regexp_replace(pg_get_indexdef(i.indexrelid), ' INCLUDE \(.*\)$', '') else pg_get_indexdef(i.indexrelid) end, ' USING btree_index (', ' USING btree (')"
+    } else {
+        "pg_get_indexdef(i.indexrelid)"
+    }
+}
+
 /// The pinned settings Aurora DSQL refuses to set (`0A000`): they are fixed there at the values pinned.
 const DSQL_FIXED: [&str; 3] = ["bytea_output", "quote_all_identifiers", "standard_conforming_strings"];
 
@@ -1045,12 +1078,13 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
+    let table_am = table_access_method(db).await;
     for r in db
         .rows(&format!(
             "select format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
               c.relrowsecurity as rls, c.relforcerowsecurity as force,
               (select string_agg(o, ', ' order by o) from (select unnest(c.reloptions) as o union all select 'toast.' || unnest(tc.reloptions) from pg_class tc where tc.oid = c.reltoastrelid) x) as options,
-              (select nullif(a.amname, 'heap') from pg_am a where a.oid = c.relam) as am,
+              (select {table_am} from pg_am a where a.oid = c.relam) as am,
               pg_get_expr(c.relpartbound, c.oid) as bound,
               (select string_agg(format('%I.%I', pn.nspname, pc.relname), ', ' order by i.inhseqno) from pg_inherits i join pg_class pc on pc.oid = i.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where i.inhrelid = c.oid) as parent,
               case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as partkey,
@@ -1149,13 +1183,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         lines.push(format!("attributes {} ({})", r.text("rel"), r.text("attrs")));
     }
 
+    let compressed = compressed(db).await;
     for r in db
         .rows(&format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, a.attname as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
               pg_get_expr(d.adbin, d.adrelid) as def, a.attidentity as identity, {} as identity_options, a.attgenerated as generated,
               case when a.attcollation <> t.typcollation then (select format('%I.%I', cn.nspname, co.collname) from pg_collation co join pg_namespace cn on cn.oid = co.collnamespace where co.oid = a.attcollation) end as collation,
               col_description(c.oid, a.attnum) as comment,
-              concat_ws(' ', case when a.attstorage <> t.typstorage then 'storage=' || a.attstorage::text end, case when a.attcompression <> '' then 'compression=' || a.attcompression::text end,
+              concat_ws(' ', case when a.attstorage <> t.typstorage then 'storage=' || a.attstorage::text end, case when {compressed} then 'compression=' || a.attcompression::text end,
                 case when coalesce(a.attstattarget, -1) >= 0 then 'statistics=' || a.attstattarget end, 'options=' || (select string_agg(o, ',' order by o) from unnest(a.attoptions) o where left(o, 10) = 'n_distinct')) as settings,
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.connoinherit and nn.conkey = array[a.attnum]) as noinherit,
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and not nn.convalidated and nn.conkey = array[a.attnum]) as nn_invalid,
@@ -1217,13 +1252,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     // Constraints (not the not-null ones Postgres 18 records, which the columns carry).
+    let constraint_def = constraint_def(db).await;
     for r in db
         .rows(&format!(
             "select case when c.oid is not null then format('%I.%I', n.nspname, c.relname) else format('%I.%I', tn.nspname, t.typname) end as rel,
               -- A foreign key's copy for each partition of the table it references is named in the
               -- order the partitions were made: it is read as its key's, for that partition.
               case when pc.conrelid = co.conrelid then pc.conname || ' for ' || format('%I.%I', fn.nspname, fc.relname) else co.conname end as name,
-              pg_get_constraintdef(co.oid, false) as def
+              {constraint_def} as def
             from pg_constraint co
             left join pg_constraint pc on pc.oid = co.conparentid
             left join pg_class fc on fc.oid = co.confrelid left join pg_namespace fn on fn.oid = fc.relnamespace
@@ -1243,9 +1279,10 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         lines.push(format!("constraint {} {} {}", r.text("rel"), r.text("name"), r.text("def")));
     }
 
+    let index_def = index_def(db).await;
     for r in db
         .rows(&format!(
-            "select pg_get_indexdef(i.indexrelid) as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
+            "select {index_def} as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid

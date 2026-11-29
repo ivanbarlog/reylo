@@ -618,12 +618,13 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
     let mut relations: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    let table_am = crate::catalog::table_access_method(db).await;
     let rels = db
         .rows(&format!(
             "select c.oid, c.reltype, format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
               c.relrowsecurity as rls, c.relforcerowsecurity as force,
               (select string_agg(o, ', ' order by o) from (select unnest(c.reloptions) as o union all select 'toast.' || unnest(tc.reloptions) from pg_class tc where tc.oid = c.reltoastrelid) x) as options,
-              (select nullif(a.amname, 'heap') from pg_am a where a.oid = c.relam) as am,
+              (select {table_am} from pg_am a where a.oid = c.relam) as am,
               pg_get_expr(c.relpartbound, c.oid) as bound,
               (select string_agg(format('%I.%I', pn.nspname, pc.relname), ', ' order by i.inhseqno) from pg_inherits i join pg_class pc on pc.oid = i.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where i.inhrelid = c.oid) as parent,
               case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as partkey,
@@ -687,9 +688,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     // child's inherited checks), by name and definition: a table that joins or leaves another keeps
     // those the server carries across (`constraints_carried`).
     let mut constraint_lines: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let constraint_def = crate::catalog::constraint_def(db).await;
     for r in db
         .rows(&format!(
-            "select co.conrelid as reloid, format('%I', co.conname) as name, pg_get_constraintdef(co.oid, false) as def,
+            "select co.conrelid as reloid, format('%I', co.conname) as name, {constraint_def} as def,
               case when co.contype in ('p', 'u') then (select string_agg(o, ', ' order by o) from pg_class ic, unnest(ic.reloptions) o where ic.oid = co.conindid) end as index_options
             from pg_constraint co join pg_class c on c.oid = co.conrelid join pg_namespace n on n.oid = c.relnamespace
             where (not co.conislocal or co.coninhcount > 0) and co.contype in ('p', 'u', 'x', 'f', 'c') and {ns}",
@@ -701,7 +703,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     for r in db
         .rows(&format!(
             "select co.oid, co.conindid, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, format('%I', co.conname) as name,
-              pg_get_constraintdef(co.oid, false) as def, co.condeferrable as deferrable, co.condeferred as deferred, co.convalidated as validated, co.contype as type,
+              {constraint_def} as def, co.condeferrable as deferrable, co.condeferred as deferred, co.convalidated as validated, co.contype as type,
               case when co.contype = 'f' then
                 (select string_agg(format_type(a.atttypid, null)
                   || case when a.attcollation <> t.typcollation then ' collate ' || (select format('%I.%I', cn.nspname, cl.collname) from pg_collation cl join pg_namespace cn on cn.oid = cl.collnamespace where cl.oid = a.attcollation) else '' end, ', ' order by k.n) from unnest(co.conkey) with ordinality k(num, n) join pg_attribute a on a.attrelid = co.conrelid and a.attnum = k.num join pg_type t on t.oid = a.atttypid)
@@ -783,6 +785,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     // Columns, by relation.
     let mut columns: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+    let compressed = crate::catalog::compressed(db).await;
     for r in db
         .rows(&format!(
             "select a.attrelid as rel, a.attnum as num, format('%I', a.attname) as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
@@ -798,7 +801,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
                 where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.refobjid = a.attrelid and sd.refobjsubid = a.attnum and sd.deptype = 'i' and a.attidentity <> '') as identity_sequence,
               case when a.attstorage <> t.typstorage then case a.attstorage when 'p' then 'plain' when 'e' then 'external' when 'm' then 'main' else 'extended' end end as storage,
               case t.typstorage when 'p' then 'plain' when 'e' then 'external' when 'm' then 'main' else 'extended' end as type_storage,
-              case a.attcompression when 'p' then 'pglz' when 'l' then 'lz4' end as compression,
+              case when {compressed} then case a.attcompression when 'p' then 'pglz' when 'l' then 'lz4' end end as compression,
               case when coalesce(a.attstattarget, -1) >= 0 then a.attstattarget end as stattarget,
               (select string_agg(o, ', ' order by o) from unnest(a.attoptions) o where left(o, 10) = 'n_distinct') as attoptions,
               case when a.attfdwoptions is not null then {} end as fdwoptions
@@ -1341,9 +1344,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         grants(&mut s, r.text("acl"), r.text("name"), &column, "sequence");
     }
 
+    let index_def = crate::catalog::index_def(db).await;
     let indexes = db
         .rows(&format!(
-            "select i.indexrelid as oid, i.indrelid as rel, format('%I.%I', n.nspname, c.relname) as name, pg_get_indexdef(i.indexrelid) as def,
+            "select i.indexrelid as oid, i.indrelid as rel, format('%I.%I', n.nspname, c.relname) as name, {index_def} as def,
               (select h.inhparent from pg_inherits h where h.inhrelid = i.indexrelid) as parent,
               exists (select 1 from pg_constraint co where co.conindid = i.indexrelid) as keyed,
               exists (select 1 from pg_inherits h where h.inhparent = i.indexrelid) as attached,

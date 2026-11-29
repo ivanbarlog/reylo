@@ -150,7 +150,7 @@ impl ControlPlane {
 
     /// Asks for a cluster's deletion, which DSQL finishes on its own in about two minutes.
     pub(crate) async fn delete(&self, id: &str) {
-        if self.call("DELETE", format!("/cluster/{id}"), String::new()).await.is_ok() {
+        if self.call("DELETE", format!("/cluster/{id}?client-token={}", crate::db::random_name()), String::new()).await.is_ok() {
             self.made.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m != id);
         }
     }
@@ -160,7 +160,7 @@ impl Drop for ControlPlane {
     fn drop(&mut self) {
         let left = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
         for id in left {
-            if let Err(e) = call(&self.agent, &self.host, &self.region, "DELETE", &format!("/cluster/{id}"), "") {
+            if let Err(e) = call(&self.agent, &self.host, &self.region, "DELETE", &format!("/cluster/{id}?client-token={}", crate::db::random_name()), "") {
                 eprintln!("reylo: the shadow cluster {id} could not be deleted ({e}): delete it with `aws dsql delete-cluster --identifier {id} --region {}`", self.region);
             }
         }
@@ -171,7 +171,10 @@ impl Drop for ControlPlane {
 fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str, body: &str) -> Result<serde_json::Value, Error> {
     let credentials = reylo_engine::dsql::credentials(&|key| std::env::var(key).ok()).map_err(Error)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let headers = reylo_engine::dsql::sign_request(method, host, path, body, region, &credentials, now);
+    // DSQL's control plane takes a request's idempotency token in its query, as DELETE's client-token.
+    let (bare, query) = path.split_once('?').unwrap_or((path, ""));
+    let pairs: Vec<(&str, &str)> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).collect();
+    let headers = reylo_engine::dsql::sign_request(method, host, bare, &pairs, body, region, &credentials, now);
     let url = format!("https://{host}{path}");
     let sent = match method {
         "POST" => {
@@ -617,6 +620,146 @@ pub(crate) fn planned(statement: &str) -> String {
     statement.to_string()
 }
 
+/// A plan's statements as DSQL runs them ([`planned`]), with each foreign key the plan adds to a
+/// table it also makes written into that table's `create table`, valid, as `schema.sql` writes
+/// one: DSQL adds a foreign key to a table that exists only `not valid`. The tables the plan makes
+/// are made in an order where each one's referenced tables come first; a key in a cycle of them
+/// stays apart, `not valid`.
+pub(crate) fn plan(statements: &[String]) -> Vec<String> {
+    let statements: Vec<&String> = statements.iter().filter(|s| !validates(s)).collect();
+    let made: Vec<(usize, String)> = statements.iter().enumerate().filter_map(|(at, s)| created_table(s).map(|t| (at, t))).collect();
+    let made_index = |name: &str| made.iter().position(|(_, t)| same_table(t, name));
+    // Each key the plan adds to a table it makes, by that table, with the table it references.
+    let mut keys: Vec<Vec<(String, Option<usize>)>> = vec![Vec::new(); made.len()];
+    let mut folded = vec![false; statements.len()];
+    for (at, statement) in statements.iter().enumerate() {
+        let Some((table, constraint, referenced)) = added_foreign_key(statement) else { continue };
+        let Some(own) = made_index(&table) else { continue };
+        let target = referenced.as_deref().and_then(made_index).filter(|&r| r != own);
+        keys[own].push((constraint, target));
+        folded[at] = true;
+    }
+    // The tables in an order that makes each referenced one first, by their order in the plan
+    // otherwise; those left in a cycle keep the plan's order, and their keys within it stay apart.
+    let mut order: Vec<usize> = Vec::new();
+    let mut placed = vec![false; made.len()];
+    loop {
+        let next = (0..made.len()).find(|&t| !placed[t] && keys[t].iter().all(|(_, r)| r.is_none_or(|r| placed[r])));
+        let Some(t) = next else { break };
+        placed[t] = true;
+        order.push(t);
+    }
+    let cycle: Vec<usize> = (0..made.len()).filter(|&t| !placed[t]).collect();
+    order.extend(&cycle);
+    let mut apart: Vec<String> = Vec::new();
+    let mut tables: Vec<String> = Vec::new();
+    for &t in &order {
+        let mut text = statements[made[t].0].to_string();
+        for (constraint, referenced) in &keys[t] {
+            let inline = referenced.is_none_or(|r| !cycle.contains(&t) || !cycle.contains(&r));
+            match text.rfind(')') {
+                Some(close) if inline => text = format!("{},\n  {constraint}\n{}", text[..close].trim_end(), &text[close..]),
+                _ => apart.push(format!("alter table {} add {constraint} not valid", made[t].1)),
+            }
+        }
+        tables.push(text);
+    }
+    let mut tables = tables.into_iter();
+    let mut out: Vec<String> = Vec::new();
+    for (at, statement) in statements.iter().enumerate() {
+        if folded[at] {
+            continue;
+        }
+        if created_table(statement).is_some() {
+            out.extend(tables.next());
+            continue;
+        }
+        if let Some(split) = default_apart(statement) {
+            out.extend(split);
+            continue;
+        }
+        out.push(planned(statement));
+    }
+    // A key left apart goes after every table is made.
+    let last_table = out.iter().rposition(|s| created_table(s).is_some()).map_or(0, |at| at + 1);
+    out.splice(last_table..last_table, apart);
+    out
+}
+
+/// The table a `create table` makes, as it names it.
+fn created_table(statement: &str) -> Option<String> {
+    let lower = statement.trim_start().to_ascii_lowercase();
+    let rest = lower.strip_prefix("create table ")?;
+    let rest = rest.strip_prefix("if not exists ").unwrap_or(rest);
+    Some(rest.split(|c: char| c.is_whitespace() || c == '(').next()?.to_string())
+}
+
+/// `alter table <table> add constraint <name> foreign key …`: its table, the constraint as a table's
+/// definition writes it, and the table it references.
+fn added_foreign_key(statement: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = statement.trim().trim_end_matches(';');
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower.strip_prefix("alter table ")?;
+    let rest = rest.strip_prefix("only ").unwrap_or(rest);
+    let table = rest.split_whitespace().next()?.to_string();
+    let at = lower.find(" add constraint ")?;
+    let constraint = &trimmed[at + " add ".len()..];
+    let constraint_lower = constraint.to_ascii_lowercase();
+    if !constraint_lower.contains(" foreign key ") || constraint_lower.ends_with(" not valid") {
+        return None;
+    }
+    let referenced = constraint_lower.split(" references ").nth(1).and_then(|r| r.split(|c: char| c.is_whitespace() || c == '(').next()).map(String::from);
+    Some((table, constraint.to_string(), referenced))
+}
+
+/// Whether two names of a table name the same one, `public.` written or not.
+fn same_table(a: &str, b: &str) -> bool {
+    let bare = |n: &str| n.strip_prefix("public.").unwrap_or(n).trim_matches('"').to_string();
+    bare(a) == bare(b)
+}
+
+/// `alter table <t> add column <c> <type> default <e>`, which DSQL refuses, as the column added bare
+/// and its default set after, each a statement of its own, with a comment that the rows already in
+/// the table keep null: DSQL adds a column only bare, and a default set after it fills no row.
+/// `None` for any other statement, and for a column with a constraint beside its default, which
+/// DSQL can't add at all.
+fn default_apart(statement: &str) -> Option<Vec<String>> {
+    let text = statement.trim().trim_end_matches(';');
+    let parsed = syntax::postgres::parse(text, 0).ok()?;
+    let [raw] = parsed.protobuf.stmts.as_slice() else { return None };
+    let Some(N::AlterTableStmt(a)) = raw.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return None };
+    let [cmd] = a.cmds.as_slice() else { return None };
+    let Some(N::AlterTableCmd(c)) = &cmd.node else { return None };
+    if !is(c.subtype, At::AtAddColumn) {
+        return None;
+    }
+    let Some(N::ColumnDef(column)) = c.def.as_deref().and_then(|d| d.node.as_ref()) else { return None };
+    let [k] = column.constraints.as_slice() else { return None };
+    let Some(N::Constraint(k)) = &k.node else { return None };
+    if !is(k.contype, ConstrType::ConstrDefault) || column.is_not_null {
+        return None;
+    }
+    let at = usize::try_from(k.location).ok()?;
+    let (bare, rest) = (text.get(..at)?.trim_end(), text.get(at..)?);
+    let expression = rest.get("default".len()..)?.trim();
+    let relation = a.relation.as_ref()?;
+    let name = if relation.schemaname.is_empty() { quote_if_needed(&relation.relname) } else { format!("{}.{}", quote_if_needed(&relation.schemaname), quote_if_needed(&relation.relname)) };
+    let column_name = quote_if_needed(&column.colname);
+    Some(vec![
+        format!("-- Aurora DSQL adds a column only bare: the rows {name} already holds keep null in {column_name}, which the default fills for the rows written after"),
+        bare.to_string(),
+        format!("alter table {name} alter column {column_name} set default {expression}"),
+    ])
+}
+
+fn quote_if_needed(name: &str) -> String {
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.as_bytes()[0].is_ascii_digit() {
+        name.to_string()
+    } else {
+        quote(name)
+    }
+}
+
 /// Whether a statement of the planner's validates a constraint, which DSQL does not do: the
 /// constraint stays `not valid`, and still holds for every row written after it.
 pub(crate) fn validates(statement: &str) -> bool {
@@ -667,6 +810,50 @@ mod tests {
             "create unique index async users_email_key on public.users (email) include (name)",
             "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid",
         ] {
+            assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
+        }
+    }
+
+    #[test]
+    fn a_new_table_s_foreign_key_is_written_into_its_create_table() {
+        let plan = super::plan(&[
+            "create table posts (\n  id uuid not null,\n  author uuid not null,\n  constraint posts_pkey primary key (id)\n)".to_string(),
+            "alter table posts add constraint posts_author_fkey foreign key (author) references users(id)".to_string(),
+            "alter table posts validate constraint posts_author_fkey".to_string(),
+            "alter table comments add constraint comments_post_fkey foreign key (post) references posts(id)".to_string(),
+            "create index i on posts using btree (author)".to_string(),
+        ]);
+        assert_eq!(
+            plan,
+            vec![
+                "create table posts (\n  id uuid not null,\n  author uuid not null,\n  constraint posts_pkey primary key (id),\n  constraint posts_author_fkey foreign key (author) references users(id)\n)".to_string(),
+                "alter table comments add constraint comments_post_fkey foreign key (post) references posts(id) not valid".to_string(),
+                "create index async i on posts (author)".to_string(),
+            ]
+        );
+        let defaulted = super::plan(&["alter table users add column active boolean default true".to_string()]);
+        assert_eq!(
+            defaulted,
+            vec![
+                "-- Aurora DSQL adds a column only bare: the rows users already holds keep null in active, which the default fills for the rows written after".to_string(),
+                "alter table users add column active boolean".to_string(),
+                "alter table users alter column active set default true".to_string(),
+            ]
+        );
+        assert_eq!(super::plan(&["alter table users add column n int not null default 0".to_string()]), vec!["alter table users add column n int not null default 0".to_string()]);
+        // A table whose referenced table the plan makes after it is made after that one.
+        let later = super::plan(&["create table a (id int primary key, b int)".to_string(), "create table b (id int primary key)".to_string(), "alter table a add constraint a_b_fkey foreign key (b) references b(id)".to_string()]);
+        assert_eq!(later, vec!["create table b (id int primary key)".to_string(), "create table a (id int primary key, b int,\n  constraint a_b_fkey foreign key (b) references b(id)\n)".to_string()]);
+        // Two that reference each other: each key stays apart, after both are made.
+        let cycle = super::plan(&[
+            "create table a (id int primary key, b int)".to_string(),
+            "create table b (id int primary key, a int)".to_string(),
+            "alter table a add constraint a_b_fkey foreign key (b) references b(id)".to_string(),
+            "alter table b add constraint b_a_fkey foreign key (a) references a(id)".to_string(),
+        ]);
+        assert_eq!(cycle[2], "alter table a add constraint a_b_fkey foreign key (b) references b(id) not valid");
+        assert_eq!(cycle[3], "alter table b add constraint b_a_fkey foreign key (a) references a(id) not valid");
+        for statement in &plan {
             assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
         }
     }

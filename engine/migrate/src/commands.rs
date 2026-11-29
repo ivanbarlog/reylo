@@ -3340,6 +3340,9 @@ async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
     style(from, &mut plan, &target).await.ok()?;
+    if from.is_dsql().await {
+        plan.statements = crate::dsql::plan(&plan.statements);
+    }
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
@@ -7919,6 +7922,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
                 (true, true) => "so that none blocks writes to a table while it reads every row, and none uses an enum value it adds",
                 (true, false) => "so that none blocks writes to a table while it reads every row",
                 (false, true) => "since Postgres can't use a new enum value in the migration that adds it",
+                (false, false) if crate::db::names_dsql(&opts.url) => "one per statement, since Aurora DSQL runs one DDL statement in a transaction",
                 (false, false) => "one per statement, since MySQL commits each DDL statement on its own",
             };
             log(&format!("{} Wrote {} migrations, {why}:", paint("green", "✓"), many.len()));
@@ -9248,7 +9252,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
     let settled = settled.map(|r| {
         r.map(|(mut plan, assumed)| {
             if dsql {
-                plan.statements = plan.statements.iter().filter(|s| !crate::dsql::validates(s)).map(|s| crate::dsql::planned(s)).collect();
+                plan.statements = crate::dsql::plan(&plan.statements);
             }
             (plan, assumed)
         })
@@ -9845,6 +9849,10 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
             Err(NotOwn::Short(why)) => why,
         }
     };
+    // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
+    if db.is_dsql().await {
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't write this Aurora DSQL database's schema as SQL of its own").lines(why).note("pg_dump, which Reylo writes it with elsewhere, can't read an Aurora DSQL database.")));
+    }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
         return Ok(Err(pg_dump_problem(&missing, why)));

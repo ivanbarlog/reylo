@@ -1093,10 +1093,19 @@ pub(crate) fn find_pg_dump(major: i64) -> Result<std::path::PathBuf, NoPgDump> {
 pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, Error> {
     let binary = find_pg_dump(major).map_err(|_| Error(format!("reading this schema needs pg_dump {major} or newer (the server is Postgres {major})")))?;
     let (bare, password) = without_password(url);
+    // An Aurora DSQL URL with no password signs in with a token, as the engine's own connection does.
+    let password = match password {
+        Some(password) => Some(password),
+        None => dsql_token(url)?,
+    };
     let mut command = std::process::Command::new(binary);
-    command.args(args).arg(bare);
+    command.args(args).arg(&bare);
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
+    }
+    // DSQL's one built-in role, which a URL with no user signs in as.
+    if names_dsql(url) && !bare.split_once("://").is_some_and(|(_, rest)| host_start(rest) > 0) {
+        command.env("PGUSER", reylo_engine::dsql::ADMIN);
     }
     let out = command.output()?;
     if !out.status.success() {
@@ -1109,6 +1118,20 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
         return Err(Error(format!("pg_dump couldn't read this schema: {said}")));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A login token for the Aurora DSQL cluster `url` names, as its user (`admin` where it names none),
+/// for a client of the server's own that takes it as a password: `None` for any other URL.
+#[cfg(feature = "cli")]
+fn dsql_token(url: &str) -> Result<Option<String>, Error> {
+    let Some(rest) = url.split_once("://").map(|(_, rest)| rest) else { return Ok(None) };
+    let at = host_start(rest);
+    let host_part = &rest[at..];
+    let host = &host_part[..host_part.find([':', '/', '?', ',']).unwrap_or(host_part.len())];
+    let Some(region) = reylo_engine::dsql::region(host) else { return Ok(None) };
+    let user = if at == 0 { String::new() } else { crate::percent_decode(rest[..at - 1].split(':').next().unwrap_or("")) };
+    let user = if user.is_empty() { reylo_engine::dsql::ADMIN.to_string() } else { user };
+    reylo_engine::dsql::token_now(host, region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error)
 }
 
 /// The URL without its password, and the password, decoded.

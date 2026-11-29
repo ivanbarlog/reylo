@@ -89,8 +89,9 @@ fn presign(host: &str, region: &str, action: &str, credentials: &Credentials, no
 }
 
 /// The headers that sign a request to DSQL's control plane (`dsql.<region>.api.aws`) at `now`: its
-/// `x-amz-date`, its session token where there is one, and its `authorization`.
-pub fn sign_request(method: &str, host: &str, path: &str, body: &str, region: &str, credentials: &Credentials, now: u64) -> Vec<(String, String)> {
+/// `x-amz-date`, its session token where there is one, and its `authorization`. `query` is the
+/// request's query string, its names and values unencoded.
+pub fn sign_request(method: &str, host: &str, path: &str, query: &[(&str, &str)], body: &str, region: &str, credentials: &Credentials, now: u64) -> Vec<(String, String)> {
     let (date, stamp) = timestamp(now);
     let scope = format!("{date}/{region}/dsql/aws4_request");
     let payload = hex(digest::digest(&digest::SHA256, body.as_bytes()).as_ref());
@@ -103,7 +104,10 @@ pub fn sign_request(method: &str, host: &str, path: &str, body: &str, region: &s
     let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
     let signed_headers = headers.keys().copied().collect::<Vec<_>>().join(";");
     let path: String = path.split('/').map(encode).collect::<Vec<_>>().join("/");
-    let request = format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload}");
+    let mut query: Vec<(String, String)> = query.iter().map(|(k, v)| (encode(k), encode(v))).collect();
+    query.sort();
+    let query = query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    let request = format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload}");
     let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hex(digest::digest(&digest::SHA256, request.as_bytes()).as_ref()));
     let mut key = hmac_of(format!("AWS4{}", credentials.secret_key).as_bytes(), date.as_bytes());
     for part in [region, "dsql", "aws4_request"] {
@@ -278,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_control_plane_request_is_signed_in_its_headers() {
-        let headers = sign_request("GET", "dsql.eu-central-1.api.aws", "/cluster/abc", "", "eu-central-1", &fixed(), 1_795_901_267);
+        let headers = sign_request("GET", "dsql.eu-central-1.api.aws", "/cluster/abc", &[], "", "eu-central-1", &fixed(), 1_795_901_267);
         assert_eq!(headers[0], ("x-amz-date".to_string(), "20261128T212747Z".to_string()));
         assert_eq!(
             headers[1].1,
