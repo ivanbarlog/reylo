@@ -1186,14 +1186,8 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
 /// for a client of the server's own that takes it as a password: `None` for any other URL.
 #[cfg(feature = "cli")]
 fn dsql_token(url: &str) -> Result<Option<String>, Error> {
-    let Some(rest) = url.split_once("://").map(|(_, rest)| rest) else { return Ok(None) };
-    let at = host_start(rest);
-    let host_part = &rest[at..];
-    let host = &host_part[..host_part.find([':', '/', '?', ',']).unwrap_or(host_part.len())];
-    let Some(region) = reylo_engine::dsql::region(host) else { return Ok(None) };
-    let user = if at == 0 { String::new() } else { crate::percent_decode(rest[..at - 1].split(':').next().unwrap_or("")) };
-    let user = if user.is_empty() { reylo_engine::dsql::ADMIN.to_string() } else { user };
-    reylo_engine::dsql::token_now(host, region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error)
+    let Some((host, region, user)) = reylo_engine::postgres::dsql_endpoint_of(url) else { return Ok(None) };
+    reylo_engine::dsql::token_now(&host, &region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error)
 }
 
 #[cfg(not(feature = "cli"))]

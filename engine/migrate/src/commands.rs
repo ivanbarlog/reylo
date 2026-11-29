@@ -1091,7 +1091,12 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
     if let Some(stamp) = record {
         let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
         let history = history_table(db).await.map_err(Ran::Partly)?;
-        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {}", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, &m.name]).await.map_err(Ran::Partly)?;
+        // Only the row this run started, still marked so: one gone or finished meanwhile means
+        // something else settled it, and the run says what it ran rather than record it twice.
+        let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), crate::db::literal(&mark), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
+        if marked.is_empty() {
+            return Err(Ran::Partly(Error(format!("{} ran, but its history row was settled by another run meanwhile", m.name))));
+        }
     }
     Ok(())
 }
@@ -4134,6 +4139,11 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     ensure_history(db).await?;
     drop_leftovers(db, &plan.leftovers, log).await?;
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
+    // On Aurora DSQL the check refused any it read, so one here is a deploy's that started since.
+    if let Some(r) = history.iter().find(|r| !r.applied).filter(|_| db.is_dsql()) {
+        let (files, _) = opts.migrations()?;
+        return Ok(refuse(&[cut_off_problem(r, &files, &shown(&opts.dir), false, db)], log));
+    }
     // Rows marked started belong to pending migrations: they are written again below. On Aurora DSQL,
     // which has no lock to hold deploys apart, the check refused any it read, so one here was written
     // since by a deploy running now: it stays, and this run's own row for that migration conflicts
@@ -7770,7 +7780,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let had_history = has_history(db).await? && !read_history(db).await?.is_empty();
     if has_history(db).await? {
         let forget = format!("delete from {}", history_table(db).await?);
-        if d == Dialect::Mysql {
+        if commits_each_statement(db) {
             db.exec(&forget).await?;
         } else {
             then.push(forget);
@@ -9268,7 +9278,8 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
     // that names it, which a plan from before the rename would drop and make again.
     let (mut after_tables, mut after_columns) = (None, None);
     let settled = match settled {
-        Ok(Ok((plan, assumed, dropped))) if d == Dialect::Postgres && !plan.renamed.is_empty() => {
+        // Not on Aurora DSQL, which has no savepoint to run them in and commits each: they stay in the plan.
+        Ok(Ok((plan, assumed, dropped))) if d == Dialect::Postgres && !db.is_dsql() && !plan.renamed.is_empty() => {
             if !renamed_tables.is_empty() {
                 after_tables = Some(catalog(db).await?);
             }
@@ -11022,7 +11033,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     let expect = &expect[..];
     let statements: Vec<String> = plan.iter().filter(|s| !s.starts_with("--")).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).chain(then.iter().cloned()).collect();
     let differs = |now: &[String]| describe_diff("this database", now, "the target", expect);
-    if d == Dialect::Mysql || statements.iter().any(|s| runs_alone(s, d)) {
+    if commits_each_statement(db) || statements.iter().any(|s| runs_alone(s, d)) {
         for s in &statements {
             db.script(s).await?;
         }
@@ -11110,7 +11121,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
             if let Err(e) = db.script(&format!("{};", s.trim_end().trim_end_matches(';'))).await {
                 return Err(if committed { Error(format!("{}\n{COMMITTED}", e.0)) } else { e });
             }
-            committed |= s == crate::diff::COMMIT || !transactional;
+            committed |= s == crate::diff::COMMIT;
         }
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
             return Err(Error("rows would break a foreign key".into()));
@@ -11397,7 +11408,8 @@ async fn dev_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Options, 
     let files = run_order(opts, &files);
     let left = leftovers(db, &history).await?;
     drop_leftovers(db, &left, log).await?;
-    if history.iter().any(|r| !r.applied) {
+    // On Aurora DSQL the check refused any it read, so one here is a deploy's running now, and stays.
+    if history.iter().any(|r| !r.applied) && !db.is_dsql() {
         // A row marked started is a pending migration's: written again when it runs, or is recorded.
         let history = history_table(db).await?;
         db.exec(&format!("delete from {history} where applied_at is null")).await?;
@@ -11903,8 +11915,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         let quoted = |name: &str| format!("'{}'", name.replace('\'', "''"));
         let history = history_table(db).await?;
         let mut forget: Vec<String> = rewind_rows.iter().map(|r| format!("delete from {history} where name = {};", quoted(&r.name))).collect();
-        if d == Dialect::Mysql {
-            // MySQL commits each statement: the rows go first, so a rewind cut off leaves the
+        if commits_each_statement(db) {
+            // MySQL and Aurora DSQL commit each statement: the rows go first, so a rewind cut off leaves the
             // migrations it undid unrecorded, to run again, never recorded over a schema without them.
             for statement in forget.drain(..) {
                 db.exec(&statement).await?;

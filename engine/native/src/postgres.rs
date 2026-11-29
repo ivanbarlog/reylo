@@ -735,16 +735,27 @@ fn dsql_region(config: &Config) -> Option<(String, String)> {
     return None;
     #[cfg(not(target_family = "wasm"))]
     match config.get_hosts().first() {
-        Some(tokio_postgres::config::Host::Tcp(host)) => crate::dsql::region(host).map(|region| (host.clone(), region.to_string())),
+        // A host name's case is no part of it, as DNS reads it.
+        Some(tokio_postgres::config::Host::Tcp(host)) => {
+            let host = host.to_ascii_lowercase();
+            crate::dsql::region(&host).map(String::from).map(|region| (host, region))
+        }
         _ => None,
     }
 }
 
-/// The region of the Aurora DSQL cluster a libpq URL connects to, read as a connection reads it
-/// (a query's `host` and `PGHOST` included); none for any other server, or a URL that cannot be read.
-pub fn dsql_region_of(url: &str) -> Option<String> {
+/// The endpoint, region and role of the Aurora DSQL cluster a libpq URL connects to, read as a
+/// connection reads it (a query's `host` and `PGHOST` included, `admin` where it names no role);
+/// none for any other server, or a URL that cannot be read.
+pub fn dsql_endpoint_of(url: &str) -> Option<(String, String, String)> {
     let parsed = parse(url, &|key| std::env::var(key).ok()).ok()?;
-    dsql_region(&parsed.config).map(|(_, region)| region)
+    let (host, region) = dsql_region(&parsed.config)?;
+    Some((host, region, parsed.config.get_user().unwrap_or("admin").to_string()))
+}
+
+/// The region of the Aurora DSQL cluster a libpq URL connects to ([`dsql_endpoint_of`]).
+pub fn dsql_region_of(url: &str) -> Option<String> {
+    dsql_endpoint_of(url).map(|(_, region, _)| region)
 }
 
 fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, String> {
@@ -1122,6 +1133,7 @@ mod tests {
         let dsql = (SslMode::Require, Check::Full, Some("admin".to_string()), Some("us-east-1".to_string()));
         // The URL's host, a query's `host`, and `PGHOST`: each is checked over TLS and signed for as admin.
         assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres", &no_env), dsql);
+        assert_eq!(read("postgres://ABC123.DSQL.US-EAST-1.ON.AWS/postgres", &no_env), dsql);
         assert_eq!(read("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
         assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())), dsql);
         // A query's `host` replaces the URL's, so the host the connection goes to decides, either way.
