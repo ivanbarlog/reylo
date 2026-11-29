@@ -67,6 +67,14 @@ impl Options {
         files.iter().any(|m| crate::libsql::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::libsql::uses_own_sql(&s))
     }
 
+    /// Whether the project's SQL holds Turso's own, an index of one of its access methods, which only
+    /// Turso's engine runs ([`crate::turso`]).
+    #[cfg(feature = "cli")]
+    pub fn turso_engine(&self) -> bool {
+        let files = self.migrations().map(|(files, _)| files).unwrap_or_default();
+        files.iter().any(|m| crate::turso::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::turso::uses_own_sql(&s))
+    }
+
     fn lock_state(&self) -> lock::State {
         match &self.embedded {
             Some(e) => e.lock.as_deref().map_or(lock::State::Missing, lock::of_text),
@@ -1038,9 +1046,9 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
         }
         db.script_or_wait(&m.sql).await?;
         if d == Dialect::Sqlite {
-            let broken = db.rows("pragma foreign_key_check").await?;
-            if !broken.is_empty() {
-                return Err(Ran::Failed(Error(format!("{} rows break a foreign key after this migration", broken.len()))));
+            let broken = db.broken_keys().await?;
+            if broken > 0 {
+                return Err(Ran::Failed(Error(format!("{broken} rows break a foreign key after this migration"))));
             }
             crate::catalog::keep_turso_sequences(db).await?;
         }
@@ -10684,9 +10692,10 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
         Dialect::Sqlite => {
             let rows = db
                 .rows(&format!(
-                    "select sql from sqlite_schema where sql is not null and {} and name not in (select name from pragma_table_list where type = 'shadow')
+                    "select sql from sqlite_schema where sql is not null and {} and {} and name not in (select name from pragma_table_list where type = 'shadow')
                     order by case type when 'table' then 0 when 'index' then 1 when 'view' then 2 else 3 end, rowid",
-                    crate::catalog::sqlite_project("tbl_name")
+                    crate::catalog::sqlite_project("tbl_name"),
+                    crate::catalog::NOT_TURSO_STORAGE
                 ))
                 .await?;
             Ok(format!("{}\n", rows.iter().map(|r| format!("{};", r.text("sql"))).collect::<Vec<_>>().join("\n\n")))
@@ -10998,7 +11007,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     db.exec("begin").await?;
     let result = async {
         db.script(&statements.join("\n")).await?;
-        if d == Dialect::Sqlite && !db.rows("pragma foreign_key_check").await?.is_empty() {
+        if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
             return Err(Error("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
@@ -11075,7 +11084,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
             }
             committed |= s == crate::diff::COMMIT;
         }
-        if d == Dialect::Sqlite && !db.rows("pragma foreign_key_check").await?.is_empty() {
+        if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
             return Err(Error("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;

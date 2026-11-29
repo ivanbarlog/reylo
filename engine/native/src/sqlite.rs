@@ -339,7 +339,7 @@ fn engine_functions(project: &std::path::Path) -> Vec<Vec<Value>> {
 /// an access method SQLite doesn't have, as `CREATE INDEX docs_fts ON docs USING fts (body)` and the
 /// `USING backing_btree` index of the table that holds its data. A schema refused for anything else
 /// (a row that is corrupt, a materialized view) is refused as it was.
-fn turso_schema(e: &rusqlite::Error) -> bool {
+pub fn turso_schema(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(m)) if m.starts_with("malformed database schema (") && m.ends_with("near \"USING\": syntax error"))
 }
 

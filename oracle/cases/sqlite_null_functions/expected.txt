@@ -1,8 +1,8 @@
 dates.sql: many () -> { day: text(UTF-8, ill-formed)?, dt: text(UTF-8, ill-formed)?, e: int64?, next: text(UTF-8, ill-formed)?, t: text(UTF-8, ill-formed)?, jd: float(11,52)?, y: text(UTF-8, ill-formed)?, diff: text(UTF-8, ill-formed)? }
 iif.sql: many () -> { a: text(UTF-8, ill-formed)?, b: text(UTF-8, ill-formed)?, c: text(UTF-8, ill-formed) }
 json.sql: many () -> { t: text(UTF-8, ill-formed)?, r: text(UTF-8, ill-formed)?, l: int64?, s: text(UTF-8, ill-formed), q: text(UTF-8, ill-formed) }
-modifiers.sql: many () -> { d: text(UTF-8, ill-formed)?, f: text(UTF-8, ill-formed)?, u: float(11,52)? }
-now.sql: many () -> { d: text(UTF-8, ill-formed), e: text(UTF-8, ill-formed), l: text(UTF-8, ill-formed), s: float(11,52), f: text(UTF-8, ill-formed), m: text(UTF-8, ill-formed), z: text(UTF-8, ill-formed), u: int64, j: float(11,52) }
+modifiers.sql: many () -> { d: text(UTF-8, ill-formed)?, f: text(UTF-8, ill-formed)?, u: int64 | float(11,52)? }
+now.sql: many () -> { d: text(UTF-8, ill-formed), e: text(UTF-8, ill-formed), l: text(UTF-8, ill-formed), s: float(11,52), f: text(UTF-8, ill-formed), m: text(UTF-8, ill-formed), z: text(UTF-8, ill-formed), u: int64, j: float(11,52), ss: float(11,52), ds: text(UTF-8, ill-formed) }
 numbers.sql: many () -> { d: text(UTF-8, ill-formed)?, u: text(UTF-8, ill-formed)?, j: float(11,52)? }
 printf.sql: many () -> { p: text(UTF-8, ill-formed)?, q: text(UTF-8, ill-formed), s: text(UTF-8, ill-formed)? }
 remainder.sql: many () -> { half: float(11,52)?, almost: float(11,52)?, milli: float(11,52)?, two_half: float(11,52), two: int64, divided: float(11,52) }

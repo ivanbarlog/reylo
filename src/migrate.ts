@@ -168,17 +168,15 @@ const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
 /**
  * The rows of every table that break one of its foreign keys, as `pragma foreign_key_check` counts
  * them, read from each key's declaration: a row whose key columns are all set and that no parent
- * row matches. As that pragma does, it fails on a key whose parent columns aren't the parent's
- * primary key or a unique index on them, or whose parent is a view. Turso's engine answers that
+ * row matches. As Turso's engine does, it fails on a key whose parent columns aren't the parent's
+ * primary key or a unique index on them, in their order, or whose parent is a view. Turso's engine answers that
  * pragma with no rows before 0.9, so it is held this way.
  */
 export async function brokenKeys(rows: (sql: string, values?: unknown[]) => Promise<unknown[]>): Promise<number> {
   let broken = 0;
-  // The same columns one to one, in any order, as a parent key matches an index.
-  const same = (a: string[], b: string[]) => {
-    const sorted = (c: string[]) => c.map((n) => n.toLowerCase()).sort().join("\0");
-    return a.length === b.length && sorted(a) === sorted(b);
-  };
+  // The same columns in the same order: Turso's engine refuses a key whose columns are the parent
+  // key's in another order, which SQLite takes.
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((c, i) => c.toLowerCase() === b[i]!.toLowerCase());
   const tables = (await rows("select name from sqlite_schema where type = 'table' and name not like 'sqlite!_%' escape '!'")) as { name: string }[];
   for (const { name } of tables) {
     // The pragmas' statement forms: Turso's table-valued ones fail on a name holding a `"`.

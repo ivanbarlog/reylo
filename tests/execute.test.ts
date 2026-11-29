@@ -2323,6 +2323,7 @@ test("an unsupported client rejects, naming what it has and what reylo takes", a
   assert.deepEqual(preparedSql, ["select typeof(?)"], "the database is asked once, and the statement never prepared");
   // No client at all is named as such.
   await assert.rejects(one.run(undefined as never), /reylo cannot run a sqlite statement on undefined\./);
+  await assert.rejects(one.run(undefined as never, {}), /reylo cannot run a sqlite statement on undefined\./);
   await assert.rejects(one.run(null as never), /reylo cannot run a sqlite statement on null\./);
 });
 

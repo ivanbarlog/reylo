@@ -408,8 +408,9 @@ pub enum Expr {
     Narrowed(Box<Expr>),
     /// An array built from these elements: `ARRAY[a, b]`, `array_agg(x)` whose elements are the
     /// values of `x`, or a literal. The array itself is never NULL when `non_null` says so; its
-    /// elements are as these are ([`items_nullable`]).
-    Array { non_null: bool, items: Vec<Expr> },
+    /// elements are as these are ([`items_nullable`]), once `ARRAY[…]` has converted them to their
+    /// common type where `converted` says how.
+    Array { non_null: bool, items: Vec<Expr>, converted: Option<Box<Conversion>> },
     /// The JSON a column holds read at literal keys (`doc -> 'a'`, `doc #>> '{a,b}'`): the column,
     /// the keys, whether the read gives text (`->>`, `#>>`) rather than JSON, and whether a key
     /// Postgres reads as an integer may index an array (`#>`, `#>>`). Typed and non-null as the JSON
@@ -431,6 +432,82 @@ pub enum Expr {
     /// implicit cast converts to `path` ([`Trust::paths_cast_from`]), or where the rules name no
     /// type for it. Its fact is the inner one's.
     CastsToPath(Box<Expr>, Vec<u32>),
+    /// An [`Expr::Any`], an [`Expr::Every`] or an [`Expr::Call`] whose operands Postgres first
+    /// converts to their common type ([`Conversion`]): `coalesce`, `greatest`, `least`, a `CASE`'s
+    /// results, a `VALUES` column, the value and the default of `lag` and `lead`, and the arrays of
+    /// `||` and `array_cat`.
+    Converted(Box<Converted>),
+}
+
+/// See [`Expr::Converted`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Converted {
+    pub values: Expr,
+    pub conversion: Conversion,
+}
+
+/// How Postgres converts several values to one common type (`select_common_type`), which is one of
+/// the values' own types: converting a value to another's may run an implicit cast of a user's by
+/// a function, which may answer NULL for a value that is not, where a built-in cast never does
+/// ([`crate::resolution::Overloads::may_convert`]). Such a value proves nothing, nor do the
+/// elements of an array converted element by element through one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversion {
+    /// What each value is to the conversion, in order.
+    roles: Vec<Role>,
+    /// Per value, the type the SQL fixes where the rules name none: a parameter's, which its
+    /// describe gives.
+    fixed: Vec<Option<u32>>,
+    /// The catalog's casts; `None` where the server would not answer the catalog query, so that a
+    /// value beside one of another type may be converted through anything.
+    casts: Option<Shared>,
+}
+
+/// What one value is to a [`Conversion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Role {
+    /// Converted to the common type, which its type may be.
+    Converted,
+    /// Not converted, but its type may be the common type: the left side of `x IN (…)`, which
+    /// the list's items are converted to.
+    Beside,
+    /// Neither: an untyped literal or NULL, which takes the common type through that type's input
+    /// function, an argument of a type of its own (`lag`'s offset), or an item of `x IN (…)` that
+    /// reads a column, which Postgres compares with `x` on its own.
+    Apart,
+}
+
+impl Conversion {
+    /// Whether the value at `at`, among values of these types, may pass through a user's cast
+    /// function, or for `items` its elements may.
+    fn may_convert(&self, at: usize, types: &[Option<u32>], items: bool) -> bool {
+        let role = |i: usize| self.roles.get(i).copied().unwrap_or(Role::Converted);
+        if role(at) != Role::Converted {
+            return false;
+        }
+        let ty = |i: usize| types.get(i).copied().flatten().or_else(|| self.fixed.get(i).copied().flatten());
+        let from = ty(at);
+        let others = (0..types.len()).filter(|i| *i != at && role(*i) != Role::Apart).map(ty);
+        match &self.casts {
+            Some(casts) if items => casts.0.may_convert_items(from, others),
+            Some(casts) => casts.0.may_convert(from, others),
+            None => others.into_iter().any(|to| to.is_none() || to != from),
+        }
+    }
+
+    /// The facts of the values once converted: each that may pass through a user's cast function
+    /// nullable. An array the statement builds, of a type the build does not name, is converted
+    /// element by element, which keeps it an array, unless some such cast is from an array type.
+    fn settle(&self, facts: &mut [Fact], values: &[Expr], leaves: Option<&[DescribedColumn]>) {
+        let types: Vec<Option<u32>> = facts.iter().map(|f| f.type_oid).collect();
+        let arrays_convert = self.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays()) && !one_array_type(values, leaves);
+        for (at, fact) in facts.iter_mut().enumerate() {
+            let built_array = matches!(values.get(at), Some(Expr::Array { .. }));
+            if fact.non_null && (arrays_convert || !built_array) && self.may_convert(at, &types, false) {
+                fact.non_null = false;
+            }
+        }
+    }
 }
 
 /// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where the
@@ -1034,12 +1111,13 @@ fn key_tree(v: &serde_json::Value) -> serde_json::Value {
 fn unsure_elements(expr: Expr) -> Expr {
     let each = |operands: Vec<Expr>| operands.into_iter().map(unsure_elements).collect::<Vec<_>>();
     match expr {
-        Expr::Array { non_null, items } => Expr::Array {
+        Expr::Array { non_null, items, converted } => Expr::Array {
             non_null,
             items: items.into_iter().map(|item| match item {
                 Expr::Array { .. } => unsure_elements(item),
                 item => Expr::Nullable(Box::new(item)),
             }).collect(),
+            converted,
         },
         Expr::Nullable(inner) => Expr::Nullable(Box::new(unsure_elements(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(unsure_elements(*inner))),
@@ -1051,6 +1129,10 @@ fn unsure_elements(expr: Expr) -> Expr {
         Expr::Every(operands, ty) => Expr::Every(each(operands), ty),
         Expr::Any(operands, ty) => Expr::Any(each(operands), ty),
         Expr::Call(_) | Expr::Trusted(_) => Expr::Unknown,
+        Expr::Converted(c) => {
+            let Converted { values, conversion } = *c;
+            Expr::Converted(Box::new(Converted { values: unsure_elements(values), conversion }))
+        }
         other => other,
     }
 }
@@ -1154,15 +1236,8 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
             Some(col) => (Fact { non_null: !col.nullable || col.own_row, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, May::ANYTHING),
             None => (NOTHING, May::ANYTHING),
         },
-        Expr::Every(operands, ty) => {
-            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
-            let non_null = !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(*ty, &mays);
-            (Fact { non_null, type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
-        }
-        Expr::Any(operands, ty) => {
-            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
-            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
-        }
+        Expr::Every(operands, ty) => combined(operands, *ty, false, None, leaves),
+        Expr::Any(operands, ty) => combined(operands, *ty, true, None, leaves),
         Expr::Guarded(inner, types) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, may)
@@ -1187,21 +1262,13 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
             Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, May { jsonb: !text, path: false }),
             None => (NOTHING, May { jsonb: !text, path: false }),
         },
-        Expr::Call(call) => {
-            let (facts, mays): (Vec<Fact>, Vec<May>) = call.args.iter().map(|a| resolve_may(a, leaves)).unzip();
-            match call.over(&facts, leaves) {
-                Some(fact) => {
-                    let may = May::any(&mays);
-                    let (non_null, path) = match call.claim {
-                        Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may_be_path(ty, &facts, &mays)),
-                        _ => (fact.non_null, true),
-                    };
-                    (Fact { non_null, ..fact }, May { jsonb: matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && may.jsonb, path })
-                }
-                // A user's overload may return anything.
-                None => (NOTHING, May::ANYTHING),
-            }
-        }
+        Expr::Call(call) => called(call, None, leaves),
+        Expr::Converted(c) => match &c.values {
+            Expr::Every(operands, ty) => combined(operands, *ty, false, Some(&c.conversion), leaves),
+            Expr::Any(operands, ty) => combined(operands, *ty, true, Some(&c.conversion), leaves),
+            Expr::Call(call) => called(call, Some(&c.conversion), leaves),
+            other => resolve_may(other, leaves),
+        },
         Expr::Trusted(t) => resolve_may(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
         Expr::NotRow(inner, overloads) => {
             let (fact, may) = resolve_may(inner, leaves);
@@ -1213,6 +1280,221 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
         None => untyped,
     };
     (fact, may)
+}
+
+/// The casts a [`Conversion`] reads, where an implicit cast of a user's by a function may take part
+/// in one: the catalog's, or `None` from a server that would not answer the catalog query, which
+/// may have any. `None` outright where none can, as in a database that has none.
+fn conversion_casts(trust: &Trust) -> Option<Option<Shared>> {
+    match &trust.overloads {
+        Some(overloads) if overloads.0.converts_by_function() => Some(Some(overloads.clone())),
+        Some(_) => None,
+        None if trust.asked.is_some() => Some(None),
+        None => None,
+    }
+}
+
+/// A set operation's arms' columns once Postgres has converted each pair to their common type,
+/// which may pass one through an implicit cast of a user's by a function ([`Conversion`]): such a
+/// column is nullable, and an array converted element by element through one may hold NULL.
+pub fn convert_arms(left: &mut [DescribedColumn], right: &mut [DescribedColumn], trust: &Trust) {
+    let Some(casts) = conversion_casts(trust) else { return };
+    let conversion = Conversion { roles: vec![Role::Converted; 2], fixed: Vec::new(), casts };
+    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+        let types = [l.type_oid, r.type_oid].map(|t| (t != oid::UNKNOWN).then_some(t));
+        for (at, column) in [l, r].into_iter().enumerate() {
+            // A value converted whole through a function, an array's included, is whatever the
+            // function returns.
+            if conversion.may_convert(at, &types, false) {
+                column.nullable = true;
+                column.nullable_items = Some(true);
+            }
+            if conversion.may_convert(at, &types, true) {
+                column.nullable_items = Some(true);
+            }
+        }
+    }
+}
+
+/// Whether `ARRAY[…]`'s conversion of its elements to their common type ([`Conversion`]) may pass
+/// one through a user's cast function. The rows of a multidimensional one take one type for all
+/// their elements, and an element that is an array is converted element by element.
+fn converted_items(items: &[Expr], conversion: &Conversion, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> bool {
+    let mut elements = Vec::new();
+    array_elements_of(items, Some(conversion), false, &mut 0, &mut elements);
+    converted_elements(&elements, &conversion.casts, leaves, is_array)
+}
+
+/// One value an array conversion reads: the expression, its role, the type the SQL fixes for it,
+/// and the group it is converted in first: an `ARRAY[…]`'s own elements are one, converted to
+/// their common type before the array is converted to another's element type.
+struct Element<'a> {
+    expr: &'a Expr,
+    role: Role,
+    fixed: Option<u32>,
+    group: usize,
+}
+
+/// The elements of an array built from `items`, across the rows of a multidimensional one, each in
+/// the role its conversion gives it and in the group of the constructor that lists it, numbered
+/// from `next`. A nested `ARRAY[…]` of untyped literals alone is `text[]` before the outer one
+/// converts it, as is one that stands alone beside other arrays (`nested`), so its literals are
+/// `text` values there. An array whose elements the rules do not list (`enum_range(…)`) is one
+/// element of a type the build does not name, in a group of its own.
+fn array_elements_of<'a>(items: &'a [Expr], conversion: Option<&Conversion>, nested: bool, next: &mut usize, out: &mut Vec<Element<'a>>) {
+    let group = *next;
+    *next += 1;
+    let all_untyped = nested && conversion.is_some_and(|c| !c.roles.is_empty() && c.roles.iter().all(|r| *r == Role::Apart));
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            Expr::Array { items, converted, .. } if !items.is_empty() || converted.is_some() => array_elements_of(items, converted.as_deref(), true, next, out),
+            Expr::Array { .. } => {
+                out.push(Element { expr: item, role: Role::Converted, fixed: None, group: *next });
+                *next += 1;
+            }
+            item => {
+                let role = conversion.and_then(|c| c.roles.get(at).copied()).unwrap_or(Role::Converted);
+                let role = if all_untyped { Role::Converted } else { role };
+                out.push(Element { expr: item, role, fixed: conversion.and_then(|c| c.fixed.get(at).copied().flatten()), group });
+            }
+        }
+    }
+}
+
+/// Whether converting these elements to their common type may pass one through a user's cast
+/// function ([`converted_items`]): within a group only by a cast between types of one category,
+/// as `select_common_type` converts values, and across groups by any, as Postgres converts an
+/// array element by element. An element that is an array converts its own elements so.
+fn converted_elements(elements: &[Element], casts: &Option<Shared>, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> bool {
+    use std::collections::BTreeMap;
+    // Per group, how many of its elements that decide the common type are of each type: each
+    // distinct type and group is asked about once, however many elements share it.
+    let mut groups: BTreeMap<usize, BTreeMap<Option<u32>, usize>> = BTreeMap::new();
+    let mut asked: Vec<(Option<u32>, usize)> = Vec::new();
+    for e in elements {
+        let ty = resolve(e.expr, leaves).type_oid.or(e.fixed);
+        if e.role != Role::Apart {
+            *groups.entry(e.group).or_default().entry(ty).or_default() += 1;
+        }
+        if e.role == Role::Converted && !asked.contains(&(ty, e.group)) {
+            asked.push((ty, e.group));
+        }
+    }
+    asked.into_iter().any(|(from, group)| {
+        // The others in its group, one element of its own type left out, and those of the rest.
+        let same: Vec<Option<u32>> = groups.get(&group).into_iter().flatten().filter(|(t, n)| **t != from || **n > 1).map(|(t, _)| *t).collect();
+        let mut across: Vec<Option<u32>> = groups.iter().filter(|(g, _)| **g != group).flat_map(|(_, types)| types.keys().copied()).collect();
+        across.sort_unstable();
+        across.dedup();
+        let all: Vec<Option<u32>> = same.iter().chain(&across).copied().collect();
+        let Some(casts) = casts else { return all.into_iter().any(|to| to.is_none() || to != from) };
+        let scalar = || casts.0.may_convert(from, same.clone()) || casts.0.may_convert_elements(from, across.clone());
+        match from {
+            Some(t) if is_array(t) => casts.0.may_convert_items(from, all.clone()),
+            Some(_) => scalar(),
+            None => scalar() || casts.0.may_convert_items(from, all.clone()),
+        }
+    })
+}
+
+/// Whether these values are arrays the statement builds whose elements are all of one type the
+/// build names, and so all of one array type, which no cast converts.
+fn one_array_type(values: &[Expr], leaves: Option<&[DescribedColumn]>) -> bool {
+    let mut elements = Vec::new();
+    for value in values {
+        if !matches!(value, Expr::Array { .. }) {
+            return false;
+        }
+        array_elements_of(std::slice::from_ref(value), None, true, &mut 0, &mut elements);
+    }
+    let mut types = elements.iter().filter(|e| e.role != Role::Apart).map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed));
+    let Some(Some(first)) = types.next() else { return false };
+    types.all(|t| t == Some(first))
+}
+
+/// Whether converting the operands of an [`Expr::Converted`] to their common type may make an
+/// element of an array among them NULL. The elements of the arrays the statement builds and the
+/// operands that are no arrays (`array_remove`'s value) are converted to one element type, each
+/// array's in a group of its own ([`converted_elements`]), and an array the build names the type
+/// of converts element by element. Beside both, an array of a type some such cast converts the
+/// elements of, or an element of a type some cast takes part in, may be the one converted.
+fn converted_operand_items(operands: &[Expr], conversion: &Conversion, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> bool {
+    let types: Vec<Option<u32>> = operands.iter().enumerate().map(|(at, o)| resolve(o, leaves).type_oid.or_else(|| conversion.fixed.get(at).copied().flatten())).collect();
+    // Values of types the build names, none an array, make no element NULL.
+    if operands.iter().zip(&types).all(|(o, t)| !matches!(o, Expr::Array { .. }) && t.is_some_and(|t| !is_array(t))) {
+        return false;
+    }
+    let mut elements: Vec<Element> = Vec::new();
+    let mut arrays: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut next = 0;
+    for (at, operand) in operands.iter().enumerate() {
+        let role = conversion.roles.get(at).copied().unwrap_or(Role::Converted);
+        match operand {
+            Expr::Array { .. } => array_elements_of(std::slice::from_ref(operand), None, true, &mut next, &mut elements),
+            _ => match types[at] {
+                Some(t) if is_array(t) => arrays.push((at, Some(t))),
+                fixed => {
+                    elements.push(Element { expr: operand, role, fixed, group: next });
+                    next += 1;
+                }
+            },
+        }
+    }
+    if converted_elements(&elements, &conversion.casts, leaves, is_array) {
+        return true;
+    }
+    let array_conversion = Conversion { roles: arrays.iter().map(|(at, _)| conversion.roles.get(*at).copied().unwrap_or(Role::Converted)).collect(), fixed: Vec::new(), casts: conversion.casts.clone() };
+    let array_types: Vec<Option<u32>> = arrays.iter().map(|(_, t)| *t).collect();
+    if (0..arrays.len()).any(|at| array_conversion.may_convert(at, &array_types, true) || array_conversion.may_convert(at, &array_types, false)) {
+        return true;
+    }
+    // A cast of a user's from an array type converts an array whole, into whatever its function
+    // returns; one the statement builds is of a type the build does not name.
+    let arrays_convert = conversion.casts.as_ref().is_none_or(|casts| casts.0.converts_arrays());
+    if arrays_convert && !one_array_type(operands, leaves) && operands.iter().filter(|o| matches!(o, Expr::Array { .. })).count() + arrays.len() > 1 {
+        return true;
+    }
+    let converted: Vec<Option<u32>> = elements.iter().filter(|e| e.role == Role::Converted).map(|e| resolve(e.expr, leaves).type_oid.or(e.fixed)).collect();
+    if arrays.is_empty() || converted.is_empty() {
+        return false;
+    }
+    let Some(casts) = &conversion.casts else { return true };
+    arrays.iter().any(|(_, t)| casts.0.may_convert_items(*t, [None]) || casts.0.may_convert_items(None, [*t]))
+        || converted.iter().any(|t| casts.0.may_convert_elements(*t, [None]) || casts.0.may_convert_elements(None, [*t]))
+}
+
+/// An [`Expr::Every`] (non-null when every operand is) or an [`Expr::Any`] (when any is), its
+/// operands converted as `conversion` says first, as [`resolve_may`] answers it.
+fn combined(operands: &[Expr], ty: Ty, any: bool, conversion: Option<&Conversion>, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
+    let (mut facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
+    let type_oid = ty.of(&facts);
+    let path = may_be_path(ty, &facts, &mays);
+    if let Some(conversion) = conversion {
+        conversion.settle(&mut facts, operands, leaves);
+    }
+    let non_null = if any { facts.iter().any(|f| f.non_null) } else { !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(ty, &mays) };
+    (Fact { non_null, type_oid }, May { path, ..May::any(&mays) })
+}
+
+/// An [`Expr::Call`], its arguments converted as `conversion` says first, as [`resolve_may`]
+/// answers it.
+fn called(call: &Call, conversion: Option<&Conversion>, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
+    let (mut facts, mays): (Vec<Fact>, Vec<May>) = call.args.iter().map(|a| resolve_may(a, leaves)).unzip();
+    if let Some(conversion) = conversion {
+        conversion.settle(&mut facts, &call.args, leaves);
+    }
+    match call.over(&facts, leaves) {
+        Some(fact) => {
+            let may = May::any(&mays);
+            let (non_null, path) = match call.claim {
+                Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may_be_path(ty, &facts, &mays)),
+                _ => (fact.non_null, true),
+            };
+            (Fact { non_null, ..fact }, May { jsonb: matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && may.jsonb, path })
+        }
+        // A user's overload may return anything.
+        None => (Fact { non_null: false, type_oid: None }, May::ANYTHING),
+    }
 }
 
 /// The row types below `FirstGenbkiObjectId`, the same on PostgreSQL 14 to 18: `pg_type`,
@@ -1330,8 +1612,30 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
 /// operator over arrays may return any operand's elements.
 pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> Option<bool> {
     match expr {
-        Expr::Array { items, .. } => array_items(items, leaves, is_array),
+        Expr::Array { items, converted, .. } => match converted {
+            Some(conversion) if converted_items(items, conversion, leaves, is_array) => Some(true),
+            _ => array_items(items, leaves, is_array),
+        },
         Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
+        // An array converted element by element through a user's cast function may hold a NULL
+        // where it held a value.
+        Expr::Converted(c) => {
+            let operands = match &c.values {
+                Expr::Every(operands, _) | Expr::Any(operands, _) => operands.as_slice(),
+                Expr::Call(call) => call.args.as_slice(),
+                _ => &[],
+            };
+            // `array_remove(a, NULL)` removes every NULL the conversion makes, where its NULL
+            // stays NULL: an untyped one, which no cast converts, or one of a type no cast of a
+            // user's converts from, since a function that is not strict may make it a value.
+            let stays_null = c.conversion.roles.get(1) == Some(&Role::Apart)
+                || operands.get(1).and_then(|o| resolve(o, leaves).type_oid).is_some_and(|t| c.conversion.casts.as_ref().is_some_and(|casts| !casts.0.may_convert_elements(Some(t), [None])));
+            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true)) && stays_null;
+            if !removes_null && converted_operand_items(operands, &c.conversion, leaves, is_array) {
+                return Some(true);
+            }
+            items_nullable(&c.values, leaves, is_array)
+        }
         // A JSON null among the elements becomes NULL in the cast, which a CHECK that keeps out
         // SQL NULL lets through.
         Expr::NotJsonbItems(inner) => match items_nullable(inner, leaves, is_array) {
@@ -1383,6 +1687,8 @@ pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn F
     let nested = match expr {
         Expr::Array { items, .. } => items_nesting(items, leaves, is_array),
         Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
+        // Converting an array element by element keeps its dimensions.
+        Expr::Converted(c) => return nesting(&c.values, leaves, is_array),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
             (Some(_), Claim::Array(_)) => items_nesting(&call.args, leaves, is_array),
             _ => None,
@@ -1407,6 +1713,10 @@ fn items_nesting(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &
                 let typed = match item {
                     Expr::Nullable(inner) => inner.as_ref(),
                     item => item,
+                };
+                let typed = match typed {
+                    Expr::Converted(c) => &c.values,
+                    typed => typed,
                 };
                 let type_oid = match typed {
                     Expr::Unread(type_oid) => *type_oid,
@@ -1453,6 +1763,7 @@ fn reads_unread(expr: &Expr) -> bool {
         Expr::NonNull(_) | Expr::Unknown | Expr::Leaf(_) | Expr::Row(..) => false,
         Expr::Call(call) => call.args.iter().any(reads_unread),
         Expr::Trusted(t) => reads_unread(&t.then) || reads_unread(&t.otherwise),
+        Expr::Converted(c) => reads_unread(&c.values),
     }
 }
 
@@ -1725,7 +2036,7 @@ fn may_hold_jsonb_items(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> bool
 /// itself is as it was.
 fn elements_not_jsonb(expr: Expr) -> Expr {
     match expr {
-        Expr::Array { non_null, items } => Expr::Array {
+        Expr::Array { non_null, items, converted } => Expr::Array {
             non_null,
             items: items
                 .into_iter()
@@ -1735,6 +2046,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
                     other => Expr::NotJsonb(Box::new(other)),
                 })
                 .collect(),
+            converted,
         },
         Expr::Every(operands, ty) => Expr::Every(operands.into_iter().map(elements_not_jsonb).collect(), ty),
         Expr::Any(operands, ty) => Expr::Any(operands.into_iter().map(elements_not_jsonb).collect(), ty),
@@ -1758,6 +2070,10 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
             t.then = elements_not_jsonb(t.then);
             t.otherwise = elements_not_jsonb(t.otherwise);
             Expr::Trusted(t)
+        }
+        Expr::Converted(mut c) => {
+            c.values = elements_not_jsonb(c.values);
+            Expr::Converted(c)
         }
         leaf @ Expr::Leaf(_) => Expr::NotJsonbItems(Box::new(leaf)),
         other => other,
@@ -2026,7 +2342,7 @@ impl Reader<'_> {
                     let text = s.sval.trim();
                     if text.starts_with('{') && text.ends_with('}') {
                         let items = if text.to_ascii_lowercase().contains("null") { vec![Expr::Unknown] } else { Vec::new() };
-                        return Expr::Every(vec![Expr::Array { non_null: true, items }], Ty::Is(oid::TEXT));
+                        return Expr::Every(vec![Expr::Array { non_null: true, items, converted: None }], Ty::Is(oid::TEXT));
                     }
                 }
                 Expr::NonNull(match c.val.as_ref() {
@@ -2196,8 +2512,9 @@ impl Reader<'_> {
                 // (`'((0,0))' + p`), so it names none of its own here.
                 let mut operands: Vec<Expr> = left.into_iter().map(|l| self.read(l)).collect();
                 operands.push(self.read(right));
+                let nodes: Vec<&Node> = left.into_iter().chain([right]).collect();
                 if ty == Ty::Add {
-                    for (operand, node) in operands.iter_mut().zip(left.into_iter().chain([right])) {
+                    for (operand, node) in operands.iter_mut().zip(nodes.iter()) {
                         if fixed_operand(node, self.trust) == Some(Operand::Unknown) {
                             *operand = Expr::NonNull(None);
                         } else if !self.trust.paths_cast_from.is_empty() {
@@ -2207,14 +2524,17 @@ impl Reader<'_> {
                 }
                 // A user's operator of the name proves nothing, unless the operands' types
                 // resolve the call to the built-in.
-                let sum = if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
-                    let nodes: Vec<&Node> = left.into_iter().chain([right]).collect();
+                let read = if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
                     let kind = if left.is_some() { Kind::Infix } else { Kind::Prefix };
                     self.shadowed_call(kind, &op, &nodes, operands, Claim::Every(None, ty))
                 } else {
                     Expr::Every(operands, ty)
                 };
-                sum
+                // `||` of two arrays converts them to their common type, an `anycompatiblearray`.
+                if ty == Ty::Concat {
+                    return self.converted(read, &nodes, |_| Role::Converted);
+                }
+                read
             }
             Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.read(a)).collect(), bool_ty),
             Some(NodeEnum::NullTest(_)) | Some(NodeEnum::BooleanTest(_)) => Expr::NonNull(Some(oid::BOOL)),
@@ -2234,11 +2554,21 @@ impl Reader<'_> {
             },
             // `ARRAY[...]` always builds an array, whatever its elements hold; the describe already
             // names the element type, and its elements are the expressions listed.
-            Some(NodeEnum::AArrayExpr(a)) => Expr::Array { non_null: true, items: a.elements.iter().map(|e| self.read(e)).collect() },
-            Some(NodeEnum::CoalesceExpr(c)) if !c.args.is_empty() => Expr::Any(c.args.iter().map(|a| self.read(a)).collect(), self.common()),
+            // Postgres converts the elements to their common type ([`Conversion`]).
+            Some(NodeEnum::AArrayExpr(a)) => {
+                let converted = self.conversion(&a.elements.iter().collect::<Vec<_>>(), |_| Role::Converted);
+                Expr::Array { non_null: true, items: a.elements.iter().map(|e| self.read(e)).collect(), converted }
+            }
+            Some(NodeEnum::CoalesceExpr(c)) if !c.args.is_empty() => {
+                let values = Expr::Any(c.args.iter().map(|a| self.read(a)).collect(), self.common());
+                self.converted(values, &c.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
+            }
             // Postgres parses `greatest(…)` and `least(…)` as syntax, which no function of the name
             // shadows: NULL only where every argument is. MySQL's are NULL where any is.
-            Some(NodeEnum::MinMaxExpr(m)) if self.dialect == Dialect::Postgres && !m.args.is_empty() => Expr::Any(m.args.iter().map(|a| self.read(a)).collect(), self.common()),
+            Some(NodeEnum::MinMaxExpr(m)) if self.dialect == Dialect::Postgres && !m.args.is_empty() => {
+                let values = Expr::Any(m.args.iter().map(|a| self.read(a)).collect(), self.common());
+                self.converted(values, &m.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
+            }
             Some(NodeEnum::CaseExpr(c)) => {
                 // In a searched CASE an arm runs only where its WHEN is true, so a column the WHEN
                 // is strict in is not NULL there (`WHEN x > 0 THEN x`); every later arm runs only
@@ -2247,6 +2577,7 @@ impl Reader<'_> {
                 let searched = c.arg.is_none();
                 let outer = self.narrowed.len();
                 let mut results = Vec::with_capacity(c.args.len() + 1);
+                let mut nodes: Vec<&Node> = Vec::with_capacity(c.args.len() + 1);
                 for when in &c.args {
                     let Some(NodeEnum::CaseWhen(w)) = when.node.as_ref() else {
                         self.narrowed.truncate(outer);
@@ -2262,6 +2593,7 @@ impl Reader<'_> {
                         self.narrowed.extend(strict);
                     }
                     results.push(self.read(result));
+                    nodes.push(result);
                     self.narrowed.truncate(before);
                     if let (true, Some(NodeEnum::NullTest(t))) = (searched, w.expr.as_deref().and_then(|e| e.node.as_ref())) {
                         if let (true, Some(NodeEnum::ColumnRef(col))) = (t.nulltesttype == protobuf::NullTestType::IsNull as i32, t.arg.as_deref().and_then(|a| a.node.as_ref())) {
@@ -2273,13 +2605,15 @@ impl Reader<'_> {
                         }
                     }
                 }
+                // Postgres converts the results to their common type ([`Conversion`]).
                 let read = match c.defresult.as_deref() {
                     Some(otherwise) => {
                         results.push(self.read(otherwise));
-                        Expr::Every(results, Ty::Shared)
+                        nodes.push(otherwise);
+                        self.converted(Expr::Every(results, Ty::Shared), &nodes, |_| Role::Converted)
                     }
                     // No `ELSE` is `ELSE NULL`.
-                    None => Expr::Nullable(Box::new(Expr::Every(results, Ty::Shared))),
+                    None => Expr::Nullable(Box::new(self.converted(Expr::Every(results, Ty::Shared), &nodes, |_| Role::Converted))),
                 };
                 self.narrowed.truncate(outer);
                 read
@@ -2372,7 +2706,13 @@ impl Reader<'_> {
                     *arg = Expr::Guarded(Box::new(arg.clone()), types);
                 }
             }
-            return self.shadowed_call(Kind::Function, &name, &nodes, args, claim);
+            let call = self.shadowed_call(Kind::Function, &name, &nodes, args, claim);
+            // The `anycompatible` arguments of the built-in, converted to their common type.
+            return match (name.as_str(), nodes.len()) {
+                ("lag" | "lead", 3) if f.over.is_some() => self.converted(call, &nodes, |at| if at == 1 { Role::Apart } else { Role::Converted }),
+                ("array_cat" | "array_remove", 2) => self.converted(call, &nodes, |_| Role::Converted),
+                _ => call,
+            };
         }
         match (self.dialect, name.as_str(), f.args.len()) {
             // `count(*)`, `count(x)`, `count(DISTINCT x)`, filtered or windowed: a count of
@@ -2385,7 +2725,11 @@ impl Reader<'_> {
             // their default where the offset leaves the partition: non-null when the value, the
             // offset and the default all are. With no default they are NULL there.
             (Dialect::Postgres, "ntile", 1) if f.over.is_some() && self.trust.builtin("ntile") => Expr::Every(f.args.iter().map(|a| self.read(a)).collect(), Ty::Is(oid::INT4)),
-            (Dialect::Postgres, "lag" | "lead", 3) if f.over.is_some() && self.trust.builtin(&name) => Expr::Every(f.args.iter().map(|a| self.read(a)).collect(), Ty::Unknown),
+            // The value and the default are of `anycompatible`, converted to their common type.
+            (Dialect::Postgres, "lag" | "lead", 3) if f.over.is_some() && self.trust.builtin(&name) => {
+                let values = Expr::Every(f.args.iter().map(|a| self.read(a)).collect(), Ty::Unknown);
+                self.converted(values, &f.args.iter().collect::<Vec<_>>(), |at| if at == 1 { Role::Apart } else { Role::Converted })
+            }
             // "total() returns 0.0" over no rows, but a sum of `1e999` and `-1e999` is NaN, which
             // SQLite stores as NULL: a float, and nullable.
             (Dialect::Sqlite, "total", 1) => Expr::Nullable(Box::new(Expr::NonNull(Some(oid::FLOAT8)))),
@@ -2399,14 +2743,14 @@ impl Reader<'_> {
                 if POSTGRES_GROUPED_JSON.contains(&n) {
                     Expr::NonNull(None)
                 } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
-                    Expr::Array { non_null: true, items: f.args.iter().take(1).map(|a| self.read(a)).collect() }
+                    Expr::Array { non_null: true, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None }
                 } else {
                     Expr::Every(self.args(f, projection).into_iter().take(1).collect(), Ty::Unknown)
                 }
             }
             // Anywhere else `array_agg` may see no rows and be NULL, but its elements are still the
             // values of its argument.
-            (Dialect::Postgres, "array_agg", 1) if self.trust.builtin("array_agg") => Expr::Array { non_null: false, items: f.args.iter().map(|a| self.read(a)).collect() },
+            (Dialect::Postgres, "array_agg", 1) if self.trust.builtin("array_agg") => Expr::Array { non_null: false, items: f.args.iter().map(|a| self.read(a)).collect(), converted: None },
             // `random(min, max)` is strict, and raises rather than answering NULL where `min > max`.
             (Dialect::Postgres, "random", 2) if self.trust.builtin("random") => Expr::Every(self.args(f, projection), Ty::Unknown),
             (Dialect::Postgres, n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
@@ -2422,7 +2766,7 @@ impl Reader<'_> {
                 None if self.enum_range(&f.args[0]) => Expr::NonNull(None),
                 None => Expr::Unknown,
             },
-            (Dialect::Postgres, POSTGRES_ENUM_RANGE, 1 | 2) if self.trust.builtin(POSTGRES_ENUM_RANGE) => Expr::Array { non_null: true, items: Vec::new() },
+            (Dialect::Postgres, POSTGRES_ENUM_RANGE, 1 | 2) if self.trust.builtin(POSTGRES_ENUM_RANGE) => Expr::Array { non_null: true, items: Vec::new(), converted: None },
             (Dialect::Postgres, n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
             (Dialect::Postgres, n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) && self.trust.builtin(n) => Expr::Every(self.args(f, projection), Ty::Is(oid::TEXT)),
             (Dialect::Postgres, n, 2..) if POSTGRES_SERIES.contains(&n) && self.trust.builtin(n) => Expr::NonNull(None),
@@ -2450,15 +2794,21 @@ impl Reader<'_> {
                 Expr::Every(operands, Ty::Unknown)
             }
             // NULL only for a NULL array, whatever it removes, which makes it no strict function.
+            // Its array and its value are of `anycompatible`, converted to their common type.
             (Dialect::Postgres, "array_remove", 2) if self.trust.builtin("array_remove") => {
                 let args = self.args(f, projection);
                 let claim = Claim::Removed(is_null_literal(&f.args[1]));
-                Expr::Call(Box::new(Call { check: Check::builtin(), args, claim }))
+                self.converted(Expr::Call(Box::new(Call { check: Check::builtin(), args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
             (Dialect::Postgres, n, _) if POSTGRES_TOTAL.contains(&n) && self.trust.builtin(n) => {
                 let ty = if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown };
-                Expr::Every(self.args(f, projection), ty)
+                let values = Expr::Every(self.args(f, projection), ty);
+                // `array_cat`'s arrays are of `anycompatiblearray`, converted to their common type.
+                if n == "array_cat" {
+                    return self.converted(values, &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted);
+                }
+                values
             }
             _ => match self.trust.total.get(name.as_str()) {
                 Some(&ty) => Expr::Every(self.args(f, projection), Ty::Is(ty)),
@@ -2607,7 +2957,15 @@ impl Reader<'_> {
         for item in &list.items {
             operands.extend(self.compared(item));
         }
-        Expr::Every(operands, Ty::Is(oid::BOOL))
+        let read = Expr::Every(operands, Ty::Is(oid::BOOL));
+        // Postgres converts the items to the common type of `x` and them, compared with `x` as it
+        // is ([`Conversion`]); a row compares field by field.
+        let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
+        if row(left) || list.items.iter().any(row) {
+            return read;
+        }
+        let nodes: Vec<&Node> = [left].into_iter().chain(&list.items).collect();
+        self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted })
     }
 
     /// `x BETWEEN a AND b` is `x >= a AND x <= b`, its `NOT` form `x < a OR x > b`, and the
@@ -2635,8 +2993,10 @@ impl Reader<'_> {
         }
         let Some(elements) = array_elements(right) else { return Expr::Unknown };
         let mut operands = vec![self.read(left)];
-        operands.extend(elements.into_iter().map(|e| Expr::Guarded(Box::new(self.read(e)), POSTGRES_SCALARS)));
-        Expr::Every(operands, Ty::Is(oid::BOOL))
+        operands.extend(elements.iter().map(|e| Expr::Guarded(Box::new(self.read(e)), POSTGRES_SCALARS)));
+        // `ARRAY[…]` converts its elements to their common type ([`Conversion`]), apart from `x`.
+        let nodes: Vec<&Node> = [left].into_iter().chain(elements).collect();
+        self.converted(Expr::Every(operands, Ty::Is(oid::BOOL)), &nodes, |at| if at == 0 { Role::Apart } else { Role::Converted })
     }
 
     fn sublink(&mut self, s: &protobuf::SubLink) -> Expr {
@@ -2673,7 +3033,7 @@ impl Reader<'_> {
                 Expr::Unread(None) => Expr::Unread(level.column_type(inner, self.columns)),
                 value => value,
             };
-            return Expr::Array { non_null: true, items: vec![value] };
+            return Expr::Array { non_null: true, items: vec![value], converted: None };
         }
         if one_row(select, inner, self.dialect, self.trust) || (keeps_one_row(select, inner, self.dialect, self.trust) && self.aggregates(inner, false, Some(&level), &|n| level.column_type(n, self.columns))) {
             value
@@ -3499,6 +3859,10 @@ struct Scope {
     /// The column names a USING join merges, and whether a NATURAL join merges any.
     using: Vec<String>,
     natural: bool,
+    /// Whether a merged column may be a side's converted through an implicit cast of a user's by
+    /// a function ([`Conversion`]): the two sides' types may differ, and the merged column is
+    /// then of their common type.
+    converts: bool,
     /// The columns the WHERE tests strictly at its top level, as written.
     strict: Vec<Narrowing>,
 }
@@ -3531,7 +3895,8 @@ impl Scope {
         for qual in quals {
             strict.extend(reader.narrowings(qual));
         }
-        Scope { tables, names, using, natural, strict }
+        let converts = conversion_casts(reader.trust).is_some();
+        Scope { tables, names, using, natural, converts, strict }
     }
 
     /// The claim for a target that is a bare column reference, if the SELECT proves one.
@@ -3563,13 +3928,15 @@ impl Scope {
     /// at all resolves to exactly one FROM item's column, so that is the one, except a name a
     /// USING or NATURAL join merges: the merged column is the left side's under a LEFT JOIN and
     /// `coalesce` of both under a FULL one, so a test of it proves nothing of a side's own. A test
-    /// of a side's column does prove the merged one, which is NULL only where both sides are.
+    /// of a side's column does prove the merged one, which is NULL only where both sides are,
+    /// unless the merged column may be that side's converted through a user's cast function.
     fn same_column(&self, tested: &[String], read: &[String]) -> bool {
         if tested == read {
             return true;
         }
         let (bare, qualified) = match (tested.len(), read.len()) {
             (1, 2) if self.natural || self.using.contains(&tested[0]) => return false,
+            (2, 1) if self.converts && (self.natural || self.using.contains(&read[0])) => return false,
             (1, 2) => (tested, read),
             (2, 1) => (read, tested),
             _ => return false,
@@ -3682,6 +4049,32 @@ impl Reader<'_> {
     fn common(&self) -> Ty {
         let user_casts = self.trust.overloads.as_ref().is_some_and(|o| o.0.casts_built_in_implicitly());
         if self.dialect == Dialect::Postgres && !user_casts { Ty::Common } else { Ty::Shared }
+    }
+
+    /// How Postgres converts the values `nodes` give to their common type ([`Conversion`]), each in
+    /// the role `role` gives it but an untyped literal: `None` where no implicit cast of a user's
+    /// by a function can take part, as in a database that has none.
+    fn conversion(&self, nodes: &[&Node], role: impl Fn(usize) -> Role) -> Option<Box<Conversion>> {
+        if self.dialect != Dialect::Postgres {
+            return None;
+        }
+        let casts = conversion_casts(self.trust)?;
+        let untyped = |node: &Node| matches!(&node.node, Some(NodeEnum::AConst(c)) if c.isnull) || self.fixed(node) == Some(Operand::Unknown);
+        let roles = nodes.iter().enumerate().map(|(at, node)| if untyped(node) { Role::Apart } else { role(at) }).collect();
+        let fixed = nodes.iter().map(|node| match self.fixed(node) {
+            Some(Operand::Param(ty)) => ty,
+            _ => None,
+        }).collect();
+        Some(Box::new(Conversion { roles, fixed, casts }))
+    }
+
+    /// `values`, an [`Expr::Any`], an [`Expr::Every`] or an [`Expr::Call`] over what `nodes` give,
+    /// which Postgres converts to their common type first ([`Expr::Converted`]).
+    fn converted(&self, values: Expr, nodes: &[&Node], role: impl Fn(usize) -> Role) -> Expr {
+        match self.conversion(nodes, role) {
+            Some(conversion) if matches!(values, Expr::Any(..) | Expr::Every(..) | Expr::Call(_)) => Expr::Converted(Box::new(Converted { values, conversion: *conversion })),
+            _ => values,
+        }
     }
 
     fn shadowed_call(&self, kind: Kind, name: &str, nodes: &[&Node], args: Vec<Expr>, claim: Claim) -> Expr {
@@ -4085,15 +4478,23 @@ fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Column
     let withs = Withs::default().with(s.with_clause.as_ref(), columns);
     let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
     let mut rows: Vec<Vec<Expr>> = Vec::new();
+    let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
         let Some(NodeEnum::List(list)) = row.node.as_ref() else { return Plan::default() };
         rows.push(list.items.iter().map(|v| reader.read(v)).collect());
+        lists.push(&list.items);
     }
     let width = rows.first().map_or(0, Vec::len);
     if rows.iter().any(|r| r.len() != width) {
         return Plan::default();
     }
-    let head = (0..width).map(|i| Some(Expr::Every(rows.iter().map(|r| r[i].clone()).collect(), Ty::Shared))).collect();
+    // Postgres converts each column's values to their common type ([`Conversion`]).
+    let head = (0..width)
+        .map(|i| {
+            let nodes: Vec<&Node> = lists.iter().map(|l| &l[i]).collect();
+            Some(reader.converted(Expr::Every(rows.iter().map(|r| r[i].clone()).collect(), Ty::Shared), &nodes, |_| Role::Converted))
+        })
+        .collect();
     Plan { head, ..Plan::default() }
 }
 
@@ -4767,6 +5168,7 @@ fn reads_leaf(expr: &Expr) -> bool {
         Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) => false,
         Expr::Call(call) => call.args.iter().any(reads_leaf),
         Expr::Trusted(t) => t.reads_leaf(),
+        Expr::Converted(c) => reads_leaf(&c.values),
     }
 }
 
@@ -5533,6 +5935,89 @@ mod tests {
         assert!(!fact("SELECT a::text FROM t", &[col(false, GEOMETRY)]).non_null);
         // A target no row names stays distrusted.
         assert!(!fact("SELECT a::int8 FROM t", &[col(false, oid::INT4)]).non_null);
+    }
+
+    #[test]
+    fn a_value_converted_to_a_common_type_through_a_user_cast_function_proves_nothing() {
+        use crate::resolution::{Overloads, Shared};
+        use serde_json::{json, Value};
+        // Two enums, the first converted to the second implicitly by a function that may answer
+        // NULL, and their array types, converted element by element through it.
+        const SOURCE: u32 = 70001;
+        const TARGET: u32 = 70002;
+        const SOURCES: u32 = 70003;
+        const TARGETS: u32 = 70004;
+        let rows = vec![
+            vec![json!("converts"), Value::Null, Value::Null, json!(SOURCE), json!(TARGET)],
+            vec![json!("converts items"), Value::Null, Value::Null, json!(SOURCES), json!(TARGETS)],
+        ];
+        let mut trust = Trust::default();
+        trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
+        let claim = |sql: &str, trust: &Trust| plan(sql, Dialect::Postgres, trust).head[0].clone().expect("a claim");
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| resolve(&claim(sql, &trust), Some(leaves)).non_null;
+        let (source, target, maybe_target) = (col(false, SOURCE), col(false, TARGET), col(true, TARGET));
+        // The source converted to the target's type passes through the function.
+        assert!(!non_null("SELECT coalesce(a, b) FROM t", &[source.clone(), maybe_target.clone()]));
+        assert!(!non_null("SELECT greatest(a, b) FROM t", &[source.clone(), maybe_target.clone()]));
+        assert!(!non_null("SELECT CASE WHEN true THEN a ELSE b END FROM t", &[source.clone(), target.clone()]));
+        assert!(!non_null("SELECT lag(a, 1, b) OVER () FROM t", &[source.clone(), target.clone()]));
+        assert!(!non_null("SELECT b IN (a) FROM t", &[target.clone(), source.clone()]));
+        // A value of the target's own type is converted by nothing, nor are values of one type,
+        // nor an untyped literal, which takes the common type through its input function.
+        assert!(non_null("SELECT coalesce(b, a) FROM t", &[target.clone(), source.clone()]));
+        assert!(non_null("SELECT least(a, b) FROM t", &[source.clone(), target.clone()]));
+        assert!(non_null("SELECT coalesce(a, a) FROM t", &[source.clone(), source.clone()]));
+        assert!(non_null("SELECT coalesce(a, 'x') FROM t", &[source.clone()]));
+        assert!(non_null("SELECT a IN (b) FROM t", &[source.clone(), target.clone()]));
+        assert!(non_null("SELECT lag(b, 1, b) OVER () FROM t", &[target.clone(), target.clone()]));
+        assert!(non_null("SELECT coalesce(a, NULL) FROM t", &[source.clone()]));
+        // A parameter is of the type its describe gives it.
+        let typed = |param: u32| Trust { param_types: vec![param], ..trust.clone() };
+        assert!(!resolve(&claim("SELECT coalesce(a, $1) FROM t", &typed(TARGET)), Some(&[source.clone()])).non_null);
+        assert!(resolve(&claim("SELECT coalesce(a, $1) FROM t", &typed(SOURCE)), Some(&[source.clone()])).non_null);
+        // `ARRAY[…]` converts its elements, and `||` and `array_cat` their arrays element by
+        // element, which leaves each array whole.
+        let is_array = |t: u32| t == SOURCES || t == TARGETS;
+        let items = |sql: &str, leaves: &[DescribedColumn]| items_nullable(&claim(sql, &trust), Some(leaves), &is_array);
+        assert_eq!(items("SELECT ARRAY[a, b] FROM t", &[source.clone(), target.clone()]), Some(true));
+        assert_eq!(items("SELECT ARRAY[ARRAY[a], ARRAY[b]] FROM t", &[source.clone(), target.clone()]), Some(true));
+        assert_eq!(items("SELECT ARRAY[b, b] FROM t", &[target.clone(), target.clone()]), Some(false));
+        assert_eq!(items("SELECT ARRAY[b] || ARRAY[a] FROM t", &[target.clone(), source.clone()]), Some(true));
+        assert_eq!(items("SELECT array_cat(ARRAY[b], ARRAY[a]) FROM t", &[target.clone(), source.clone()]), Some(true));
+        assert_eq!(items("SELECT ARRAY[b] || ARRAY[b] FROM t", &[target.clone(), target.clone()]), Some(false));
+        assert!(non_null("SELECT ARRAY[b] || ARRAY[a] FROM t", &[target.clone(), source.clone()]));
+        // `array_remove` converts its array to an array of its value's type; an array whose
+        // elements the rules do not list may be of any type; a nested array of untyped literals
+        // is `text[]` before the outer one converts it.
+        assert_eq!(items("SELECT array_remove(ARRAY[a], b) FROM t", &[source.clone(), target.clone()]), Some(true));
+        assert_eq!(items("SELECT array_remove(ARRAY[b], b) FROM t", &[target.clone(), target.clone()]), Some(false));
+        assert_eq!(items("SELECT array_remove(ARRAY[a], NULL) FROM t", &[source.clone()]), Some(false));
+        // A typed NULL converted through a function may be a value, which removes no NULL.
+        assert_eq!(items("SELECT array_remove(ARRAY[b], NULL::e) FROM t", &[target.clone()]), Some(true));
+        assert_eq!(items("SELECT ARRAY[b] || enum_range(NULL::e) FROM t", &[target.clone()]), Some(true));
+        assert_eq!(items("SELECT ARRAY['x', 'y'] FROM t", &[]), Some(false));
+        // Arrays of a type the build does not name may be converted element by element.
+        assert_eq!(items("SELECT coalesce(ARRAY[a] || ARRAY[a], ARRAY[b] || ARRAY[b]) FROM t", &[source.clone(), source.clone(), target.clone(), target.clone()]), Some(true));
+        // Arrays unify across their elements' categories, since every array type is of one.
+        let across_rows = vec![vec![json!("converts across"), Value::Null, Value::Null, json!(oid::TEXT), json!(TARGET)]];
+        let mut across = Trust::default();
+        across.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&across_rows, &mut across.shadowed))));
+        let text = col(false, oid::TEXT);
+        assert_eq!(items_nullable(&claim("SELECT coalesce(ARRAY[a], ARRAY[b]) FROM t", &across), Some(&[text.clone(), target.clone()]), &is_array), Some(true));
+        assert_eq!(items_nullable(&claim("SELECT ARRAY[ARRAY['x'], ARRAY[b]] FROM t", &across), Some(&[target.clone()]), &is_array), Some(true));
+        assert_eq!(items_nullable(&claim("SELECT ARRAY[ARRAY[b], ARRAY[b]] FROM t", &across), Some(&[target.clone(), target.clone()]), &is_array), Some(false));
+        assert!(resolve(&claim("SELECT coalesce(a, b) FROM t", &across), Some(&[text.clone(), target.clone()])).non_null);
+        // A set operation's arms, converted to their common type.
+        let (mut left, mut right) = (vec![source.clone(), col(false, SOURCES)], vec![target.clone(), col(false, TARGETS)]);
+        convert_arms(&mut left, &mut right, &trust);
+        assert!(left[0].nullable && !right[0].nullable);
+        assert!(!left[1].nullable && left[1].nullable_items == Some(true) && right[1].nullable_items.is_none());
+        // With no such cast nothing is converted through one; a catalog that did not answer may
+        // have any.
+        assert!(resolve(&claim("SELECT coalesce(a, b) FROM t", &Trust::default()), Some(&[source.clone(), maybe_target.clone()])).non_null);
+        let unanswered = Trust { asked: Some(std::sync::Arc::new(HashSet::new())), ..Trust::default() };
+        assert!(!resolve(&claim("SELECT coalesce(a, b) FROM t", &unanswered), Some(&[source.clone(), maybe_target.clone()])).non_null);
+        assert!(resolve(&claim("SELECT coalesce(a, b) FROM t", &unanswered), Some(&[source.clone(), source.clone()])).non_null);
     }
 
     #[test]

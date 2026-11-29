@@ -80,7 +80,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 18;
+const READER: u32 = 19;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -216,7 +216,11 @@ impl Cache {
             return None;
         }
         let d = server.dialect();
-        let libsql = matches!(server, Server::Sqlite { libsql: true });
+        // Shadows on Turso's engine are files the project's runtime holds, which no snapshot copies.
+        if matches!(server, Server::Sqlite { turso: Some(_), .. }) {
+            return None;
+        }
+        let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
         let state = server_state(server).await.ok()?;
@@ -479,7 +483,7 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let users: Vec<String> = users.into_iter().map(|(u, h)| format!("{u}@{h}")).collect();
             Ok(format!("{v}\n\x1f{u}\n\x1f{who}\n\x1f{}\n\x1f{}\n\x1f{defaults:?}", globals.join("\n"), users.join("\n")))
         }
-        Server::Sqlite { libsql: true } => {
+        Server::Sqlite { libsql: true, .. } => {
             let mut db = crate::libsql_local::Local::memory()?;
             let options: Vec<String> = db.rows("pragma compile_options")?.iter().map(|r| r.first().unwrap_or_default().to_string()).collect();
             Ok(format!("libsql {}\n\x1f{}", crate::libsql_local::version(), options.join("\n")))
@@ -487,7 +491,7 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
         // Each shadow is a new cluster, which no copy of another can start as, and whose catalog a
         // cached one may not stand for.
         Server::Dsql { .. } => Err(Error("an Aurora DSQL shadow is never cached".into())),
-        Server::Sqlite { libsql: false } => {
+        Server::Sqlite { libsql: false, .. } => {
             let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error(e.to_string()))?;
             let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error(e.to_string()))?;
             let options: Vec<String> = statement.query_map([], |r| r.get(0)).map_err(|e| Error(e.to_string()))?.filter_map(|r| r.ok()).collect();
@@ -797,7 +801,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "de85bb05eeae";
+    const READER_CODE: &str = "c3ce870bba56";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

@@ -98,6 +98,16 @@ pub trait Session: Send {
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()>;
     /// Runs one statement with text parameters, `$1` on Postgres and `?` elsewhere.
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()>;
+    /// Runs one statement, and gives its columns and its first `keep` rows where it returns any, as
+    /// `reylo run` shows them; None from a host that doesn't say.
+    fn table<'a>(&'a mut self, _sql: &'a str, _keep: usize) -> Answer<'a, Option<Table>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The project whose `@tursodatabase/database` this host reaches the database through, and the
+    /// features of Turso's engine it opened it with, where it does.
+    fn turso(&self) -> Option<(std::path::PathBuf, Vec<String>)> {
+        None
+    }
 }
 
 /// How a script failed: waiting for a lock past its limit, having changed nothing; otherwise, with
@@ -372,6 +382,18 @@ fn libsql_file(path: &str) -> bool {
     }
 }
 
+/// The start of a shadow's file on Turso's engine, in the system's temporary directory.
+#[cfg(feature = "cli")]
+const TURSO_SHADOW: &str = "reylo-shadow-";
+
+/// Removes a shadow's file on Turso's engine, with its log and the journal of Turso's MVCC.
+#[cfg(feature = "cli")]
+fn remove_turso_shadow(name: &str) {
+    for suffix in ["", "-wal", "-shm", "-log"] {
+        let _ = std::fs::remove_file(format!("{name}{suffix}"));
+    }
+}
+
 /// The path a SQLite URL names: `sqlite:` or `file:` before it, `:memory:` alone; a relative path
 /// is the project's.
 pub fn sqlite_path(url: &str, base: &Path) -> String {
@@ -433,14 +455,21 @@ impl Db {
             Dialect::Postgres => Ok(Db::Postgres(crate::db::open_postgres(url).await?)),
             Dialect::Mysql => Ok(Db::Mysql(crate::db::open_mysql(url).await?)),
             Dialect::Sqlite if crate::libsql::is_url(url) => Ok(Db::Libsql(crate::libsql::Remote::open(url)?)),
-            Dialect::Sqlite => Ok(Db::Sqlite(rusqlite::Connection::open(sqlite_path(url, base)).map_err(sqlite_error)?)),
+            Dialect::Sqlite => {
+                let path = sqlite_path(url, base);
+                // A file holding Turso's own SQL, which only Turso's engine reads and writes: the project's own.
+                if crate::turso::holds_own_sql(&path) {
+                    return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, base, None).await?)));
+                }
+                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(sqlite_error)?))
+            }
         }
     }
 
     /// A connection for reading only: a SQLite file is opened so that nothing can create or checkpoint it.
     #[cfg(feature = "cli")]
     pub async fn connect_read_only(url: &str, base: &Path) -> Result<Db, Error> {
-        if Dialect::of_url(url)? == Dialect::Sqlite && !crate::libsql::is_url(url) {
+        if Dialect::of_url(url)? == Dialect::Sqlite && !crate::libsql::is_url(url) && !crate::turso::holds_own_sql(&sqlite_path(url, base)) {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
             return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(sqlite_path(url, base), flags).map_err(sqlite_error)?));
         }
@@ -453,11 +482,36 @@ impl Db {
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
         if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root);
+            // A project whose SQL holds Turso's own, or whose file does, reaches its file through
+            // Turso's engine alone, whether the file holds such SQL yet or not.
+            if opts.turso_engine() || crate::turso::holds_own_sql(&path) {
+                return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, &opts.root, None).await?)));
+            }
             if opts.libsql_engine() || libsql_file(&path) {
                 return Ok(Db::LibsqlLocal(crate::libsql_local::Local::open(&path)?));
             }
         }
         Db::connect(&opts.url, &opts.root).await
+    }
+
+    /// The project whose `@tursodatabase/database` reaches the database, and the features of Turso's
+    /// engine it opened it with, where Turso's own engine does.
+    pub fn turso(&self) -> Option<(std::path::PathBuf, Vec<String>)> {
+        match self {
+            Db::Host(session) => session.turso(),
+            #[cfg(feature = "cli")]
+            _ => None,
+        }
+    }
+
+    /// The rows that break a foreign key, as `pragma foreign_key_check` counts them: on Turso's engine,
+    /// whose pragma answers with no rows before 0.9, counted from each key's declaration.
+    pub async fn broken_keys(&mut self) -> Result<usize, Error> {
+        #[cfg(feature = "cli")]
+        if self.turso().is_some() {
+            return crate::turso::broken_keys(self).await;
+        }
+        Ok(self.rows("pragma foreign_key_check").await?.len())
     }
 
     /// Whether the database runs libSQL: a libSQL server's, or one on libSQL's engine here.
@@ -608,9 +662,20 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
-        if let Db::Host(_) = self {
-            self.script(sql).await?;
-            return Ok(vec![]);
+        if let Db::Host(session) = self {
+            // Each statement in turn, where the host says what each returns, as Turso's engine does.
+            let mut tables = Vec::new();
+            for statement in sqlite_statements(sql) {
+                match session.table(&statement, keep).await? {
+                    Some(table) if !table.columns.is_empty() => tables.push(table),
+                    Some(_) => {}
+                    None => {
+                        self.script(sql).await?;
+                        return Ok(vec![]);
+                    }
+                }
+            }
+            return Ok(tables);
         }
         let mut tables: Vec<Table> = Vec::new();
         match self {
@@ -1579,8 +1644,11 @@ pub enum Server {
         /// The target database's default character set and collation, which every table created without its own inherits.
         defaults: Option<(String, String)>,
     },
-    /// Shadows in memory: on libSQL's engine for a libSQL database (Turso's), else Reylo's SQLite.
-    Sqlite { libsql: bool },
+    /// Shadows in memory: on libSQL's engine for a libSQL database (Turso's), else Reylo's SQLite;
+    /// and on Turso's own engine, for a file reached through the project's `@tursodatabase/database`,
+    /// a file of their own through the same, `turso` naming the project and the features the file
+    /// was opened with.
+    Sqlite { libsql: bool, turso: Option<(std::path::PathBuf, Vec<String>)> },
     /// Shadows of an Aurora DSQL database: each a cluster of its own, made for the run in the
     /// target's region and deleted once it ends, since a DSQL cluster holds one database and makes
     /// no other. `user` is the role each connects as, signed for as the target's is.
@@ -1766,7 +1834,7 @@ impl Server {
                     .and_then(|r| Some((r.get("cs")?.to_string(), r.get("co")?.to_string())));
                 Ok(Server::Mysql { admin, url: server_url.to_string(), defaults })
             }
-            Dialect::Sqlite => Ok(Server::Sqlite { libsql: target.is_libsql() }),
+            Dialect::Sqlite => Ok(Server::Sqlite { libsql: target.is_libsql(), turso: target.turso() }),
         }
     }
 
@@ -1813,8 +1881,15 @@ impl Server {
             }
             // A libSQL database's shadows are on libSQL's engine, as the database is: its SQL, and the
             // version of SQLite Turso Cloud runs.
-            Server::Sqlite { libsql: true } => Ok(Shadow { db: Db::LibsqlLocal(crate::libsql_local::Local::memory()?), name: ":memory:".into() }),
-            Server::Sqlite { libsql: false } => Ok(Shadow { db: Db::Sqlite(rusqlite::Connection::open_in_memory().map_err(sqlite_error)?), name: ":memory:".into() }),
+            // A file on Turso's own engine has its shadows there too, each a file of its own, so that
+            // what Turso's engine takes or refuses, and how it keeps its own SQL, holds in them as in it.
+            Server::Sqlite { turso: Some((root, experimental)), .. } => {
+                let file = std::env::temp_dir().join(format!("{TURSO_SHADOW}{}.db", random_name()));
+                let name = file.to_string_lossy().into_owned();
+                Ok(Shadow { db: Db::Host(Box::new(crate::turso::Host::open(&name, root, Some(experimental)).await?)), name })
+            }
+            Server::Sqlite { libsql: true, .. } => Ok(Shadow { db: Db::LibsqlLocal(crate::libsql_local::Local::memory()?), name: ":memory:".into() }),
+            Server::Sqlite { libsql: false, .. } => Ok(Shadow { db: Db::Sqlite(rusqlite::Connection::open_in_memory().map_err(sqlite_error)?), name: ":memory:".into() }),
             Server::Dsql { plane, user } => {
                 let (id, endpoint) = plane.create().await?;
                 match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
@@ -1975,6 +2050,11 @@ impl Server {
                 match &mut shadow.db {
                     Db::Sqlite(conn) => crate::cache::sqlite_backup(conn, &rusqlite::Connection::open(file).map_err(sqlite_error)?)?,
                     Db::LibsqlLocal(local) => local.backup_to(&mut crate::libsql_local::Local::open(&file.to_string_lossy())?)?,
+                    // A shadow on Turso's engine is a file already: its log written into it, then copied.
+                    Db::Host(session) if session.turso().is_some() => {
+                        session.exec("pragma wal_checkpoint(truncate)").await?;
+                        std::fs::copy(&shadow.name, file).map_err(|e| Error(format!("can't copy {}: {e}", shadow.name)))?;
+                    }
                     _ => return Err(Error("a SQLite shadow that is not in this process".into())),
                 }
                 Ok(format!("sqlite:{}", file.display()))
@@ -2009,6 +2089,11 @@ impl Server {
                 let _ = admin.query_drop(format!("drop database if exists `{name}`")).await;
                 mysql_revoke_on(admin, &name).await;
                 let _ = admin.query_drop(format!("select release_lock('{name}')")).await;
+            }
+            // A shadow on Turso's engine: its runtime closes the file, then the file goes, with its log.
+            Server::Sqlite { turso: Some(_), .. } => {
+                db.close().await;
+                remove_turso_shadow(&name);
             }
             Server::Sqlite { .. } => {}
             Server::Dsql { plane, .. } => {
@@ -2246,6 +2331,19 @@ impl Server {
                         }
                         Err(mysql_async::Error::Server(s)) if s.code == 1044 => {}
                         Err(e) => return Err(mysql_error(e)),
+                    }
+                }
+            }
+            // A shadow file on Turso's engine a run left, as one cut off by Ctrl-C or a crash leaves it:
+            // a day old, which no run still holds.
+            Server::Sqlite { turso: Some(_), .. } => {
+                let day = std::time::Duration::from_secs(24 * 60 * 60);
+                for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+                    if name.starts_with(TURSO_SHADOW) && name.ends_with(".db") && old {
+                        remove_turso_shadow(&entry.path().to_string_lossy());
+                        dropped += 1;
                     }
                 }
             }

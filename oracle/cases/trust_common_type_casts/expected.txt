@@ -1,0 +1,23 @@
+array_cat.sql: many () -> { v: public.target_value('b')?[] }
+array_concat.sql: many () -> { v: public.target_value('b')?[] }
+array_elements.sql: many () -> { v: public.target_value('b')?[] }
+array_remove.sql: many () -> { v: public.target_value('b')?[] }
+array_remove_column.sql: many () -> { v: public.target_value('b')?[] }
+array_remove_converted_null.sql: one () -> { v: public.target_value('b')?[] }
+array_remove_null.sql: many () -> { v: public.target_value('b')?[] }
+array_same.sql: many () -> { v: public.source_value('a')[] }
+case_arms.sql: many () -> { v: public.target_value('b')? }
+coalesce.sql: many () -> { v: public.target_value('b')? }
+coalesce_same.sql: many () -> { v: public.source_value('a') }
+coalesce_target.sql: many () -> { v: public.target_value('b') }
+concatenated_arrays.sql: many () -> { v: public.target_value('b')?[]? }
+enum_range_concat.sql: many () -> { v: public.target_value('b')?[] }
+except_arms.sql: many () -> { v: public.target_value('b')? } key (v)
+greatest.sql: many () -> { v: public.target_value('b')? }
+lag_default.sql: many () -> { v: public.target_value('b')? }
+least_beside_target.sql: many () -> { v: public.target_value('b') }
+nested_text_array.sql: many () -> { v: public.target_value('b')?[][] }
+text_array_coalesce.sql: many () -> { v: public.target_value('b')?[] }
+text_array_union.sql: many () -> { v: public.target_value('b')?[] }
+union_arms.sql: many () -> { v: public.target_value('b')? }
+values_rows.sql: many () -> { v: public.target_value('b')? }

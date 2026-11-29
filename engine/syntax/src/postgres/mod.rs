@@ -154,6 +154,94 @@ pub fn scan_tokens(sql: &str) -> Result<pb::ScanResult> {
     Ok(pb::ScanResult { version: generated::PG_VERSION_NUM, tokens })
 }
 
+/// How Postgres's grammar reads a colon before a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colon {
+    /// A parameter's: the colon and the name are one placeholder.
+    Placeholder,
+    /// A separator's, a JSON key's or a slice's: the name after it is a column's.
+    Separator,
+}
+
+/// How the grammar reads the colon at the end of `before`, a statement's text up to it with its
+/// placeholders written as Postgres's own (`$1`), with `name` after the colon and `after` after
+/// that ([`Reader::colon`]).
+pub fn colon(before: &str, name: &str, after: &str) -> Option<Colon> {
+    let mut reader = Reader::new();
+    reader.read(before);
+    reader.colon(name, after)
+}
+
+/// The grammar's parser over a statement read a piece at a time, each piece ending where a token
+/// does, so that each colon is read from where the last one left off.
+pub struct Reader {
+    /// `None` once the grammar refuses what was read.
+    states: Option<Vec<i32>>,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Reader::new()
+    }
+}
+
+impl Reader {
+    pub fn new() -> Reader {
+        Reader { states: Some(vec![0]) }
+    }
+
+    /// Reads `text`, the statement's next piece.
+    pub fn read(&mut self, text: &str) {
+        let Some(states) = &mut self.states else { return };
+        let Ok((lexemes, _)) = scan::lexemes(text) else {
+            self.states = None;
+            return;
+        };
+        if !lexemes.iter().all(|l| tables().read_on(states, l.sym)) {
+            self.states = None;
+        }
+    }
+
+    /// How the grammar reads a colon right after what was read, with `name` after it and `after`
+    /// after that: as the reading that takes it further into `after`, up to its next colon.
+    /// `None` where the grammar refused what was read, or both readings go as far.
+    pub fn colon(&self, name: &str, after: &str) -> Option<Colon> {
+        let states = self.states.as_ref()?;
+        let tables = tables();
+        let separator = generated::CHAR_TOKENS[b':' as usize];
+        let name: Vec<u16> = scan::lexemes(name).ok()?.0.iter().map(|l| l.sym).collect();
+        // `after` may be cut short inside a token: read what the scanner read before it stopped.
+        let after = match scan::lexemes(after) {
+            Ok((lexemes, _)) => lexemes,
+            Err(e) => e.read.0,
+        };
+        // A later placeholder is a colon too, which this reading can't yet say: read up to it.
+        let after: Vec<u16> = after.iter().map(|l| l.sym).take_while(|&s| s != separator).collect();
+        // The parameter is read as `CAST($1 AS t)`, which stands wherever a parameter does in
+        // Postgres's own grammar. A bare `$1` would also be read as a typed literal's text after a
+        // name (`interval $1`, `k $1`), which libpg_query's patches to the grammar take, for the
+        // normalized statements pg_query reads, and Postgres refuses.
+        let paren = |c: u8| generated::CHAR_TOKENS[c as usize];
+        let parameter = [generated::tok::CAST, paren(b'('), generated::tok::PARAM, generated::tok::AS, generated::tok::IDENT, paren(b')')];
+        let as_placeholder: Vec<u16> = parameter.iter().copied().chain(after.iter().copied()).collect();
+        let as_separator: Vec<u16> = std::iter::once(separator).chain(name.iter().copied()).chain(after.iter().copied()).collect();
+        // A reading counts only once the grammar has read its own tokens, the parameter's or the
+        // colon and the name; then the one that reads further into `after` wins.
+        let placeholder = tables.reads_from(states, &as_placeholder) as isize - parameter.len() as isize;
+        let separator = tables.reads_from(states, &as_separator) as isize - 1 - name.len() as isize;
+        match (placeholder >= 0, separator >= 0) {
+            (false, false) => None,
+            (true, false) => Some(Colon::Placeholder),
+            (false, true) => Some(Colon::Separator),
+            (true, true) => match placeholder.cmp(&separator) {
+                std::cmp::Ordering::Greater => Some(Colon::Placeholder),
+                std::cmp::Ordering::Less => Some(Colon::Separator),
+                std::cmp::Ordering::Equal => None,
+            },
+        }
+    }
+}
+
 /// The name of a token or grammar rule.
 /// Postgres's keywords, in lower case.
 pub fn keywords() -> impl Iterator<Item = &'static str> {
@@ -417,4 +505,28 @@ fn parse_values_in(text: &str, mode: Option<u16>) -> core::result::Result<nodes:
     let list = helpers::parsetree();
     helpers::reset_extra();
     Ok(list)
+}
+
+
+#[cfg(test)]
+mod colon_tests {
+    use super::{colon, Colon};
+
+    #[test]
+    fn the_grammar_reads_a_colon_before_a_name() {
+        // A column's name, a string or a call before it: the colon separates a JSON key from its value.
+        assert_eq!(colon("select json_object(k ", "v", ") from t"), Some(Colon::Separator));
+        assert_eq!(colon("select json_object(lower(k)", "v", ") from t"), Some(Colon::Separator));
+        assert_eq!(colon("select x[lo ", "hi", "] from t"), Some(Colon::Separator));
+        // A keyword before it: a parameter, though a name may otherwise take `$1` as a typed literal's text.
+        assert_eq!(colon("select ", "v", " from t"), Some(Colon::Placeholder));
+        assert_eq!(colon("select json_object('k' value ", "v", ") from t"), Some(Colon::Placeholder));
+        assert_eq!(colon("select x from t order by ", "v", ""), Some(Colon::Placeholder));
+        // A subscript's `[` takes both a slice's colon and a parameter.
+        assert_eq!(colon("select tags[", "n", "] from t"), None);
+        // Text the grammar refuses says nothing, and nor does a colon neither reading gets past.
+        assert_eq!(colon("select ) json_object(k ", "v", ")"), None);
+        assert_eq!(colon("set statement_timeout = ", "ms", ""), None);
+        assert_eq!(colon("select k ", "v", " from t"), None);
+    }
 }

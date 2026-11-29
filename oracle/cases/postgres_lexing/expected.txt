@@ -3,6 +3,7 @@ crlf_comment.sql: at_most_one (id: int4) -> { id: int4 }
 dollar_name.sql: one (id: int4) -> { a$$b: int4(1), id: int4 }
 dollar_tag.sql: one (y: int4) -> { s: text(¬NUL, 'it''s :x'), y: int4 }
 json_object_colon.sql: many (n: int4) -> { a: json { x: bool }, b: json { k: int4 }, c: json, d: json, e: json { n: int4? } }
+json_object_spaced.sql: many () -> { a: json, b: int4?[]? }
 nbsp_name.sql: many () -> { x : int4 } key (x )
 nested_comment.sql: many () -> { x: int4, y: int4(2) } key (x)
 slice_name.sql: many () -> { s: int4?[]? }

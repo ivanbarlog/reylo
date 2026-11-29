@@ -281,6 +281,15 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
 /// - `implicit`: a type a user's implicit cast function converts to a built-in type: a built-in
 ///   one, by its base type or its elements as the server reads them, or a type of a user's, a
 ///   composite, an enum or an extension's, as the cast names it.
+/// - `converts`: an implicit cast of a user's by a function between two types of one category, its
+///   source type (the fourth column) beside its target (the fifth), as the cast names them, and
+///   `array` (the second) where the source is an array type: Postgres runs one where it converts a
+///   value to the common type of several (`coalesce`, `CASE`, `ARRAY[…]`, `UNION`), which it picks
+///   only among types of one category. `converts across`: the same between types of two
+///   categories, which it runs only on the elements of arrays it converts, every array type being
+///   of one category. `converts items`: every array type whose elements are of the source type, or
+///   of a domain over it, beside every one of the target's, which the server converts element by
+///   element through it.
 /// - `through`: a function name (the second column) every built-in overload of which takes each
 ///   argument as it is, of any type (`anyelement`, `anyarray`, `anynonarray`, `anyenum`,
 ///   `anyrange`, `anymultirange`, `"any"`, `record`, `record[]`), so no implicit cast runs on one:
@@ -425,6 +434,16 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     UNION ALL SELECT 'implicit', NULL, NULL, c.castsource::pg_catalog.int8, NULL FROM pg_catalog.pg_cast c \
     WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
     AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND c.castsource OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+    UNION ALL SELECT CASE WHEN s.typcategory OPERATOR(pg_catalog.=) t.typcategory THEN 'converts'::pg_catalog.text ELSE 'converts across'::pg_catalog.text END, \
+    CASE WHEN c.castsource OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a) THEN 'array'::pg_catalog.text END, NULL, \
+    c.castsource::pg_catalog.int8, c.casttarget::pg_catalog.int8 FROM pg_catalog.pg_cast c \
+    JOIN pg_catalog.pg_type s ON s.oid OPERATOR(pg_catalog.=) c.castsource JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) c.casttarget \
+    WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+    AND c.castsource OPERATOR(pg_catalog.<>) c.casttarget \
+    UNION ALL SELECT 'converts items', NULL, NULL, sa.t::pg_catalog.int8, ta.t::pg_catalog.int8 FROM pg_catalog.pg_cast c \
+    JOIN arrays sa ON sa.e OPERATOR(pg_catalog.=) c.castsource JOIN arrays ta ON ta.e OPERATOR(pg_catalog.=) c.casttarget \
+    WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+    AND c.castsource OPERATOR(pg_catalog.<>) c.casttarget \
     UNION ALL SELECT 'through', p.proname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_proc p \
     WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) GROUP BY p.proname \
     HAVING NOT pg_catalog.bool_or(EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i \
@@ -2831,7 +2850,8 @@ impl<'a> Engine<'a> {
         let Some(set) = infer::plan(&query.sql, Dialect::Postgres, trust, &Columns::default()).set_op else { return Some(None) };
         let (left, right) = (self.probe(&around.with(&set.left), trust), self.probe(&around.with(&set.right), trust));
         let (Some(left), Some(right)) = (left, right) else { return None };
-        let (Some(left), Some(right)) = (left, right) else { return Some(None) };
+        let (Some(mut left), Some(mut right)) = (left, right) else { return Some(None) };
+        infer::convert_arms(&mut left.columns, &mut right.columns, trust);
         let Some(facts) = infer::combine(set.kind, &left.columns, &right.columns) else { return Some(None) };
         let kept = facts.iter().zip(&left.columns).enumerate().filter(|(_, (fact, _))| fact.non_null);
         Some(Some(kept.map(|(at, (_, column))| ItemColumn { name: query.columns.get(at).cloned().unwrap_or_else(|| column.name.clone()), nullable: false, document: None, values: None }).collect()))
@@ -2855,7 +2875,8 @@ impl<'a> Engine<'a> {
                 let left = self.probe(&set.left, trust);
                 let right = self.probe(&set.right, trust);
                 let (Some(left), Some(right)) = (left, right) else { return None };
-                let (Some(left), Some(right)) = (left, right) else { return Some(()) };
+                let (Some(mut left), Some(mut right)) = (left, right) else { return Some(()) };
+                infer::convert_arms(&mut left.columns, &mut right.columns, trust);
                 let Some(facts) = infer::combine(set.kind, &left.columns, &right.columns) else { return Some(()) };
                 // A set operation's array is one of an arm's, and an INTERSECT's is one of each.
                 let items = left.columns.iter().zip(&right.columns).map(|(l, r)| match set.kind {

@@ -119,6 +119,17 @@ impl Tables {
         syms.iter().take_while(|sym| self.takes(&mut states, **sym)).count()
     }
 
+    /// Reads `sym` on the parser in `states`, or says it is refused.
+    pub fn read_on(&self, states: &mut Vec<i32>, sym: u16) -> bool {
+        self.takes(states, sym as i32)
+    }
+
+    /// How many of `syms` the parser in `states` reads, in order, before one is refused.
+    pub fn reads_from(&self, states: &[i32], syms: &[u16]) -> usize {
+        let syms: Vec<i32> = syms.iter().map(|&s| s as i32).collect();
+        self.reads(states, &syms)
+    }
+
     /// The terminals the parser in `states` takes next, end of input included as 0.
     pub fn expected(&self, states: &[i32]) -> Vec<u16> {
         // 1 and 2 are Bison's `error` and `$undefined`, which no text spells.

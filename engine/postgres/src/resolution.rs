@@ -133,6 +133,19 @@ pub struct Overloads {
     /// composite type's column, a catalog's included, and a function's OUT, INOUT or TABLE
     /// parameter, a column of the rows it returns.
     attributes: HashSet<String>,
+    /// Each implicit cast of a user's by a function between two types of one category, from its
+    /// source type to its target: a value Postgres converts to a common type may run one, which
+    /// may answer NULL for a value that is not ([`Overloads::may_convert`]).
+    converts: HashSet<(u32, u32)>,
+    /// The same between types of two categories, which Postgres runs only on the elements of an
+    /// array it converts ([`Overloads::may_convert_elements`]).
+    converts_across: HashSet<(u32, u32)>,
+    /// The same between the two types' array types, which the server converts element by element
+    /// through the cast ([`Overloads::may_convert_items`]).
+    converts_items: HashSet<(u32, u32)>,
+    /// Whether one of [`Overloads::converts`] is from an array type: only such a cast may make an
+    /// array NULL, where one converted element by element stays an array.
+    converts_arrays: bool,
 }
 
 impl Overloads {
@@ -193,6 +206,12 @@ impl Overloads {
                         }
                     }
                     "implicit" => out.implicit.extend(a),
+                    "converts" | "converts across" => {
+                        let pairs = if tag == "converts" { &mut out.converts } else { &mut out.converts_across };
+                        pairs.extend(a.zip(b));
+                        out.converts_arrays |= name == Some("array");
+                    }
+                    "converts items" => out.converts_items.extend(a.zip(b)),
                     "through" => out.through.extend(name.map(str::to_string)),
                     "rows" => out.rows = oids(row.get(2)).map(|o| o.into_iter().collect()),
                     "scalars" => out.scalars.extend(oids(row.get(2)).unwrap_or_default()),
@@ -345,6 +364,41 @@ impl Overloads {
         self.through.contains(name)
     }
 
+    /// Whether a value of type `from` may pass through an implicit cast of a user's by a function
+    /// where Postgres converts it to the common type of a set of values, the others of which are of
+    /// the types `others` names (`None` for a type the build cannot name): `select_common_type`
+    /// picks one of the values' own types, so the value is converted only to another's. Such a
+    /// function may answer NULL for a value that is not; a built-in cast never does.
+    pub fn may_convert(&self, from: Option<u32>, others: impl IntoIterator<Item = Option<u32>>) -> bool {
+        converts_through(&self.converts, from, others)
+    }
+
+    /// Whether an element of an array of type `from` may pass through an implicit cast of a user's
+    /// by a function where Postgres converts the array to one of the others' elements' type
+    /// element by element, which `select_common_type` lets through between element types of any
+    /// two categories, since every array type is of one.
+    pub fn may_convert_elements(&self, from: Option<u32>, others: impl IntoIterator<Item = Option<u32>> + Clone) -> bool {
+        converts_through(&self.converts, from, others.clone()) || converts_through(&self.converts_across, from, others)
+    }
+
+    /// Whether an array of type `from`, converted as [`Overloads::may_convert`] says, may be
+    /// converted element by element through an implicit cast of a user's by a function, which
+    /// may make an element NULL.
+    pub fn may_convert_items(&self, from: Option<u32>, others: impl IntoIterator<Item = Option<u32>>) -> bool {
+        converts_through(&self.converts_items, from, others)
+    }
+
+    /// Whether some implicit cast of a user's is by a function ([`Overloads::may_convert`]).
+    pub fn converts_by_function(&self) -> bool {
+        !self.converts.is_empty() || !self.converts_across.is_empty() || !self.converts_items.is_empty()
+    }
+
+    /// Whether some implicit cast of a user's by a function is from an array type, which may make
+    /// an array NULL as it converts it whole.
+    pub fn converts_arrays(&self) -> bool {
+        self.converts_arrays
+    }
+
     /// Whether a user's function converts some built-in type to another implicitly, which a call
     /// over operands of built-in types may run.
     pub fn casts_built_in_implicitly(&self) -> bool {
@@ -438,6 +492,20 @@ impl PartialEq for Shared {
     fn eq(&self, other: &Shared) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// Whether a value of type `from` converted to the type of one of `others` may go through one of
+/// these casts, each from its source type to its target ([`Overloads::may_convert`]).
+fn converts_through(casts: &HashSet<(u32, u32)>, from: Option<u32>, others: impl IntoIterator<Item = Option<u32>>) -> bool {
+    if casts.is_empty() {
+        return false;
+    }
+    others.into_iter().any(|to| match (from, to) {
+        (Some(f), Some(t)) => f != t && casts.contains(&(f, t)),
+        (None, Some(t)) => casts.iter().any(|(_, target)| *target == t),
+        (Some(f), None) => casts.iter().any(|(source, _)| *source == f),
+        (None, None) => true,
+    })
 }
 
 #[cfg(test)]
@@ -599,6 +667,44 @@ mod tests {
         assert_eq!(c.resolve(Kind::Infix, "+", &[Operand::Is(oid::TEXT), Operand::Is(oid::INT4)]), None);
         assert_eq!(c.resolve(Kind::Infix, "+", &[Operand::Is(oid::INT4), Operand::Is(oid::INT4)]), Some(Some(oid::INT4)));
         assert!(c.casts_implicitly() && c.casts_built_in_implicitly());
+    }
+
+    #[test]
+    fn a_value_converted_to_a_common_type_may_run_a_user_implicit_cast_function() {
+        const SOURCE: u32 = 70001;
+        const TARGET: u32 = 70002;
+        const SOURCES: u32 = 70003;
+        const TARGETS: u32 = 70004;
+        let (c, _) = catalog(vec![
+            vec![json!("converts"), Value::Null, Value::Null, json!(SOURCE), json!(TARGET)],
+            vec![json!("converts items"), Value::Null, Value::Null, json!(SOURCES), json!(TARGETS)],
+        ]);
+        assert!(c.converts_by_function() && !c.converts_arrays());
+        // A cast between two categories converts only elements.
+        let (across, _) = catalog(vec![vec![json!("converts across"), Value::Null, Value::Null, json!(oid::TEXT), json!(TARGET)]]);
+        assert!(across.converts_by_function());
+        assert!(!across.may_convert(Some(oid::TEXT), [Some(TARGET)]));
+        assert!(across.may_convert_elements(Some(oid::TEXT), [Some(TARGET)]));
+        // An array of the one converted to an array of the other stays an array, its elements
+        // converted one by one.
+        assert!(!c.may_convert(Some(SOURCES), [Some(TARGETS)]));
+        assert!(c.may_convert_items(Some(SOURCES), [Some(TARGETS)]));
+        assert!(!c.may_convert_items(Some(SOURCE), [Some(TARGET)]));
+        // Converted to the other value's type, through the function.
+        assert!(c.may_convert(Some(SOURCE), [Some(TARGET)]));
+        // Postgres never converts a value to its own type, nor the target back to the source.
+        assert!(!c.may_convert(Some(SOURCE), [Some(SOURCE)]));
+        assert!(!c.may_convert(Some(TARGET), [Some(SOURCE)]));
+        assert!(!c.may_convert(Some(oid::INT4), [Some(oid::INT8)]));
+        // A type the build cannot name may be either side of it.
+        assert!(c.may_convert(Some(SOURCE), [None]));
+        assert!(c.may_convert(None, [Some(TARGET)]));
+        assert!(!c.may_convert(None, [Some(SOURCE)]));
+        assert!(!c.may_convert(Some(TARGET), [None]));
+        assert!(c.may_convert(None, [None]));
+        // With no such cast, nothing converts through one.
+        let (none, _) = catalog(vec![vec![json!("implicit"), Value::Null, Value::Null, json!(GEOMETRY), Value::Null]]);
+        assert!(!none.converts_by_function() && !none.may_convert(None, [None]));
     }
 
     #[test]

@@ -275,6 +275,12 @@ test("the key check Turso's engine runs counts the rows SQLite's foreign_key_che
     "create table t (id int); create table c (x references t (rowid)); insert into c values (1);",
     "create table p (a int, b int, unique (a, b)); create table c (x int, y int, foreign key (x, y) references p (a, a)); insert into c values (1, 1);",
   ];
+  // Turso's engine, unlike SQLite, refuses a key whose columns are the parent key's in another order.
+  for (const schema of ["create table p (a int, b int, primary key (a, b)); create table c (x int, y int, foreign key (x, y) references p (b, a));", "create table p (a int, b int, unique (b, a)); create table c (x int, y int, foreign key (x, y) references p (a, b));"]) {
+    const db = new DatabaseSync(":memory:");
+    db.exec(schema);
+    await assert.rejects(brokenKeys(async (sql: string, values: unknown[] = []) => db.prepare(sql).all(...(values as [])) as unknown[]), /^Error: foreign key mismatch/, schema);
+  }
   for (const schema of mismatched) {
     const db = new DatabaseSync(":memory:");
     db.exec(`pragma foreign_keys = off; ${schema}`);

@@ -710,7 +710,7 @@ Write parameters as `:name`, and pass `.run()` an object with those names. You c
 
 A colon right after a subscript's `[` starts a slice, so `tags[:n]` holds the first `n` elements. To subscript with a parameter, wrap it in parentheses: `tags[(:i)]`.
 
-A colon after a value separates, so `json_object('x':true)` and `tags[f(x):n]` take no parameter. After a name or a `)`, keep the colon against it, as in `json_object(title: body)`: in `title :body`, the name may be a keyword, so `:body` is a parameter.
+A colon that separates a JSON key from its value, or a slice's bounds, is no parameter, however it's spaced: `json_object(title :body)` and `tags[f(x):n]` take none.
 
 ### What a parameter takes
 

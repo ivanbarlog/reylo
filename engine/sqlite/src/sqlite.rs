@@ -2266,16 +2266,16 @@ impl Analyzer<'_> {
             // The date and time functions are NULL for a time value they cannot read and for a
             // modifier that fails, so they are non-null only for the current time with modifiers
             // that cannot fail on it (`date()`, `datetime('now', 'localtime')`).
-            "date" | "time" | "datetime" => Fact::new("text", current_time(&n.args)),
-            "julianday" => Fact::new("real", current_time(&n.args)),
-            // `unixepoch(…, 'subsec')` is a real.
+            "date" | "time" | "datetime" => Fact::new("text", read_time(&n.args).always),
+            "julianday" => Fact::new("real", read_time(&n.args).always),
+            // A REAL with `'subsec'`, as the time value or a modifier (`unixepoch('subsec')`).
             "unixepoch" => {
-                let whole = n.args.iter().skip(1).all(|m| literal_text(m).is_some_and(|m| !matches!(m.to_ascii_lowercase().as_str(), "subsec" | "subsecond")));
-                Fact::new(if whole { "integer" } else { "real" }, current_time(&n.args))
+                let time = read_time(&n.args);
+                Fact::new(match time.subsec { Some(false) => "integer", Some(true) => "real", None => "number" }, time.always)
             }
             // A conversion it does not know makes `strftime` NULL (`strftime('%Q')`).
-            "strftime" => Fact::new("text", n.args.first().and_then(literal_text).is_some_and(strftime_format) && current_time(n.args.get(1..).unwrap_or_default())),
-            "timediff" => Fact::new("text", n.args.len() == 2 && current_time(&n.args[..1]) && current_time(&n.args[1..])),
+            "strftime" => Fact::new("text", n.args.first().and_then(literal_text).is_some_and(strftime_format) && read_time(n.args.get(1..).unwrap_or_default()).always),
+            "timediff" => Fact::new("text", n.args.len() == 2 && read_time(&n.args[..1]).always && read_time(&n.args[1..]).always),
             // `soundex(NULL)` is '?000'.
             "hex" | "quote" | "typeof" => done("text", Nulls::Never),
             // SQLite's `soundex(NULL)` is '?000', and sqlean's, which Turso Cloud loads in its
@@ -4061,17 +4061,54 @@ fn total_nulls(arg: &Fact) -> Nulls {
     if is_integral(&arg.ty) || scalar_name(&arg.ty) == Some(LAX) { Nulls::Never } else { Nulls::Always }
 }
 
-/// Whether a date and time function always reads its time value and modifiers. SQLite gives NULL
-/// for a time value it cannot read (`date('not a date')`), one outside the julian days 0 to
-/// 5373484 it reads (`date(-1)`, `datetime(1e18, 'unixepoch')`), and a modifier that fails
-/// (`'weekday 7'`, `'unixepoch'` after a text value) or moves the time out of that range. So this
-/// holds only for no time value (the current time), the current time (`'now'` in any case, or
-/// `current_timestamp`, `current_date` or `current_time`) moved less than a thousand years, or a
-/// number literal (a julian day, or a unix time read by a first `'unixepoch'`) whose modifiers
-/// keep it in range; and only for literal modifiers that cannot fail on it.
-fn current_time(args: &[Node]) -> bool {
+/// What a date and time function reads from its time value and modifiers, as SQLite's `isDate`
+/// reads them: the one reading of a call's arguments that its type and its nullability both come
+/// from.
+struct TimeRead {
+    /// Whether it always reads them ([`read_time`]).
+    always: bool,
+    /// Whether `'subsec'` or `'subsecond'`, in any case, holds when the modifiers are read, which
+    /// makes `unixepoch` a REAL: set by the time value (the current time, as `'now'` is) or a
+    /// modifier, and cleared by a `'utc'` that converts the time, which SQLite reads it afresh
+    /// for; `None` where that may go either way. A time value that is no literal is read as no
+    /// `'subsec'`.
+    subsec: Option<bool>,
+}
+
+/// Whether SQLite reads a text as `'subsec'`, which it compares in any case and untrimmed.
+fn is_subsec(text: &str) -> bool {
+    text.eq_ignore_ascii_case("subsec") || text.eq_ignore_ascii_case("subsecond")
+}
+
+/// What a date and time function reads from its arguments ([`TimeRead`]). It always reads them
+/// unless SQLite gives NULL: for a time value it cannot read (`date('not a date')`), one outside
+/// the julian days 0 to 5373484 it reads (`date(-1)`, `datetime(1e18, 'unixepoch')`), and a
+/// modifier that fails (`'weekday 7'`, `'unixepoch'` after a text value) or moves the time out of
+/// that range. So it always does only for no time value (the current time), the current time
+/// (`'now'` or `'subsec'` in any case, or `current_timestamp`, `current_date` or `current_time`)
+/// moved less than a thousand years, or a number literal (a julian day, or a unix time read by a
+/// first `'unixepoch'`) whose modifiers keep it in range; and only for literal modifiers that
+/// cannot fail on it.
+fn read_time(args: &[Node]) -> TimeRead {
+    let mut subsec = Some(args.first().and_then(literal_text).is_some_and(is_subsec));
+    for m in args.iter().skip(1) {
+        subsec = match literal_text(m) {
+            Some(m) if is_subsec(m) => Some(true),
+            // `'utc'` converts a time not known to be UTC, after `'localtime'` or on SQLite before
+            // 3.46.0 the current time too, and the time it converts to has no `'subsec'`.
+            Some(m) if m.eq_ignore_ascii_case("utc") => subsec.filter(|s| !s),
+            Some(_) => subsec,
+            // A modifier that is no literal may be either.
+            None => None,
+        };
+    }
+    TimeRead { always: always_reads(args), subsec }
+}
+
+/// Whether a date and time function always reads its time value and modifiers ([`read_time`]).
+fn always_reads(args: &[Node]) -> bool {
     let Some((value, modifiers)) = args.split_first() else { return true };
-    let now = literal_text(value).is_some_and(|v| v.eq_ignore_ascii_case("now"))
+    let now = literal_text(value).is_some_and(|v| v.eq_ignore_ascii_case("now") || is_subsec(v))
         || (value.op == "function" && value.args.is_empty() && matches!(value.name.as_deref(), Some("current_timestamp" | "current_date" | "current_time")));
     let number = if matches!(value.op.as_str(), "integer" | "float") { value.value.as_deref().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()) } else { None };
     let mut modifiers = modifiers.iter().map(literal_text).peekable();
@@ -4918,7 +4955,20 @@ mod tests {
         }
         assert_eq!(typed("unixepoch()"), ("integer".into(), false));
         assert_eq!(typed("unixepoch('now', 'subsec')"), ("real".into(), false));
-        assert_eq!(typed("unixepoch('now', fmt)"), ("real".into(), true));
+        assert_eq!(typed("unixepoch('now', fmt)"), ("number".into(), true));
+        // `'subsec'` as the time value is the current time, which `unixepoch` gives as a REAL.
+        assert_eq!(typed("unixepoch('subsec')"), ("real".into(), false));
+        assert_eq!(typed("unixepoch('SUBSECOND', 'start of day', '+0.125 seconds')"), ("real".into(), false));
+        assert_eq!(typed("unixepoch(placed_at, 'subsec')"), ("real".into(), true));
+        assert_eq!(typed("unixepoch('subsec ')"), ("integer".into(), true));
+        // A `'utc'` that converts the time reads it afresh, with no `'subsec'`.
+        assert_eq!(typed("unixepoch('subsec', 'localtime', 'utc')"), ("number".into(), false));
+        assert_eq!(typed("unixepoch('subsec', 'utc', 'subsec')"), ("real".into(), false));
+        assert_eq!(typed("unixepoch('now', 'utc')"), ("integer".into(), false));
+        assert_eq!(typed("unixepoch('now', 'subsec', fmt)"), ("number".into(), true));
+        for expr in ["date('subsec')", "datetime('subsecond', 'localtime')", "julianday('SubSec')", "strftime('%f', 'subsec')", "timediff('subsec', 'now')"] {
+            assert!(!nullable(expr), "{expr}");
+        }
         // Outside a function's domain (`sqrt(-1)`, `ln(0)`, `acos(2)`, `mod(1, 0)`, `pow(-1, 0.5)`)
         // or at an infinity (`sin(1e999)`).
         for f in ["acos(x)", "acosh(x)", "asin(x)", "atanh(x)", "cos(x)", "sin(x)", "tan(x)", "ln(x)", "log(x)", "log(2, x)", "log10(x)", "log2(x)", "mod(n, x)", "pow(x, 0.5)", "power(x, n)", "sqrt(x)", "sqrt(4)"] {
@@ -6934,6 +6984,52 @@ mod tests {
                 }
             }
             assert!(missing.is_empty(), "SQLite {} answers NULL for a NULL in each of these, which NULL_STRICT leaves out: {missing:#?}", rusqlite::version());
+        }
+
+        /// A date and time function's arguments: time values and modifiers SQLite reads, fails on
+        /// or reads as another, `'subsec'` among them at either place.
+        const TIMES: &[&str] = &[
+            "'now'", "'NOW'", "'subsec'", "'SubSec'", "'subsecond'", "'subsec '", "'2020-01-02'", "'2020-01-02 03:04:05.5'", "'12:30'", "0", "2460000.5", "1700000000", "-1", "1e18", "'a'", "''",
+            "current_timestamp", "'unixepoch'", "'utc'", "'+1 day'", "'+0.125 seconds'", "'start of day'", "'localtime'", "'weekday 7'", "'auto'",
+        ];
+
+        /// `k` arguments from [`TIMES`]: every combination of up to two, and 400 of three, the
+        /// same on every run.
+        fn times(k: usize) -> Vec<Vec<&'static str>> {
+            let n = TIMES.len();
+            let total = n.pow(k as u32);
+            let step = (total / 400).max(1);
+            (0..total).step_by(step).map(|mut i| (0..k).map(|_| { let v = TIMES[i % n]; i /= n; v }).collect()).collect()
+        }
+
+        #[test]
+        fn each_date_call_is_typed_as_sqlite_answers_it() {
+            let db = Connection::open_in_memory().unwrap();
+            let call = |name: &str, args: &[&str]| format!("{name}({})", args.join(", "));
+            let mut calls: Vec<String> = Vec::new();
+            for name in ["date", "time", "datetime", "julianday", "unixepoch"] {
+                for k in 0..=3 {
+                    calls.extend(times(k).iter().map(|args| call(name, args)));
+                }
+            }
+            for format in ["'%Y'", "'%f'", "'%s'", "''", "'%Q'"] {
+                for k in 0..=2 {
+                    calls.extend(times(k).iter().map(|args| call("strftime", &[&[format][..], args].concat())));
+                }
+            }
+            calls.extend(times(2).iter().map(|args| call("timediff", args)));
+            let mut wrong = Vec::new();
+            for c in calls {
+                let Ok(answer) = db.query_row(&format!("select typeof({c})"), [], |r| r.get::<_, String>(0)) else { continue };
+                let a = analyze_ddl(&format!("select {c} as v"), &[], &Extras::default()).analysis;
+                assert!(a.diagnostics.is_empty(), "{c}: {:?}", a.diagnostics);
+                let (ty, nullable) = col(&a, "v");
+                let typed = answer == ty || ty == "number" && matches!(answer.as_str(), "integer" | "real");
+                if answer == "null" && !nullable || answer != "null" && !typed {
+                    wrong.push(format!("{c}: typed {ty}{}, SQLite answers {answer}", if nullable { "?" } else { "" }));
+                }
+            }
+            assert!(wrong.is_empty(), "SQLite {} answers these otherwise: {wrong:#?}", rusqlite::version());
         }
 
         /// Whether the engine types `u.v` non-null under a WHERE of `test` over a LEFT JOIN that

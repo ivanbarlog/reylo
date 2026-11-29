@@ -209,6 +209,17 @@ pub(crate) fn structured_cast_at(sql: &str, end: usize) -> bool {
     cast_at(sql, end).is_some()
 }
 
+/// After a placeholder ending at `end`, Reylo's own cast: whether it is a structured parameter's
+/// (`::rows(`, `::row(`) or another (`::jsonb(`, `::json(`, `::nullable(`), and the offset of its
+/// parenthesis.
+#[cfg(feature = "postgres")]
+pub(crate) fn reylo_cast_paren(sql: &str, end: usize) -> Option<(bool, usize)> {
+    if let Some((_, paren, _)) = cast_at(sql, end) {
+        return Some((true, paren));
+    }
+    json_cast_at(sql, end).map(|(_, paren, _)| paren).or_else(|| nullable_cast_at(sql, end).map(|(paren, _)| paren)).map(|paren| (false, paren))
+}
+
 /// Whether the database reads a `::type` cast itself: Postgres does, MySQL and SQLite do not.
 fn reads_casts(dialect: Dialect) -> bool {
     dialect == Dialect::Postgres
