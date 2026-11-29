@@ -140,9 +140,13 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create table a.b (id int primary key);
     create table "a.b" (id int primary key, note text);
     create trigger dotted_audit after insert on "a.b" for each row execute function log_job();
+    create sequence fallback;
+    create table owners (id int8 primary key);
+    create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
+    create table queue (id int8 primary key, ticket int8 default nextval('tickets'), note text);
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -157,6 +161,9 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       `select id from "a.b"`,
       `insert into "a.b" (id) values (:id)`,
       "insert into a.b (id) values (:id)",
+      "update owners set id = :id where id = :old",
+      "update queue set (ticket, note) = (default, 'retry') where id = :id",
+      "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -178,6 +185,11 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(dottedRead!.capabilities, { tables: { 'public."a.b"': "read" } });
     assert.deepEqual(dottedWrite!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(schemaWrite!.capabilities, { tables: { "a.b": "write" } });
+    // ON UPDATE SET DEFAULT runs the referring column's default, which writes its sequence.
+    assert.deepEqual(rehomed!.capabilities, { tables: { "public.fallback": "write", "public.owners": "write", "public.pets": "write" } });
+    // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
+    assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
   } finally {
     await db.drop();
   }
@@ -220,9 +232,11 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create view titles as select p.title, u.email from posts p join users u on u.id = p.author_id;
     create trigger jobs_audit after update on jobs for each row insert into audit (what) values ('job');
     create view claimed as select id, get_lock(concat('job ', id), 0) as got from jobs;
+    create function 2fa_verify(n int) returns int deterministic return n;
+    create view open_jobs as select id, done from jobs where get_lock('jobs', 0) with check option;
   `);
   try {
-    const [read, view, deleted, locked, triggered, set, ddl, claim] = await same(db.url, [
+    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
@@ -231,6 +245,12 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
       "set @user = 1",
       "create table more (id int primary key)",
       "select id, got from claimed",
+      "set @tz = @@global.time_zone",
+      "set @password = :p",
+      "select substring(email from 1 for 3) as s from users",
+      "select 2fa_verify(1) as ok",
+      "insert into open_jobs (id, done) values (:id, false)",
+      "show tables where get_lock('tables', 0)",
     ]);
     const name = db.url.split("/").pop()!.split("?")[0]!;
     const t = (table: string) => `${name}.${table}`;
@@ -247,6 +267,16 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     assert.deepEqual(ddl!.capabilities, { tables: "unknown", ddl: true, transaction: true });
     // A view's call to GET_LOCK leaves a named lock on the session.
     assert.deepEqual(claim!.capabilities, { tables: { [t("claimed")]: "read", [t("jobs")]: "read" }, session: true });
+    // A user variable is the session's, whatever it is named or set to, and a global setting read is the server's.
+    assert.deepEqual(zone!.capabilities, { tables: {}, session: true, external: true });
+    assert.deepEqual(secret!.capabilities, { tables: {}, session: true });
+    // SUBSTRING's FOR is no locking clause.
+    assert.deepEqual(cut!.capabilities, { tables: { [t("users")]: "read" } });
+    // A stored function's body is not read: any table.
+    assert.deepEqual(verified!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    // A write through a view runs the view's WHERE, and a SHOW's WHERE runs what it calls.
+    assert.equal(opened!.capabilities?.session, true);
+    assert.deepEqual(shown!.capabilities, { tables: {}, session: true });
   } finally {
     await db.drop();
   }

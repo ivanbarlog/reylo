@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { defineQuery, type MysqlClient, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresClient, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
+import { defineQuery, mysqlErrors, postgresErrors, type MysqlClient, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresClient, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
 import { readMysqlError, readPostgresError, readSqliteError } from "../src/query-error.ts";
 import { queryErrorType } from "../src/module-types.ts";
+import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
 import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
 import { pgPool } from "./stand-ins.ts";
@@ -35,47 +36,47 @@ test("Postgres: the error each driver throws reads as one, with the server's fie
     [
       "pg (and pg-promise, Neon's Pool and PGlite, whose class name is minified)",
       thrown(`duplicate key value violates unique constraint "t_email_key"`, { length: 183, name: "error", severity: "ERROR", code: "23505", detail: "Key (email)=(a) already exists.", schema: "rs_probe", table: "t", constraint: "t_email_key", file: "nbtinsert.c", line: "673", routine: "_bt_check_unique" }),
-      { ...PG_NONE, message: `duplicate key value violates unique constraint "t_email_key"`, code: "23505", condition: "unique_violation", detail: "Key (email)=(a) already exists.", schema: "rs_probe", table: "t", constraint: "t_email_key" },
+      { ...PG_NONE, message: `duplicate key value violates unique constraint "t_email_key"`, code: "23505", detail: "Key (email)=(a) already exists.", schema: "rs_probe", table: "t", constraint: "t_email_key" },
     ],
     [
       "postgres.js, which names the fields as the protocol does",
       thrown(`null value in column "email" of relation "t" violates not-null constraint`, { name: "PostgresError", severity_local: "ERROR", severity: "ERROR", code: "23502", detail: "Failing row contains (3, null, 1, null).", schema_name: "rs_probe", table_name: "t", column_name: "email", file: "execMain.c", line: "2219", routine: "ReportNotNullViolationError", query: "insert …" }),
-      { ...PG_NONE, message: `null value in column "email" of relation "t" violates not-null constraint`, code: "23502", condition: "not_null_violation", detail: "Failing row contains (3, null, 1, null).", schema: "rs_probe", table: "t", column: "email" },
+      { ...PG_NONE, message: `null value in column "email" of relation "t" violates not-null constraint`, code: "23502", detail: "Failing row contains (3, null, 1, null).", schema: "rs_probe", table: "t", column: "email" },
     ],
     [
       "postgres.js 3 on a domain, whose type is `data type_name`",
       thrown(`value for domain rs_probe.positive violates check constraint "positive_check"`, { severity: "ERROR", code: "23514", schema_name: "rs_probe", "data type_name": "positive", constraint_name: "positive_check" }),
-      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", condition: "check_violation", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
+      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
     ],
     [
       "postgres.js 4 on a domain, whose type is `data_type_name`",
       thrown(`value for domain rs_probe.positive violates check constraint "positive_check"`, { severity: "ERROR", code: "23514", schema_name: "rs_probe", data_type_name: "positive", constraint_name: "positive_check" }),
-      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", condition: "check_violation", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
+      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
     ],
     [
       "Bun.sql, which keeps the SQLSTATE in errno and its own stack's column in column",
       thrown(`duplicate key value violates unique constraint "t_email_key"`, { name: "PostgresError", code: "ERR_POSTGRES_SERVER_ERROR", errno: "23505", detail: "Key (email)=(a) already exists.", severity: "ERROR", schema: "rs_probe", table: "t", constraint: "t_email_key", line: "673", column: 27 }),
-      { ...PG_NONE, message: `duplicate key value violates unique constraint "t_email_key"`, code: "23505", condition: "unique_violation", detail: "Key (email)=(a) already exists.", schema: "rs_probe", table: "t", constraint: "t_email_key" },
+      { ...PG_NONE, message: `duplicate key value violates unique constraint "t_email_key"`, code: "23505", detail: "Key (email)=(a) already exists.", schema: "rs_probe", table: "t", constraint: "t_email_key" },
     ],
     [
       "Bun.sql, where the server sent the column",
       thrown(`null value in column "email" of relation "t" violates not-null constraint`, { code: "ERR_POSTGRES_SERVER_ERROR", errno: "23502", severity: "ERROR", schema: "rs_probe", table: "t", column: "email", line: "2219" }),
-      { ...PG_NONE, message: `null value in column "email" of relation "t" violates not-null constraint`, code: "23502", condition: "not_null_violation", schema: "rs_probe", table: "t", column: "email" },
+      { ...PG_NONE, message: `null value in column "email" of relation "t" violates not-null constraint`, code: "23502", schema: "rs_probe", table: "t", column: "email" },
     ],
     [
       "Drizzle's driver, which names the fields as pg does, on a domain",
       thrown(`value for domain rs_probe.positive violates check constraint "positive_check"`, { name: "PgError", severityLocal: "ERROR", severity: "ERROR", code: "23514", schema: "rs_probe", dataType: "positive", constraint: "positive_check", file: "execExprInterp.c", line: "4209", routine: "ExecEvalConstraintCheck" }),
-      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", condition: "check_violation", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
+      { ...PG_NONE, message: `value for domain rs_probe.positive violates check constraint "positive_check"`, code: "23514", schema: "rs_probe", dataType: "positive", constraint: "positive_check" },
     ],
     [
       "a syntax error, its position a number",
       thrown(`syntax error at or near "selec"`, { name: "error", severity: "ERROR", code: "42601", position: "1" }),
-      { ...PG_NONE, message: `syntax error at or near "selec"`, code: "42601", condition: "syntax_error", position: 1 },
+      { ...PG_NONE, message: `syntax error at or near "selec"`, code: "42601", position: 1 },
     ],
     [
       "a code a function raised, which Postgres does not define",
       thrown("custom", { severity: "ERROR", code: "U0001", detail: "d", where: "PL/pgSQL function rs_probe.boom() line 1 at RAISE" }),
-      { ...PG_NONE, message: "custom", code: "U0001", condition: undefined, detail: "d", where: "PL/pgSQL function rs_probe.boom() line 1 at RAISE" },
+      { ...PG_NONE, message: "custom", code: "U0001", detail: "d", where: "PL/pgSQL function rs_probe.boom() line 1 at RAISE" },
     ],
     ["a refused connection", thrown("connect ECONNREFUSED 127.0.0.1:1", { errno: -61, code: "ECONNREFUSED", syscall: "connect" }), undefined],
     ["a broken pipe, whose code looks like a SQLSTATE", thrown("write EPIPE", { errno: -32, code: "EPIPE", syscall: "write" }), undefined],
@@ -100,7 +101,7 @@ test("MySQL: the error each driver throws reads as one, named from MySQL's own l
     [
       "mysql2",
       thrown("Duplicate entry 'a' for key 't.email'", { code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", sqlMessage: "Duplicate entry 'a' for key 't.email'", sql: "insert …" }),
-      { ...MY_NONE, message: "Duplicate entry 'a' for key 't.email'", code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "t.email" },
+      { ...MY_NONE, message: "Duplicate entry 'a' for key 't.email'", name: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "t.email" },
     ],
     [
       "mariadb, whose message has a header of its own",
@@ -112,39 +113,39 @@ test("MySQL: the error each driver throws reads as one, named from MySQL's own l
         sqlState: "23000",
         code: "ER_NO_REFERENCED_ROW_2",
       }),
-      { ...MY_NONE, message: "Cannot add or update a child row: a foreign key constraint fails (`rs_probe`.`t`, CONSTRAINT `t_pid` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))", code: "ER_NO_REFERENCED_ROW_2", errno: 1452, sqlState: "23000", constraint: "t_pid", table: "t" },
+      { ...MY_NONE, message: "Cannot add or update a child row: a foreign key constraint fails (`rs_probe`.`t`, CONSTRAINT `t_pid` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))", name: "ER_NO_REFERENCED_ROW_2", errno: 1452, sqlState: "23000", constraint: "t_pid", table: "t" },
     ],
     [
       "mariadb 2, which keeps the server's message in text",
       thrown("(conn=112, no: 1062, SQLState: 23000) Duplicate entry 'a' for key 't.email'\nsql: insert … - parameters:[]", { text: "Duplicate entry 'a' for key 't.email'", fatal: false, errno: 1062, sqlState: "23000", code: "ER_DUP_ENTRY" }),
-      { ...MY_NONE, message: "Duplicate entry 'a' for key 't.email'", code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "t.email" },
+      { ...MY_NONE, message: "Duplicate entry 'a' for key 't.email'", name: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "t.email" },
     ],
     [
       "Bun.sql, which gives a name of its own",
       thrown("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'selec 1' at line 1", { name: "MySQLError", code: "ERR_MYSQL_SYNTAX_ERROR", errno: 1064, sqlState: "42000" }),
-      { ...MY_NONE, message: "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'selec 1' at line 1", code: "ER_PARSE_ERROR", errno: 1064, sqlState: "42000" },
+      { ...MY_NONE, message: "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'selec 1' at line 1", name: "ER_PARSE_ERROR", errno: 1064, sqlState: "42000" },
     ],
     [
       "@planetscale/database, which writes the number and the state into the message",
       thrown("Duplicate entry 'taken' for key 'uniq.PRIMARY' (errno 1062) (sqlstate 23000) during query: insert into uniq (k) values ('taken')", { name: "DatabaseError", status: 400, body: { message: "…", code: "UNKNOWN" } }),
-      { ...MY_NONE, message: "Duplicate entry 'taken' for key 'uniq.PRIMARY'", code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "uniq.PRIMARY" },
+      { ...MY_NONE, message: "Duplicate entry 'taken' for key 'uniq.PRIMARY'", name: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "uniq.PRIMARY" },
     ],
     [
       "@planetscale/database on PlanetScale itself, behind Vitess's prefix",
       thrown(`target: app.-.primary: vttablet: rpc error: code = AlreadyExists desc = Duplicate entry '1' for key 'users.PRIMARY' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: "insert into users(id) values (:vtg1 /* INT64 */)", BindVars: {REDACTED}`, { name: "DatabaseError", status: 400, body: { code: "UNKNOWN" } }),
-      { ...MY_NONE, message: "Duplicate entry '1' for key 'users.PRIMARY'", code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "users.PRIMARY" },
+      { ...MY_NONE, message: "Duplicate entry '1' for key 'users.PRIMARY'", name: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "users.PRIMARY" },
     ],
     [
       "a number a signal statement set, which MySQL does not define",
       thrown("custom", { errno: 5001, sqlState: "45000", sqlMessage: "custom" }),
-      { ...MY_NONE, message: "custom", code: undefined, errno: 5001, sqlState: "45000" },
+      { ...MY_NONE, message: "custom", name: undefined, errno: 5001, sqlState: "45000" },
     ],
-    ["a check", thrown("Check constraint 'n_positive' is violated.", { code: "ER_CHECK_CONSTRAINT_VIOLATED", errno: 3819, sqlState: "HY000", sqlMessage: "Check constraint 'n_positive' is violated." }), { ...MY_NONE, message: "Check constraint 'n_positive' is violated.", code: "ER_CHECK_CONSTRAINT_VIOLATED", errno: 3819, sqlState: "HY000", constraint: "n_positive" }],
-    ["a null", thrown("Column 'email' cannot be null", { errno: 1048, sqlState: "23000", sqlMessage: "Column 'email' cannot be null" }), { ...MY_NONE, message: "Column 'email' cannot be null", code: "ER_BAD_NULL_ERROR", errno: 1048, sqlState: "23000", column: "email" }],
-    ["a missing value", thrown("Field 'email' doesn't have a default value", { errno: 1364, sqlState: "HY000", sqlMessage: "Field 'email' doesn't have a default value" }), { ...MY_NONE, message: "Field 'email' doesn't have a default value", code: "ER_NO_DEFAULT_FOR_FIELD", errno: 1364, sqlState: "HY000", column: "email" }],
-    ["a value too long", thrown("Data too long for column 'email' at row 1", { errno: 1406, sqlState: "22001", sqlMessage: "Data too long for column 'email' at row 1" }), { ...MY_NONE, message: "Data too long for column 'email' at row 1", code: "ER_DATA_TOO_LONG", errno: 1406, sqlState: "22001", column: "email" }],
-    ["a value that holds the words of the message, which names its column last", thrown("Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1", { errno: 1366, sqlState: "HY000", sqlMessage: "Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1" }), { ...MY_NONE, message: "Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1", code: "ER_TRUNCATED_WRONG_VALUE_FOR_FIELD", errno: 1366, sqlState: "HY000", column: "n" }],
-    ["a cast out of range, which names no column", thrown("Out of range value for column '(null)' at row 1", { errno: 1264, sqlState: "22003", sqlMessage: "Out of range value for column '(null)' at row 1" }), { ...MY_NONE, message: "Out of range value for column '(null)' at row 1", code: "ER_WARN_DATA_OUT_OF_RANGE", errno: 1264, sqlState: "22003" }],
+    ["a check", thrown("Check constraint 'n_positive' is violated.", { code: "ER_CHECK_CONSTRAINT_VIOLATED", errno: 3819, sqlState: "HY000", sqlMessage: "Check constraint 'n_positive' is violated." }), { ...MY_NONE, message: "Check constraint 'n_positive' is violated.", name: "ER_CHECK_CONSTRAINT_VIOLATED", errno: 3819, sqlState: "HY000", constraint: "n_positive" }],
+    ["a null", thrown("Column 'email' cannot be null", { errno: 1048, sqlState: "23000", sqlMessage: "Column 'email' cannot be null" }), { ...MY_NONE, message: "Column 'email' cannot be null", name: "ER_BAD_NULL_ERROR", errno: 1048, sqlState: "23000", column: "email" }],
+    ["a missing value", thrown("Field 'email' doesn't have a default value", { errno: 1364, sqlState: "HY000", sqlMessage: "Field 'email' doesn't have a default value" }), { ...MY_NONE, message: "Field 'email' doesn't have a default value", name: "ER_NO_DEFAULT_FOR_FIELD", errno: 1364, sqlState: "HY000", column: "email" }],
+    ["a value too long", thrown("Data too long for column 'email' at row 1", { errno: 1406, sqlState: "22001", sqlMessage: "Data too long for column 'email' at row 1" }), { ...MY_NONE, message: "Data too long for column 'email' at row 1", name: "ER_DATA_TOO_LONG", errno: 1406, sqlState: "22001", column: "email" }],
+    ["a value that holds the words of the message, which names its column last", thrown("Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1", { errno: 1366, sqlState: "HY000", sqlMessage: "Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1" }), { ...MY_NONE, message: "Incorrect integer value: 'x' for column 'zz' for column 'n' at row 1", name: "ER_TRUNCATED_WRONG_VALUE_FOR_FIELD", errno: 1366, sqlState: "HY000", column: "n" }],
+    ["a cast out of range, which names no column", thrown("Out of range value for column '(null)' at row 1", { errno: 1264, sqlState: "22003", sqlMessage: "Out of range value for column '(null)' at row 1" }), { ...MY_NONE, message: "Out of range value for column '(null)' at row 1", name: "ER_WARN_DATA_OUT_OF_RANGE", errno: 1264, sqlState: "22003" }],
     ["mysql2's refused connection", thrown("connect ECONNREFUSED 127.0.0.1:1", { errno: -61, code: "ECONNREFUSED", syscall: "connect", fatal: true }), undefined],
     ["mariadb's refused connection, which has a state", thrown("connect ECONNREFUSED 127.0.0.1:1", { errno: -61, code: "ECONNREFUSED", fatal: true, sqlState: "HY000" }), undefined],
     ["mariadb's own error", thrown("(conn:-1, no: 45001, SQLState: 08S01) Cannot execute new commands: connection closed", { sqlMessage: "Cannot execute new commands: connection closed", fatal: true, errno: 45001, sqlState: "08S01", code: "ER_CONNECTION_ALREADY_CLOSED" }), undefined],
@@ -156,7 +157,10 @@ test("MySQL: the error each driver throws reads as one, named from MySQL's own l
       assert.equal(read, undefined, label);
       continue;
     }
-    assert.deepEqual(fields(read), expected, label);
+    // The error carries its number, and MySQL's list names it.
+    const { name, ...rest } = expected as Record<string, unknown>;
+    assert.deepEqual(fields(read), rest, label);
+    assert.equal(mysqlErrors[read!.errno], name, label);
     assert.equal(read!.cause, error, label);
   }
 });
@@ -222,7 +226,8 @@ test("try resolves to the value or to the database's error, and rejects with eve
   const failed = await many.try(failing(unique), { id: 1 });
   assert.ok(failed.error);
   assert.equal(failed.error.code, "23505");
-  assert.equal(failed.error.condition, "unique_violation");
+  assert.ok(!("condition" in failed.error), "the condition name is postgresErrors[code], never on the error");
+  assert.equal(postgresErrors[failed.error.code], "unique_violation");
   assert.equal(failed.error.constraint, "users_email_key");
   assert.equal(failed.error.cause, unique);
   assert.ok(!("value" in failed));
@@ -272,14 +277,14 @@ test("Postgres: try reads each constraint, the syntax error's position and a fun
     `);
     const write = (statement: string) => defineQuery({ dialect: "postgres", sql: statement, params: [] });
     const cases: [string, Record<string, unknown>][] = [
-      ["insert into users (id, email, age) values (2, 'a', 20)", { code: "23505", condition: "unique_violation", schema: "public", table: "users", column: undefined, constraint: "users_email_key", detail: "Key (email)=(a) already exists." }],
-      ["insert into users (id, email, age) values (3, null, 20)", { code: "23502", condition: "not_null_violation", schema: "public", table: "users", column: "email", constraint: undefined }],
-      ["insert into users (id, email, age, parent) values (4, 'b', 20, 9)", { code: "23503", condition: "foreign_key_violation", table: "users", constraint: "users_parent_fkey" }],
-      ["insert into users (id, email, age) values (5, 'c', 17)", { code: "23514", condition: "check_violation", table: "users", constraint: "adult" }],
-      ["insert into users (id, email, age) values (6, 'd', -1)", { code: "23514", condition: "check_violation", dataType: "positive", constraint: "positive_check" }],
+      ["insert into users (id, email, age) values (2, 'a', 20)", { code: "23505", schema: "public", table: "users", column: undefined, constraint: "users_email_key", detail: "Key (email)=(a) already exists." }],
+      ["insert into users (id, email, age) values (3, null, 20)", { code: "23502", schema: "public", table: "users", column: "email", constraint: undefined }],
+      ["insert into users (id, email, age, parent) values (4, 'b', 20, 9)", { code: "23503", table: "users", constraint: "users_parent_fkey" }],
+      ["insert into users (id, email, age) values (5, 'c', 17)", { code: "23514", table: "users", constraint: "adult" }],
+      ["insert into users (id, email, age) values (6, 'd', -1)", { code: "23514", dataType: "positive", constraint: "positive_check" }],
       // `frm` reads as the column's alias, so the error is at `users`.
-      ["select 1 frm users", { code: "42601", condition: "syntax_error", position: 14 }],
-      ["select boom()", { code: "U0001", condition: undefined, where: "PL/pgSQL function boom() line 1 at RAISE" }],
+      ["select 1 frm users", { code: "42601", position: 14 }],
+      ["select boom()", { code: "U0001", where: "PL/pgSQL function boom() line 1 at RAISE" }],
     ];
     for (const [statement, expected] of cases) {
       for (const [driver, db] of [["postgres.js", sql], ["pg", client]] as const) {
@@ -329,7 +334,10 @@ test("MySQL: try reads each constraint and a signal's own number, on mysql2 and 
       for (const [driver, client] of [["mysql2", db], ["mariadb", maria]] as const) {
         const result = await write(statement).try(client);
         assert.ok(result.error, `${driver}: ${statement}`);
-        assert.deepEqual(Object.fromEntries(Object.keys(expected).map((k) => [k, (result.error as unknown as Record<string, unknown>)[k]])), expected, `${driver}: ${statement}`);
+        const { code, ...fields } = expected;
+        assert.deepEqual(Object.fromEntries(Object.keys(fields).map((k) => [k, (result.error as unknown as Record<string, unknown>)[k]])), fields, `${driver}: ${statement}`);
+        assert.equal(mysqlErrors[result.error.errno], code, `${driver}: ${statement}`);
+        assert.ok(!("code" in result.error), "the name is mysqlErrors[errno], never on the error");
       }
     }
   } finally {
@@ -371,7 +379,7 @@ test("a hover names each dialect's error type, as the module's QueryError or the
     `export const lite_other = lite_insert_error?.code === "SQLITE_CONSTRAINT_UNIQUE" ? undefined : lite_insert_error;`,
     // A narrowed field, which a hover names by itself, as the docs show it.
     `export const pg_named = pg_insert_error?.code === "23505" ? pg_insert_error.constraint : undefined;`,
-    `export const my_named = my_insert_error?.code === "ER_DUP_ENTRY" ? my_insert_error.key : undefined;`,
+    `export const my_named = my_insert_error?.errno === 1062 ? my_insert_error.key : undefined;`,
     `export const lite_named = lite_insert_error?.code === "SQLITE_CONSTRAINT_UNIQUE" ? lite_insert_error.columns : undefined;`,
   ].join("\n");
   writeFileSync(join(root, "main.ts"), main);
@@ -413,11 +421,9 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   const a = await pg.try(pgDb);
   if (a.error) {
     a.value satisfies undefined;
-    a.error.condition satisfies PostgresCondition | undefined;
-    // A code any function may raise compares, and a condition name Postgres does not define does not.
+    postgresErrors[a.error.code] satisfies PostgresCondition | undefined;
+    // A code any function may raise compares.
     if (a.error.code === "23505" || a.error.code === "P0001" || a.error.code === "U0001") {}
-    // @ts-expect-error: no such condition
-    if (a.error.condition === "unique_violaton") {}
   } else {
     a.value.id satisfies number;
     a.error satisfies undefined;
@@ -427,16 +433,13 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   void id;
   const b = await my.try(myDb);
   if (b.error) {
-    b.error.code satisfies MysqlCode | undefined;
+    mysqlErrors[b.error.errno] satisfies MysqlCode | undefined;
     b.error.errno satisfies number;
-    // @ts-expect-error: no such name in MySQL's list
-    if (b.error.code === "ER_DUP_ENTY") {}
   }
   // A statement that runs only the server's own code: a code Postgres defines, and the names its
   // writes reach.
   const narrowed = null as unknown as PostgresQueryError<{ "23505": { constraint: "users_email_key" | "users_pkey"; table: "users" } }>;
-  if (narrowed.condition === "unique_violation") {
-    narrowed.code satisfies "23505";
+  if (narrowed.code === "23505") {
     narrowed.constraint satisfies "users_email_key" | "users_pkey" | undefined;
     // @ts-expect-error: no such constraint
     if (narrowed.constraint === "posts_pkey") {}
@@ -445,12 +448,18 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   }
   // @ts-expect-error: a code Postgres does not define, which only a user's code raises
   if (narrowed.code === "U0001") {}
-  const myNarrowed = null as unknown as MysqlQueryError<{ ER_DUP_ENTRY: { key: "users.PRIMARY" | "users.email" } }>;
-  if (myNarrowed.code === "ER_DUP_ENTRY") {
+  const myNarrowed = null as unknown as MysqlQueryError<{ 1062: { key: "users.PRIMARY" | "users.email" } }>;
+  if (myNarrowed.errno === 1062) {
     myNarrowed.key satisfies "users.PRIMARY" | "users.email" | undefined;
     // @ts-expect-error: no such key
     if (myNarrowed.key === "posts.PRIMARY") {}
+  } else {
+    myNarrowed.key satisfies string | undefined;
   }
+  // A number only a newer MySQL than 8.4 sends compares: 9.7's ER_SERVER_OFFLINE_MODE_REASON, and 9.0's 6401, which 9.7 retired.
+  if (myNarrowed.errno === 6400 || myNarrowed.errno === 6401) {}
+  // @ts-expect-error: a number no MySQL Reylo supports sends a client, where the statement runs no trigger and no stored function
+  if (myNarrowed.errno === 45001) {}
   const liteNarrowed = null as unknown as SqliteQueryError<{ SQLITE_CONSTRAINT_UNIQUE: { table: "posts"; columns: readonly ["email"] | readonly ["slug", "lang"] } }>;
   if (liteNarrowed.code === "SQLITE_CONSTRAINT_UNIQUE") {
     liteNarrowed.columns satisfies readonly ["email"] | readonly ["slug", "lang"] | undefined;
@@ -463,7 +472,7 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   const pgNarrowing = <N extends PostgresNarrowing | undefined>(e: PostgresQueryError<N>) => e as unknown as N;
   pgNarrowing(narrowed) satisfies { "23505": { constraint: "users_email_key" | "users_pkey"; table: "users" } };
   const myNarrowing = <N extends MysqlNarrowing | undefined>(e: MysqlQueryError<N>) => e as unknown as N;
-  myNarrowing(myNarrowed) satisfies { ER_DUP_ENTRY: { key: "users.PRIMARY" | "users.email" } };
+  myNarrowing(myNarrowed) satisfies { 1062: { key: "users.PRIMARY" | "users.email" } };
   const liteNarrowing = <N extends SqliteNarrowing | undefined>(e: SqliteQueryError<N>) => e as unknown as N;
   liteNarrowing(liteNarrowed) satisfies { SQLITE_CONSTRAINT_UNIQUE: { table: "posts"; columns: readonly ["email"] | readonly ["slug", "lang"] } };
   // A narrowed error is still the dialect's error.
@@ -486,4 +495,17 @@ test("every MySQL message of the shared list names what the oracle reads", async
     const read = Object.fromEntries(["key", "constraint", "table", "column"].filter((f) => error[f] !== undefined).map((f) => [f, error[f]]));
     assert.deepEqual(read, names, message);
   }
+});
+
+test("every name the MySQL engine narrows an error by is on MySQL's list, so the type check keys its narrowing by that error's number", () => {
+  const source = readFileSync(join(ROOT, "engine", "mysql", "src", "errors.rs"), "utf8");
+  const names = new Set([...source.matchAll(/['"]((?:ER|WARN)_[A-Z0-9_]+)['"]/g)].map((m) => m[1]!));
+  assert.ok(names.size >= 12, `read ${names.size} names`);
+  // The type check reads them against the list the engine's own is (MYSQL_CODES).
+  const listed = new Set(MYSQL_CODES.flatMap(([, n]) => n as readonly string[]));
+  for (const name of names) assert.ok(listed.has(name), `${name} is not in src/error-codes-mysql.ts`);
+  // Every release's numbers are named, one a later release retired too.
+  for (const errno of [1062, 6400, 6401]) assert.ok(mysqlErrors[errno], `mysqlErrors[${errno}]`);
+  assert.equal(queryErrorType("mysql", { ER_DUP_ENTRY: { key: ["users.email"] } }), `import("reylo").MysqlQueryError<{\n  1062: { key: "users.email" };\n}>`);
+  assert.throws(() => queryErrorType("mysql", { ER_NOT_A_NAME: { key: ["users.email"] } }), /narrows a MySQL error named ER_NOT_A_NAME, which src\/error-codes-mysql\.ts doesn't list/);
 });

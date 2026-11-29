@@ -12,12 +12,12 @@ import { build } from "esbuild";
 import type { Dialect } from "../src/execute.ts";
 import { DRIVERS, ROOT } from "./helpers.ts";
 
-/** Each dialect's drivers and error codes. */
+/** Each dialect's drivers, and SQLite's result codes, which reading its drivers' errors takes: the other databases' error names are an app's own import (src/errors.ts). */
 const OWN: Record<Dialect, string[]> = {
-  postgres: ["src/decode.ts", "src/error-codes-postgres.ts"],
-  mysql: ["src/decode-mysql.ts", "src/error-codes-mysql.ts"],
+  postgres: ["src/decode.ts"],
+  mysql: ["src/decode-mysql.ts"],
   sqlite: ["src/decode-sqlite.ts", "src/error-codes-sqlite.ts"],
-  clickhouse: ["src/decode-clickhouse.ts", "src/error-codes-clickhouse.ts"],
+  clickhouse: ["src/decode-clickhouse.ts"],
 };
 
 /** Text only another dialect's half of the run time, or a part a module passes, holds: a bundle without them holds none of it. */
@@ -69,7 +69,7 @@ async function bundle(module: string): Promise<{ files: string[]; text: string }
   return { files, text: outputFiles[0]!.text };
 }
 
-test("a bundle of a query holds its dialect's drivers and error codes, and no other dialect's", async () => {
+test("a bundle of a query holds its dialect's drivers, and no other dialect's nor any error names its app doesn't import", async () => {
   for (const dialect of Object.keys(OWN) as Dialect[]) {
     // The module a build step writes, as src/loader.ts writes it.
     const { files, text } = await bundle(MODULE[dialect]);
@@ -95,7 +95,7 @@ test("a query of Postgres's rarer types reads them with the postgresTypes its mo
     return fresh(`${outputFiles[0]!.text}\ntry { console.log(go()); } catch (e) { console.log(e.message); }`);
   };
   assert.equal(await run(`import { definePostgresQuery, postgresTypes } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]], postgresTypes });`), '{"p":{"x":1.5,"y":-2}}');
-  assert.match(await run(`import { definePostgresQuery } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]] });`), /^Reylo reads and writes a Postgres point with Reylo's postgresTypes, which a module a build step writes passes where its statement holds one/);
+  assert.match(await run(`import { definePostgresQuery } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]] });`), /^This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
 });
 
 /** What `script` prints, run in a process of its own, where nothing has installed Postgres's rarer types. */
@@ -139,7 +139,7 @@ test("PGlite reads a statement of plain columns in a process where nothing insta
   assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n, 'x' as t", params: [], cardinality: "one", columns: [["n", "int"], ["t", "text"]], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1,"t":"x"}');
   // A JSON mask that holds no work asks for no rarer type.
   assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n", params: [], cardinality: "one", columns: [["n", "int"]], nonFinite: [null], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1}');
-  assert.match(await run(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "insert into nowhere default values returning point(1, 2) as p", params: [], cardinality: "one", columns: [["p", "point"]], source: "p.sql", drivers: [pgliteDriver] });`), /^p\.sql: Reylo reads and writes a Postgres point with Reylo's postgresTypes/);
+  assert.match(await run(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "insert into nowhere default values returning point(1, 2) as p", params: [], cardinality: "one", columns: [["p", "point"]], source: "p.sql", drivers: [pgliteDriver] });`), /^p\.sql: This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
 });
 
 test("a reader a later module installs reads the values of a decoder built before it, as a driver's table keeps one by type", () => {
@@ -150,4 +150,12 @@ const before = json('{"a":1}');
 installReaders({ json: readJson });
 console.log(JSON.stringify([before, json('{"a":1}'), textDecoder("text")("x")]));`);
   assert.equal(out, '["{\\"a\\":1}",{"a":1},"x"]');
+});
+
+test("an app that imports a database's error names from reylo bundles that list alone, and the rest of reylo's root none", async () => {
+  for (const [name, list] of [["postgresErrors", "src/error-codes-postgres.ts"], ["mysqlErrors", "src/error-codes-mysql.ts"], ["clickhouseErrors", "src/error-codes-clickhouse.ts"]] as const) {
+    const { metafile } = await build({ stdin: { contents: `import { ${name} } from "reylo";\nexport const names = ${name};\n`, resolveDir: ROOT }, bundle: true, minify: true, platform: "node", format: "esm", write: false, metafile: true, alias: ALIAS, logLevel: "silent" });
+    const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
+    assert.deepEqual(files.sort(), [list, "src/errors.ts"].sort(), name);
+  }
 });

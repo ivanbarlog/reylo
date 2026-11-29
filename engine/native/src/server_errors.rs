@@ -36,7 +36,7 @@ pub fn kept(dialect: Dialect, code: &str, message: Option<&str>) -> bool {
     of_statement(dialect, code, message)
         && match dialect {
             Dialect::Postgres => code != "42501",
-            Dialect::Mysql => code.parse().is_ok_and(|n: u16| MYSQL_PRIVILEGE.binary_search_by_key(&n, |&(n, _)| n).is_err()),
+            Dialect::Mysql => code.parse().is_ok_and(|n: u16| MYSQL_PRIVILEGE.binary_search_by_key(&n, |&(n, _)| n).is_err() && (n != UNKNOWN_ERROR || message.and_then(vitess_class).is_some_and(|class| matches!(class, "03" | "12")))),
             Dialect::Clickhouse => code.parse().is_ok_and(|n: u32| [CLICKHOUSE_PRIVILEGE, CLICKHOUSE_INFERRED].iter().all(|list| list.binary_search_by_key(&n, |&(n, _)| n).is_err())),
             Dialect::Sqlite => true,
         }
@@ -52,38 +52,50 @@ pub fn kept(dialect: Dialect, code: &str, message: Option<&str>) -> bool {
 /// relation dropped while the describe read it raises. In class 42, 42P05 is the session's too: a
 /// statement name already prepared, as a transaction pooler that shares server sessions leaves one.
 /// In class 55, 55000 is the statement's: the rewriter raises it as it reads a write to a view that
-/// cannot be updated. So is 26000, which the describe of an `EXECUTE` raises for a name the session
-/// never prepared (a host tells one of its own statements' names apart, as a pooler's).
+/// cannot be updated. A describe never raises 26000 of its own (the name an `EXECUTE` gives is looked
+/// up only when it runs), so that is the session's: a statement the client prepared, gone from a
+/// session a transaction pooler shares.
 pub fn postgres(sqlstate: &str) -> bool {
-    matches!(sqlstate, "55000" | "26000") || (sqlstate.len() == 5 && matches!(sqlstate.get(..2), Some("0A" | "22" | "3F" | "42" | "54")) && sqlstate != "42P05")
+    sqlstate == "55000" || (sqlstate.len() == 5 && matches!(sqlstate.get(..2), Some("0A" | "22" | "3F" | "42" | "54")) && sqlstate != "42P05")
 }
 
 /// MySQL: by the error's number, since its SQLSTATE says too little (HY000 holds `ER_UNSUPPORTED_PS`,
 /// a statement the server does not prepare, beside `ER_LOCK_WAIT_TIMEOUT`, and 42000 holds
 /// `ER_MAX_PREPARED_STMT_COUNT_REACHED`, a limit every session's prepared statements count toward). A
 /// number MySQL 8.4 sends a client is the statement's unless [`MYSQL_SERVER`] lists it, or it is
-/// `ER_UNKNOWN_ERROR` with a `message` of Vitess's about a tablet's or the cluster's state
-/// ([`vitess_state`]). A number MySQL 8.4 does not send, as a newer server's, is the statement's
+/// `ER_UNKNOWN_ERROR` with no code of Vitess's of a statement's class ([`UNKNOWN_ERROR`]). A number
+/// MySQL 8.4 does not send, as a newer server's, is the statement's
 /// only where the server's `sqlstate` is of a class a statement's error has: 42 (syntax and access),
 /// 22 (data), 21 (a row's degree), 0A (not supported) or 3D (no database). Without the SQLSTATE such
 /// a number is not the statement's.
 pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool {
     if known(MYSQL_NUMBERS, number) {
-        return MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() && !(number == UNKNOWN_ERROR && message.is_some_and(vitess_state));
+        return if number == UNKNOWN_ERROR { message.and_then(vitess_class).is_some_and(|class| matches!(class, "03" | "05" | "09" | "12")) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
     }
     sqlstate.is_some_and(|s| s.len() == 5 && matches!(s.get(..2), Some("42" | "22" | "21" | "0A" | "3D")))
 }
 
 /// MySQL's `ER_UNKNOWN_ERROR`, which Vitess answers with both for a statement it cannot plan and for
-/// most of its own failures.
+/// some of its own failures. Where its message opens with one of Vitess's own codes ([`vitess_code`]),
+/// the code's class, the gRPC code it is raised under, says which: 03 an argument that is not valid
+/// (syntax, a name), 05 not found, 09 a precondition the statement does not meet and 12 not
+/// implemented are the statement's, and every other (14 unavailable among them) is of the moment.
+/// So is an error with no such code: a tablet's, as a shard with no healthy tablet or a reparent
+/// under way, and MySQL's own. Of the statement's, no analysis that carries one of class 05 or 09 is
+/// kept in `reylo/.cache/` ([`kept`]), since the keyspace's vschema decides those as much as the
+/// schema does, and no fingerprint follows the vschema.
 const UNKNOWN_ERROR: u16 = 1105;
 
-/// Whether a Vitess message is about a tablet's or the cluster's state rather than the statement:
-/// no healthy tablet, a tablet not serving or shutting down, a reparent or a reshard in progress, by
-/// the words Vitess writes them in (`go/vt/vtgate/tabletgateway.go`, `go/vt/vterrors/constants.go`,
-/// `go/vt/vtgate/buffer/buffer.go`), or a tablet a gRPC call found unavailable.
-pub fn vitess_state(message: &str) -> bool {
-    ["no healthy tablet available", "found no available tablet", "operation not allowed in state", "there may be a reparent operation in progress", "current keyspace is being resharded", "tx engine can't accept new connections", "code = Unavailable"].iter().any(|words| message.contains(words))
+/// The class of the Vitess code a message opens with, as `12` of `VT12001`.
+fn vitess_class(message: &str) -> Option<&str> {
+    vitess_code(message).map(|code| &code[2..4])
+}
+
+/// The code a message of Vitess's own opens with, `VT` and five digits and a colon, as `VT12001`
+/// (`go/vt/vterrors/code.go`).
+pub fn vitess_code(message: &str) -> Option<&str> {
+    let code = message.get(..7)?;
+    (code.starts_with("VT") && code[2..].bytes().all(|b| b.is_ascii_digit()) && message[7..].starts_with(':')).then_some(code)
 }
 
 /// ClickHouse: by the error's number, which carries no class of its own. A number ClickHouse 26.10
@@ -112,6 +124,18 @@ fn known<N: Ord + Copy>(runs: &[(N, N)], number: N) -> bool {
 /// Every number MySQL 8.4 sends a client, as runs of consecutive numbers, `(first, last)`: the run
 /// time's list (src/error-codes-mysql.ts), which a test holds this one to.
 const MYSQL_NUMBERS: &[(u16, u16)] = &[(1002, 1008), (1010, 1010), (1012, 1013), (1015, 1018), (1020, 1020), (1022, 1022), (1024, 1027), (1030, 1038), (1040, 1076), (1079, 1149), (1152, 1164), (1166, 1173), (1175, 1182), (1184, 1184), (1188, 1197), (1199, 1207), (1210, 1211), (1213, 1218), (1220, 1244), (1246, 1253), (1256, 1267), (1269, 1274), (1276, 1281), (1283, 1292), (1294, 1345), (1347, 1348), (1350, 1357), (1359, 1371), (1373, 1382), (1390, 1416), (1418, 1419), (1421, 1433), (1435, 1445), (1447, 1456), (1458, 1481), (1484, 1486), (1488, 1488), (1490, 1521), (1523, 1534), (1537, 1537), (1539, 1539), (1542, 1544), (1551, 1551), (1553, 1554), (1556, 1558), (1560, 1560), (1562, 1564), (1566, 1569), (1571, 1572), (1575, 1576), (1578, 1589), (1591, 1593), (1598, 1600), (1602, 1606), (1609, 1610), (1612, 1615), (1617, 1622), (1624, 1650), (1652, 1668), (1670, 1676), (1678, 1690), (1692, 1698), (1701, 1740), (1742, 1742), (1745, 1748), (1750, 1766), (1769, 1770), (1772, 1779), (1781, 1783), (1785, 1786), (1788, 1833), (1835, 1838), (1840, 1851), (1853, 1857), (1859, 1864), (1866, 1887), (3000, 3001), (3003, 3026), (3028, 3062), (3064, 3074), (3076, 3077), (3079, 3112), (3116, 3171), (3173, 3179), (3181, 3193), (3197, 3203), (3218, 3218), (3231, 3231), (3235, 3238), (3500, 3645), (3647, 3682), (3684, 3748), (3750, 3914), (3916, 3968), (3970, 4017), (4019, 4037), (4039, 4092), (4094, 4102), (4105, 4112), (4114, 4168), (6000, 6108), (6110, 6140)];
+
+/// The numbers MySQL 8.4 refuses an `alter table` with where it cannot make the change with the
+/// `algorithm` or the `lock` the statement names (`algorithm=instant`, `lock=none`): not supported
+/// at all, not supported for a reason it names, and not instant past InnoDB's limits on a row's
+/// versions, size and fields. By number, each with its name.
+pub const MYSQL_ONLINE_REFUSED: &[(u16, &str)] = &[
+    (1845, "ER_ALTER_OPERATION_NOT_SUPPORTED"),
+    (1846, "ER_ALTER_OPERATION_NOT_SUPPORTED_REASON"),
+    (4092, "ER_INNODB_MAX_ROW_VERSION"),
+    (4157, "ER_INNODB_INSTANT_ADD_DROP_NOT_SUPPORTED_MAX_SIZE"),
+    (4158, "ER_INNODB_INSTANT_ADD_NOT_SUPPORTED_MAX_FIELDS"),
+];
 
 /// The numbers MySQL 8.4 sends a client that are about the server's state rather than the
 /// statement: a lock waited for, refused or deadlocked, a statement interrupted or a session killed,
@@ -436,12 +460,12 @@ mod tests {
 
     #[test]
     fn a_postgres_error_is_the_statements_by_its_class() {
-        for code in ["42703", "42P01", "42601", "42501", "22P02", "0A000", "3F000", "54001", "55000", "26000"] {
+        for code in ["42703", "42P01", "42601", "42501", "22P02", "0A000", "3F000", "54001", "55000"] {
             assert!(postgres(code), "{code}");
         }
         // A deadlock, memory, a lock, a cancel, the system, an internal error, the connection, a
         // failed transaction, a statement name a pooler's shared session already holds.
-        for code in ["40P01", "40001", "53200", "55P03", "55006", "57014", "57P01", "58P01", "XX000", "08006", "25P02", "42P05", "", "42", "4\u{e9}12"] {
+        for code in ["40P01", "40001", "53200", "55P03", "55006", "57014", "57P01", "58P01", "XX000", "08006", "25P02", "42P05", "26000", "", "42", "4\u{e9}12"] {
             assert!(!postgres(code), "{code}");
         }
     }
@@ -458,9 +482,17 @@ mod tests {
         for number in [1213, 1205, 1317, 1461, 1615, 1412, 1037, 3024, 3169, 1812, 4082, 1815] {
             assert!(!mysql(number, Some("HY000"), None), "{number}");
         }
-        // Vitess's own failures, which it answers with the unknown error too.
-        for message in ["target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", "operation not allowed in state NOT_SERVING", "primary is not serving, there may be a reparent operation in progress"] {
-            assert!(!mysql(1105, Some("HY000"), Some(message)), "{message}");
+        // Vitess's own failures under the unknown error, by their code's class, and those with no
+        // code of Vitess's: a tablet's, and MySQL's own unknown error.
+        for message in ["VT14001: connection error", "VT13001: [BUG] unexpected", "VT10001: foreign key cascade", "VT15001: transaction timed out", "target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", "operation not allowed in state NOT_SERVING", "VT1200: unsupported", "Unknown error"] {
+            assert!(!mysql(1105, Some("HY000"), Some(message)) && !kept(Dialect::Mysql, "1105", Some(message)), "{message}");
+        }
+        assert!(!mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
+        // Vitess's refusals of a statement, each of a class of the statement's: kept only for a class
+        // the statement and the schema alone decide.
+        for (message, kept_too) in [("VT03019: column x not found", true), ("VT12001: unsupported: subquery in GROUP BY", true), ("VT05007: no table info", false), ("VT09015: schema tracking required", false)] {
+            assert!(mysql(1105, Some("HY000"), Some(message)), "{message}");
+            assert_eq!(kept(Dialect::Mysql, "1105", Some(message)), kept_too, "{message}");
         }
         // A newer server's number, by its SQLSTATE's class.
         assert!(mysql(6999, Some("42000"), None));

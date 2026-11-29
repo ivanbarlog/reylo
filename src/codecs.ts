@@ -126,18 +126,13 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
 };
 
 /**
- * A SQLite column's declared type that names a date or a time (`DATETIME`, `DATE(10)`): SQLite has
- * no such type, so such a column holds whatever was written, and only its declaration, the
- * descriptor's name, says that the text it holds is a date.
- */
-const SQLITE_DECLARED: Readonly<Record<string, Family>> = { DATE: "date", DATETIME: "datetime", TIMESTAMP: "datetime", TIME: "time" };
-
-/**
  * The family of a value of type `t` that is no array, struct, map or tagged union, from the value
  * it is decoded to (src/values.ts, `columnKind`) and, where that does not say, its descriptor: a
- * duration (MySQL's `TIME` among them), a time of day with no zone (a `timetz` is none), and a
- * SQLite column whose declaration names a date. An instant that keeps an offset or a region per
- * value is none either, since a `Temporal.Instant` keeps the moment alone.
+ * duration (MySQL's `TIME` among them) and a time of day with no zone (a `timetz` is none). An
+ * instant that keeps an offset or a region per value is none, since a `Temporal.Instant` keeps the
+ * moment alone. SQLite has no date or time type, and enforces no declared type that names one
+ * outside a STRICT table, which can declare none, so no SQLite value is of a date's family: a
+ * column declared `DATETIME` may hold Unix time as well as text.
  */
 function family(t: EngineType, dialect: Dialect): Family | undefined {
   if (t.kind === "duration") return "duration";
@@ -165,7 +160,7 @@ function family(t: EngineType, dialect: Dialect): Family | undefined {
     case "set":
       return "set";
     default:
-      return dialect === "sqlite" && t.kind === "union" ? SQLITE_DECLARED[bareName(t).trim().replace(/\s*\(.*$/, "").toUpperCase()] : undefined;
+      return undefined;
   }
 }
 
@@ -387,8 +382,8 @@ function sameDecimal(text: string, n: number): boolean {
 
 // The whole text each Temporal codec reads. Temporal's own parsers take more, and change it
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
-// `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), which a SQLite
-// column, holding whatever text was written, may hold; the text src/values.ts writes always fits.
+// `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
+// driver gives in another form is refused rather than changed; the text src/values.ts writes always fits.
 const DAY = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
 const CLOCK = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
 const SHAPE: Partial<Record<Codec, RegExp>> = {
@@ -439,7 +434,6 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       const cls = TEMPORAL[codec]!;
       const refuse = (shown: string) =>
         new DecodeError(`Column "${column}" holds ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text) to read it as it is.`);
-      // A SQLite column declared as a date holds whatever was written.
       if (typeof v !== "string") throw refuse(describe(v));
       const temporal = temporalClass(codec, column, "Column");
       const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
@@ -533,8 +527,8 @@ function decimalText(text: string, name: string, dialect: Dialect): string {
 
 /**
  * A value of `codec` as the driver binds it, the text or bytes its type reads: a Temporal value's
- * ISO 8601 text (a SQLite date and time with a space, as SQLite's own functions write it, and a
- * duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
+ * ISO 8601 text (on SQLite, a date and time with a space, as SQLite's own functions write it, for
+ * a query defined by hand that names the codec; a duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
  * value's every digit. Anything but the codec's type is refused, since TypeScript holds the
  * parameter to it.
  */

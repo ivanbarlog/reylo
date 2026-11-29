@@ -136,7 +136,7 @@ impl<'s> Shadows<'s> {
             }
         }
         let lane = &mut self.lanes[l];
-        let Some(shadow) = lane.shadow.as_mut() else { return Err(Error("a lane with no shadow".into())) };
+        let Some(shadow) = lane.shadow.as_mut() else { return Err(Error::new("a lane with no shadow".into())) };
         let lines = catalog(&mut shadow.db).await?;
         if keep {
             if let Some(cache) = &self.cache {
@@ -221,7 +221,7 @@ impl<'s> Shadows<'s> {
                 lane.steps.truncate(i + 1);
                 lane.keys.truncate((i + 2).min(lane.keys.len()));
                 lane.marks.retain(|&m| m <= i + 1);
-                return Ok(Err((step.label, e.0)));
+                return Ok(Err((step.label, e.message)));
             }
             let at = lane.at;
             if lane.marks.contains(&at) && lane.caching && at > lane.from {
@@ -259,7 +259,7 @@ impl<'s> Shadows<'s> {
                 self.lanes[l].shadow = Some(self.server.unname_for_pg_cron(shadow).await?);
                 Ok(result)
             }
-            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.0.contains("cron") { e } else { Error(format!("{}\npg_cron makes itself only in the database cron.database_name names, or in one named {}, and the shadow couldn't take that name: {why}", e.0, crate::db::PG_CRON_NAME)) })),
+            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { Error::new(format!("{}\npg_cron makes itself only in the database cron.database_name names, or in one named {}, and the shadow couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME)) })),
         }
     }
 

@@ -343,11 +343,6 @@ struct Analyzer {
     places: HashMap<PathBuf, AnalysisPlace>,
 }
 
-/// Whether an error is a wait for a lock given up on, which says nothing of the statement.
-fn waited_for_a_lock(message: &str) -> bool {
-    message.contains("lock timeout") || message.contains("Lock wait timeout")
-}
-
 impl Analyzer {
     fn run(mut self, queue: Receiver<AnalyzeJob>) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
@@ -408,10 +403,6 @@ impl Analyzer {
         let (analysis, found) = match result {
             Ok(Ok(analysis)) => {
                 let mut diagnostics = analysis.descriptor(&text, version).diagnostics;
-                if let Some(d) = diagnostics.iter().find(|d| waited_for_a_lock(&d.message)) {
-                    let why = d.message.clone();
-                    return self.unavailable(&key, why, true);
-                }
                 if let Some(project) = place.project.as_ref().filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
                     let dialect = match name {
                         "postgres" => reylo_engine_core::dialect::Dialect::Postgres,
@@ -424,7 +415,9 @@ impl Analyzer {
                 let found = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
                 (Some(Box::new(analysis)), found)
             }
-            Ok(Err(Failure::Error(message))) if waited_for_a_lock(&message) => return self.unavailable(&key, message, true),
+            // A wait for another session's lock, given up on, says nothing of the statement: the
+            // session stays, and the next analysis asks again.
+            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, message, true),
             Ok(Err(Failure::Error(message))) => (None, vec![diagnostic(&text, &lines, 0, text.len(), &message, None)]),
             Ok(Err(failure)) => return self.unavailable(&key, failure.to_string(), false),
             Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
@@ -474,13 +467,13 @@ impl Reader {
         let (base, mut db) = (place.base.clone(), place.db.take());
         // ClickHouse answers over HTTP, which keeps no connection to hold between reads.
         let read = if name == "clickhouse" {
-            Ok(clickhouse_columns(&url).map(|rows| (rows, Vec::new())).map_err(reylo_migrate::Error))
+            Ok(clickhouse_columns(&url).map(|rows| (rows, Vec::new())).map_err(reylo_migrate::Error::new))
         } else {
             runtime.block_on(async {
                 let read = async {
                     if db.is_none() {
                         db = Some(match &place.file {
-                            Some(file) => Db::Sqlite(file.open().map_err(|e| reylo_migrate::Error(e.to_string()))?),
+                            Some(file) => Db::Sqlite(file.open().map_err(|e| reylo_migrate::Error::new(e.to_string()))?),
                             None => Db::connect_read_only(&url, &base).await?,
                         });
                     }
@@ -492,11 +485,10 @@ impl Reader {
         let (rows, reserved) = match read {
             Ok(Ok(found)) => found,
             failed => {
-                let why = match failed {
-                    Ok(Err(e)) => e.0,
-                    _ => format!("the database took more than {} seconds to list its tables", TIMEOUT.as_secs()),
+                let (why, lost) = match failed {
+                    Ok(Err(e)) => (e.to_string(), !e.waited_for_a_lock()),
+                    _ => (format!("the database took more than {} seconds to list its tables", TIMEOUT.as_secs()), true),
                 };
-                let lost = !waited_for_a_lock(&why);
                 let _ = self.events.send(Event::Unavailable { place: key, why, lost, by_reader: true });
                 return;
             }

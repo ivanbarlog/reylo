@@ -19,8 +19,6 @@
 //! given a collation without overriding a column's in a comparison, which would change what an
 //! equality on a binary column matches: Reylo writes `:p::text` as the bare placeholder instead,
 //! which takes the collation of the column it meets (`structured.rs`).
-//!
-//! The same reading of a JSON_TABLE's COLUMNS names the columns a value error may name (`errors.rs`).
 
 use crate::lex::Rewritten;
 
@@ -111,46 +109,6 @@ pub fn sites(sql: &str, opaque: &[(usize, usize)]) -> Vec<usize> {
     }
     out.sort_unstable();
     out
-}
-
-/// The names of the JSON_TABLE columns of `sql` with ERROR ON ERROR, nested ones included, as a
-/// value error names one: MySQL types such a column by its declaration, and a value that does not
-/// fit it fails the statement under the column's own name. `None` where a JSON_TABLE's COLUMNS
-/// list, or the name of such a column, cannot be read.
-pub fn erroring_columns(sql: &str, opaque: &[(usize, usize)]) -> Option<Vec<String>> {
-    let t = tokens(sql, opaque);
-    let mut out = Vec::new();
-    let mut read = true;
-    for list in lists(&t, sql) {
-        let (k, _) = list?;
-        items(&t, sql, k, &mut |from, to| {
-            if !(from..to.saturating_sub(2)).any(|j| is(&t, sql, j, "error") && is(&t, sql, j + 1, "on") && is(&t, sql, j + 2, "error")) {
-                return;
-            }
-            // A name the scan splits (`a$b`) runs into the token after it, where a type follows a
-            // space.
-            let spaced = t.get(from + 1).is_some_and(|x| x.start > t[from].end);
-            match name(&t[from], sql).filter(|_| spaced) {
-                Some(name) => out.push(name),
-                None => read = false,
-            }
-        });
-    }
-    read.then_some(out)
-}
-
-/// A column's name as written: a word, or a name in backquotes (or double quotes, which
-/// ANSI_QUOTES reads as a name), its quote doubled inside.
-fn name(x: &Token, sql: &str) -> Option<String> {
-    let s = &sql[x.start..x.end];
-    match x.tok {
-        Tok::Word => Some(s.to_string()),
-        Tok::Opaque => {
-            let q = s.chars().next().filter(|&q| q == '`' || q == '"')?;
-            (s.len() >= 2 && s.ends_with(q)).then(|| s[1..s.len() - 1].replace(&format!("{q}{q}"), &q.to_string()))
-        }
-        _ => None,
-    }
 }
 
 /// Each JSON_TABLE's COLUMNS list, in text order: the token of its parenthesis, and whether the
@@ -324,22 +282,6 @@ mod tests {
             let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
             assert!(sites(sql, &lexed.opaque).is_empty(), "{sql}");
         }
-    }
-
-    #[test]
-    fn a_json_tables_columns_with_error_on_error_are_named_as_written() {
-        let named = |sql: &str| erroring_columns(sql, &lex::lex(sql, Dialect::Mysql).unwrap().opaque);
-        assert_eq!(
-            named("select * from json_table(?, '$' columns (A varchar(2) path '$.a' error on error, n for ordinality, b int path '$.b' default '1' on error, nested path '$.c[*]' columns (\"c d\" date path '$' ERROR ON ERROR))) j, json_table(?, '$' columns (e int exists path '$.e')) k"),
-            Some(vec!["A".to_string(), "c d".to_string()])
-        );
-        assert_eq!(named("select 'json_table(x, ''$'' columns (n int path ''$'' error on error))'"), Some(vec![]));
-        // Comments, which read as spaces, and a column named `nested` beside NESTED clauses.
-        assert_eq!(
-            named("select * from json_table(?, '$' columns (a int path '$.a' error /* strict */ on -- here\n error, nested varchar(4) path '$.n' error on error, nested '$.m[*]' columns (m int path '$' error on error), nested /* kids */ path '$.k[*]' columns (k int path '$' error on error))) j, json_table /* c */ (?, '$' columns /* d */ (l int path '$' error on error)) l"),
-            Some(vec!["a".to_string(), "nested".to_string(), "m".to_string(), "k".to_string(), "l".to_string()])
-        );
-        assert_eq!(named("select * from json_table(?, '$') j"), None);
     }
 
     #[test]

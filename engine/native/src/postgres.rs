@@ -8,7 +8,7 @@
 use crate::tls::{self, Check};
 use crate::{Failure, Program};
 use crate::clients::tokio_postgres::{self as answers, Describe, Prepared};
-use crate::{AnswerCache, AsyncAnswerer, HostError, ReplayError};
+use crate::{AnswerCache, AsyncAnswerer, HostError, HostErrorKind as Kind, ReplayError};
 use reylo_engine_core::api::Analysis;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -144,15 +144,16 @@ impl Connection {
     async fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, Value> {
         self.ready().await?;
         let mut result = answers::PreparedAnswers(&self.client, &self.prepared).query(sql, params).await;
-        if matches!(&result, Err(e) if self.client.is_closed() || e.0.starts_with(answers::ENDED)) {
+        if matches!(&result, Err(e) if self.client.is_closed() || e.kind == Kind::Ended) {
             self.reopen().await?;
             result = answers::PreparedAnswers(&self.client, &self.prepared).query(sql, params).await;
         }
         match result {
             Ok(Ok(rows)) => Ok(rows),
             Ok(Err(e)) => Err(json!({ "status": "error", "message": e.message, "code": e.code })),
-            Err(e) if self.client.is_closed() || e.0.starts_with(answers::ENDED) => Err(lost(&e.0)),
-            Err(e) => Err(json!({ "status": "error", "message": e.0 })),
+            Err(e) if self.client.is_closed() || matches!(e.kind, Kind::Lost | Kind::Ended) => Err(lost(&e.message)),
+            Err(e) if e.kind == Kind::Locked => Err(crate::locked(&e.message)),
+            Err(e) => Err(json!({ "status": "error", "message": e.message })),
         }
     }
 
@@ -173,21 +174,24 @@ impl Connection {
     async fn analyze(&mut self, sql: &str) -> Result<Analysis, Value> {
         self.ready().await?;
         let mut result = self.client.analyze(Some(&self.prepared), sql, &mut self.answers).await;
-        if matches!(&result, Err(ReplayError::Host(e)) if self.client.is_closed() || e.0.starts_with(answers::ENDED)) {
+        if matches!(&result, Err(ReplayError::Host(e)) if self.client.is_closed() || e.kind == Kind::Ended) {
             self.reopen().await?;
             result = self.client.analyze(Some(&self.prepared), sql, &mut self.answers).await;
         }
         // A lock timeout leaves the statement's other describes queued on the session behind the
         // same lock: it is reported now, and the next request opens a session of its own rather
         // than wait behind them.
-        if matches!(&result, Err(ReplayError::Host(e)) if e.0.starts_with(answers::LOCKED)) {
+        if matches!(&result, Err(ReplayError::Host(e)) if e.kind == Kind::Locked) {
             self.client.retire();
             self.retired = true;
         }
         match result {
             Ok(analysis) => Ok(analysis),
+            // Another session's lock: the database answers, and the next analysis asks again, on a
+            // session of its own (the one retired above is no lost connection).
+            Err(ReplayError::Host(e)) if e.kind == Kind::Locked => Err(crate::locked(&e.message)),
             // The connection went while the engine asked: the database cannot be reached.
-            Err(ReplayError::Host(e)) if self.client.is_closed() || e.0.starts_with("the describe did not reach the server") || e.0.starts_with(answers::ENDED) => Err(lost(&e.0)),
+            Err(ReplayError::Host(e)) if self.client.is_closed() || matches!(e.kind, Kind::Lost | Kind::Ended) => Err(lost(&e.message)),
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }
@@ -417,6 +421,8 @@ impl Program for Postgres {
                             "params": stmt.params().iter().map(tokio_postgres::types::Type::oid).collect::<Vec<_>>(),
                             "columns": stmt.columns().iter().map(|col| json!({ "name": col.name(), "oid": col.type_().oid(), "table": col.table_oid().unwrap_or(0), "attnum": col.column_id().map_or(0, i32::from), "typmod": col.type_modifier() })).collect::<Vec<_>>(),
                         }),
+                        // The session shared between clients, which says nothing of the statement.
+                        Err(e) if e.as_db_error().is_some_and(|d| answers::pooled(d)) => json!({ "status": "error", "message": answers::shared(&e).message }),
                         Err(e) => failure(&e),
                     }
                 }
@@ -924,7 +930,7 @@ fn failure(e: &tokio_postgres::Error) -> Value {
             }
             let status = if code.starts_with("28") {
                 "refused"
-            } else if code.starts_with("08") || matches!(d.severity(), "FATAL" | "PANIC") {
+            } else if code.starts_with("08") || matches!(d.parsed_severity(), Some(tokio_postgres::error::Severity::Fatal | tokio_postgres::error::Severity::Panic)) {
                 "unreachable"
             } else {
                 "error"

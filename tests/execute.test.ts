@@ -295,7 +295,7 @@ test("postgres: pg's family, PGlite and Neon, which write any array as an array 
 });
 
 test("a typed JSON, structured or cast parameter is checked with the checks its module passes, and refused without them", async () => {
-  const refusal = (name: string) => ({ name: "TypeError", message: `Parameter "${name}" is a typed JSON, structured or cast parameter, which the run time checks with Reylo's checks; a query defined by hand passes them: defineQuery({ …, checks }) with checks from "reylo".` });
+  const refusal = (name: string) => ({ name: "TypeError", message: `This query needs checks, which checks parameter "${name}", which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.` });
   const client = pgPool(async () => ({ rows: [], rowCount: 0 }));
   const json: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :p::jsonb", params: ["p"], inputs: { p: { type: { kind: "json" }, schema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] } } } };
   await assert.rejects(async () => execute(client, json, { p: { n: 1 } }), refusal("p"));
@@ -2140,7 +2140,7 @@ test("sqlite: Turso's @tursodatabase/database, its Database in every release and
   // A module whose every column is typed reads numbers, as better-sqlite3's statement does.
   await execute(v08 as never, { ...lite, columns: [["id", "int"], ["name", "text"], ["again", "int"]] }, { id: 1, name: "ada" });
   assert.equal((calls.at(-1) as { safe: boolean }).safe, false);
-  await assert.rejects(Promise.resolve().then(() => defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] }).runSync(v08 as never)), /runSync takes a synchronous SQLite client .*answers through a promise/);
+  await assert.rejects(Promise.resolve().then(() => defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] }).runSync(v08 as never)), /\.runSync\(\) takes a synchronous SQLite client; this client answers through a promise/);
   // The compat Database (@tursodatabase/database/compat) has batch() as D1 does, and answers at once.
   // It gets a statement per call, closed after it (0.4's, run a second time, lost a subquery's rows).
   let prepared = 0;
@@ -2596,7 +2596,7 @@ test("runSync: a client that answers through a promise, or a Postgres or MySQL s
   let called = false;
   const libsql = { execute: async () => ((called = true), { rows: [] }), executeMultiple: async () => {} };
   const lite = defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] });
-  assert.throws(() => lite.runSync(libsql as never), /runSync takes a synchronous SQLite client .*answers through a promise.*\. run takes every client/);
+  assert.throws(() => lite.runSync(libsql as never), /\.runSync\(\) takes a synchronous SQLite client; this client answers through a promise.*\. \.run\(\) takes every client/);
   const pgq = defineQuery<{}, unknown, "many", "postgres">({ dialect: "postgres", sql: "select 1", params: [] });
   assert.throws(() => pgq.runSync({ query: async () => ((called = true), { rows: [] }) } as never), /a postgres statement has none/);
   assert.equal(called, false);

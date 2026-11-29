@@ -967,7 +967,7 @@ const result = await createUser.try(db, {
   name: "Ada",
   email: "ada@example.com",
 });
-if (result.error?.condition === "unique_violation") {
+if (result.error?.code === "23505") {
   result.error.constraint;
   //           ^?
 }
@@ -980,7 +980,7 @@ const result = await createUser.try(db, {
   name: "Ada",
   email: "ada@example.com",
 });
-if (result.error?.code === "ER_DUP_ENTRY") {
+if (result.error?.errno === 1062) {
   result.error.key;
   //           ^?
 }
@@ -1007,8 +1007,8 @@ const result = await createUser.try(db, {
   name: "Ada",
 });
 // the table has too many parts to merge: wait, then insert again
-if (result.error?.code === "TOO_MANY_PARTS") {
-  result.error.number;
+if (result.error?.number === 252) {
+  result.error.message;
   //           ^?
 }
 ```
@@ -1030,14 +1030,26 @@ INSERT INTO users (id, name, email)
 VALUES ({id:UInt32}, {name:String}, {email:Nullable(String)})
 ```
 
-The error codes and types are specific to your database dialect, so TypeScript catches a misspelled code:
+Each error carries the code its database sent, and the fields its database names:
 
 | Database | Its code | What else it names |
 | --- | --- | --- |
-| Postgres | `code`, the SQLSTATE, and `condition`, its name | `constraint`, `table`, `column`, `schema`, `detail`, `hint`, `position` |
-| MySQL | `code`, the error's name, `errno` and `sqlState` | `key`, `constraint`, `table`, `column` |
+| Postgres | `code`, the SQLSTATE | `constraint`, `table`, `column`, `schema`, `detail`, `hint`, `position` |
+| MySQL | `errno`, the error's number, and `sqlState` | `key`, `constraint`, `table`, `column` |
 | SQLite | `code`, the result code's name, and `errcode` | `table`, `columns`, `constraint` |
-| ClickHouse | `code`, the error's name, and `number` | |
+| ClickHouse | `number`, the error's number | |
+
+To name an error, as in a log, import its database's list of names:
+
+```ts twoslash dialect="postgres"
+import { postgresErrors } from "reylo";
+import createUser from "./create_user.sql";
+
+const result = await createUser.try(db, { name: "Ada", email: "ada@example.com" });
+if (result.error) console.error(postgresErrors[result.error.code]); // "unique_violation"
+```
+
+The lists are `postgresErrors`, `mysqlErrors` and `clickhouseErrors`. A bundle holds a list only where the app imports it.
 
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 

@@ -5,7 +5,8 @@
 //! prepared (`Prepared`) is sent without its prepare, so it waits one round trip rather than two.
 
 use crate::replay::ConcurrentAnswerer;
-use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, ReplayError};
+use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
+use ::tokio_postgres::error::{Severity, SqlState};
 use ::tokio_postgres::types::{ToSql, Type};
 use ::tokio_postgres::{Client, Statement};
 use reylo_engine_core::database::Database;
@@ -34,7 +35,8 @@ pub async fn analyze_prepared(client: &Client, prepared: &Prepared, sql: &str, c
 /// The replay over `answers`, failing with the lock timeout wherever one stopped a round. A round
 /// that stops at a lock timeout fails with an error asked before it where one has settled, such as a
 /// describe cancelled while it waited on the same lock; the session still has the round's later
-/// describes queued behind that lock, and only [`LOCKED`] tells the caller to open another.
+/// describes queued behind that lock, and only a [`Kind::Locked`] error tells the caller to open
+/// another.
 async fn replay<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(sql: &str, answers: A, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let watched = Watched { answers, locked: OnceLock::new() };
     let result = crate::replay::run_concurrent::<Postgres, _>(sql, &watched, cache).await;
@@ -44,7 +46,7 @@ async fn replay<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(sql: 
     }
 }
 
-/// A replay's answers, and the lock timeout one of its describes answered with.
+/// A replay's answers, and the lock timeout one of them answered with.
 struct Watched<A> {
     answers: A,
     locked: OnceLock<HostError>,
@@ -56,22 +58,29 @@ impl<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync> ConcurrentAnswer
     fn describe(&self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
         let asked = self.answers.describe(sql);
         async move {
-            let answered = asked.await;
-            if let Err(e) = &answered {
-                if e.0.starts_with(LOCKED) {
-                    let _ = self.locked.set(e.clone());
-                }
-            }
-            answered
+            self.watch(asked.await)
         }
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
-        self.answers.query(sql, params)
+        let asked = self.answers.query(sql, params);
+        async move { self.watch(asked.await) }
     }
 
     fn ends_session(&self, error: &HostError) -> bool {
         self.answers.ends_session(error)
+    }
+}
+
+impl<A> Watched<A> {
+    /// `answered`, its lock timeout kept.
+    fn watch<T>(&self, answered: Result<T, HostError>) -> Result<T, HostError> {
+        if let Err(e) = &answered {
+            if e.kind == Kind::Locked {
+                let _ = self.locked.set(e.clone());
+            }
+        }
+        answered
     }
 }
 
@@ -121,7 +130,7 @@ impl ConcurrentAnswerer<Describe> for Answers<'_> {
     // A lock timeout ends the round too: the describes queued behind it would each wait out the
     // same lock, so the caller leaves the connection to them and opens another.
     fn ends_session(&self, error: &HostError) -> bool {
-        self.0.is_closed() || error.0.starts_with(ENDED) || error.0.starts_with(LOCKED)
+        self.0.is_closed() || matches!(error.kind, Kind::Ended | Kind::Locked)
     }
 }
 
@@ -149,7 +158,7 @@ impl ConcurrentAnswerer<Describe> for PreparedAnswers<'_> {
     }
 
     fn ends_session(&self, error: &HostError) -> bool {
-        self.0.is_closed() || error.0.starts_with(ENDED) || error.0.starts_with(LOCKED)
+        self.0.is_closed() || matches!(error.kind, Kind::Ended | Kind::Locked)
     }
 }
 
@@ -163,28 +172,28 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
                 .iter()
                 .map(|c| json!({ "name": c.name(), "oid": c.type_().oid(), "table": c.table_oid().unwrap_or(0), "attnum": c.column_id().map_or(0, i32::from), "typmod": c.type_modifier() }))
                 .collect();
-            serde_json::from_value(json!({ "params": params, "columns": columns })).map(Ok).map_err(|e| HostError(e.to_string()))
+            serde_json::from_value(json!({ "params": params, "columns": columns })).map(Ok).map_err(|e| HostError::new(Kind::Host, e.to_string()))
         }
         Err(e) => match e.as_db_error() {
             // The session's end rather than the statement's answer: the replay ends as on a
             // lost connection, and nothing is kept as the statement's error.
-            Some(_) if ended(&e) => Err(HostError(format!("{ENDED}: {}", pg_message(&e)))),
+            Some(d) if ended(&e) => Err(HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(&e))).code(d.code().code())),
             // Another session's lock on a table the statement names, waited for until `lock_timeout`:
             // not the statement's answer either, so nothing is kept as its error, and the next
             // analysis asks again. The server cannot say which session it waited for once the wait
             // has ended, so none is named.
-            Some(d) if *d.code() == ::tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE => Err(HostError(format!("{LOCKED}. Run it again once the lock is released: pg_locks lists the session that holds it"))),
+            Some(d) if *d.code() == SqlState::LOCK_NOT_AVAILABLE => Err(HostError::new(Kind::Locked, LOCKED).code(d.code().code())),
             // A describe cancelled, as by a `statement_timeout` shorter than the lock wait or a
             // `pg_cancel_backend` while it waited on such a lock: a describe runs nothing, so the
             // cancel says nothing of the statement either, and nothing is kept as its error.
-            Some(d) if *d.code() == ::tokio_postgres::error::SqlState::QUERY_CANCELED => Err(HostError(format!("The server cancelled the analysis of this statement: {}", pg_message(&e)))),
+            Some(d) if *d.code() == SqlState::QUERY_CANCELED => Err(HostError::new(Kind::Transient, format!("The server cancelled the analysis of this statement: {}", pg_message(&e))).code(d.code().code())),
             // A statement the client named itself, left by another client on the session or gone from
             // it, as on a transaction pooler that shares server sessions between clients.
-            Some(_) if pooled(&e).is_some() => Err(HostError(pooled(&e).unwrap_or_default())),
+            Some(d) if pooled(d) => Err(shared(&e)),
             // Any other error that is not the statement's, as the deadlock a describe waiting on one
             // table while another session waits on the table it holds is chosen to end: the next
             // analysis asks again.
-            Some(d) if !server_errors::postgres(d.code().code()) => Err(HostError(format!("The server failed the analysis of this statement for a reason of its own, so run it again: {}", pg_message(&e)))),
+            Some(d) if !server_errors::postgres(d.code().code()) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {}", pg_message(&e))).code(d.code().code())),
             Some(d) => {
                 let position = match d.position() {
                     Some(::tokio_postgres::error::ErrorPosition::Original(p)) => Some(*p as usize),
@@ -193,7 +202,7 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
                 Ok(Err(DbError { message: d.message().to_string(), code: Some(d.code().code().to_string()), position }))
             }
             // Not the database's answer: the connection, which ends the replay.
-            None => Err(HostError(format!("the describe did not reach the server: {e}"))),
+            None => Err(HostError::new(Kind::Lost, format!("the describe did not reach the server: {e}"))),
         },
     }
 }
@@ -203,7 +212,16 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
 /// up in ([`refusal`]), and fails the analysis where it is of the catalog itself. Any other error
 /// fails the analysis.
 async fn query(client: &Client, prepared: Option<&Prepared>, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-    let failed = |what: &str, e: ::tokio_postgres::Error| HostError(if ended(&e) { format!("{ENDED}: {}", pg_message(&e)) } else if let Some(shared) = pooled(&e) { shared } else { format!("catalog query {what}: {}\n    {sql}", pg_message(&e)) });
+    let failed = |what: &str, e: ::tokio_postgres::Error| {
+        let code = e.as_db_error().map(|d| d.code().code().to_string());
+        let error = match e.as_db_error() {
+            _ if ended(&e) => HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(&e))),
+            Some(d) if pooled(d) => return shared(&e),
+            Some(d) if *d.code() == SqlState::LOCK_NOT_AVAILABLE => HostError::new(Kind::Locked, LOCKED),
+            _ => HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(&e))),
+        };
+        HostError { code, ..error }
+    };
     let stmt = match prepared {
         Some(prepared) => prepared.statement(client, sql).await,
         None => client.prepare(sql).await,
@@ -214,7 +232,7 @@ async fn query(client: &Client, prepared: Option<&Prepared>, sql: &str, params: 
     };
     let mut values: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     for (ty, value) in stmt.params().iter().zip(params) {
-        values.push(bind(ty, value).ok_or_else(|| HostError(format!("cannot bind {value} as {ty} for the catalog query\n    {sql}")))?);
+        values.push(bind(ty, value).ok_or_else(|| HostError::new(Kind::Host, format!("cannot bind {value} as {ty} for the catalog query\n    {sql}")))?);
     }
     let refs: Vec<&(dyn ToSql + Sync)> = values.iter().map(|v| v.as_ref() as &(dyn ToSql + Sync)).collect();
     let rows = match client.query(&stmt, &refs).await {
@@ -239,12 +257,12 @@ async fn query(client: &Client, prepared: Option<&Prepared>, sql: &str, params: 
 /// transaction of the caller's the refusal aborted) leaves the refusal `None`.
 async fn refusal(client: &Client, e: &::tokio_postgres::Error, params: &[Value]) -> Option<Result<DbError, HostError>> {
     fn privilege(e: &::tokio_postgres::Error) -> Option<&::tokio_postgres::error::DbError> {
-        e.as_db_error().filter(|d| *d.code() == ::tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        e.as_db_error().filter(|d| *d.code() == SqlState::INSUFFICIENT_PRIVILEGE)
     }
-    let catalog = |e: &::tokio_postgres::Error| HostError(format!("The type check's role may not use part of the catalog the analysis reads: {}. Grant it, or run the type check as a role that may", pg_message(e)));
+    let catalog = |e: &::tokio_postgres::Error| HostError::new(Kind::Catalog, format!("The type check's role may not use part of the catalog the analysis reads: {}. Grant it, or run the type check as a role that may", pg_message(e))).code(SqlState::INSUFFICIENT_PRIVILEGE.code());
     // A server that bounds what a query may spend (Aurora DSQL's 128 MB of temporary space,
     // program_limit_exceeded) answers a catalog query it cannot run, which its readers take as unknown.
-    if let Some(d) = e.as_db_error().filter(|d| d.code().code() == "54000") {
+    if let Some(d) = e.as_db_error().filter(|d| *d.code() == SqlState::PROGRAM_LIMIT_EXCEEDED) {
         return Some(Ok(DbError { message: d.message().to_string(), code: Some(d.code().code().to_string()), position: None }));
     }
     let d = privilege(e)?;
@@ -338,33 +356,33 @@ fn cell(row: &::tokio_postgres::Row, i: usize) -> Value {
     value.unwrap_or(Value::Null)
 }
 
-/// How a host error that is the session's end opens: the server sent a FATAL or PANIC error, or one
-/// of the connection-exception class 08, and closes the connection (a restart, an administrator's
-/// `pg_terminate_backend`, a database dropped).
-pub const ENDED: &str = "the server ended the session";
+/// How the message of a host error that is the session's end opens.
+const ENDED: &str = "the server ended the session";
 
-/// How a host error that is a lock timeout opens: a describe waited until `lock_timeout` for another
-/// session's lock on a table the statement names. The connection still has the round's other
-/// describes queued behind the same lock, so its caller opens another for the next statement.
-pub const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout";
+/// The message of a lock timeout: a describe waited until `lock_timeout` for another session's lock
+/// on a table the statement names.
+const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout. Run it again once the lock is released: pg_locks lists the session that holds it";
 
-/// Why the server does not keep the statements the client prepares on the session, where `e` is
-/// one the client named itself (`s<n>`, or the type lookup's) already there (42P05) or gone (26000):
-/// the session is shared between clients, as a transaction pooler shares it. A statement's own
-/// `EXECUTE` of a name it never prepared raises 26000 too, and is not this.
-fn pooled(e: &::tokio_postgres::Error) -> Option<String> {
-    let d = e.as_db_error()?;
-    if !matches!(d.code().code(), "42P05" | "26000") {
-        return None;
-    }
-    let name = d.message().split('"').nth(1)?;
-    let ours = name.strip_prefix('s').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) || name.starts_with("typeinfo");
-    ours.then(|| format!("The server's session is shared between clients, as a transaction pooler shares it, so the statements the analysis prepares do not stay on it: point direct_url in .reylo.yaml at a session pooler or the direct connection. The server answered: {}", pg_message(e)))
+/// Whether `d` says the session is shared between clients, as a transaction pooler shares it, so
+/// that the statements the client prepares do not stay on it: one the client named already there
+/// (42P05), or one gone (26000). Neither is ever a statement's own answer to a describe or a catalog
+/// query: the server looks up the name an `EXECUTE` gives only when it runs, and a describe of one
+/// that names no prepared statement answers with no columns.
+pub(crate) fn pooled(d: &::tokio_postgres::error::DbError) -> bool {
+    *d.code() == SqlState::DUPLICATE_PSTATEMENT || *d.code() == SqlState::INVALID_SQL_STATEMENT_NAME
 }
 
-/// Whether `e` is the server ending the session, rather than its answer to what it was asked.
+/// The error of a session shared between clients ([`pooled`]).
+pub(crate) fn shared(e: &::tokio_postgres::Error) -> HostError {
+    let error = HostError::new(Kind::Shared, format!("The server's session is shared between clients, as a transaction pooler shares it, so the statements the analysis prepares do not stay on it: point direct_url in .reylo.yaml at a session pooler or the direct connection. The server answered: {}", pg_message(e)));
+    HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..error }
+}
+
+/// Whether `e` is the server ending the session, rather than its answer to what it was asked: a
+/// FATAL or PANIC error, by its severity as the server names it in every language, or one of the
+/// connection-exception class 08.
 pub fn ended(e: &::tokio_postgres::Error) -> bool {
-    e.as_db_error().is_some_and(|d| matches!(d.severity(), "FATAL" | "PANIC") || d.code().code().starts_with("08"))
+    e.as_db_error().is_some_and(|d| matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)) || d.code().code().starts_with("08"))
 }
 
 fn pg_message(e: &::tokio_postgres::Error) -> String {

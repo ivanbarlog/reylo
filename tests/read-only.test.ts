@@ -116,8 +116,8 @@ test("on Postgres, a table a policy reads is read by a write, not written", { sk
   }
 });
 
-test("on MySQL, only a SELECT with no lock, no INTO, no variable and no stored function is read-only", { skip: mysqlLive }, async () => {
-  const db = await mysqlDatabase("read_only", "create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t;");
+test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function but MySQL's own is read-only", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("read_only", "create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create function 2fa_verify(n int) returns int deterministic return n; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t;");
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -128,6 +128,10 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no stored f
       ["select @a := 1", false],
       ["select get_lock('a', 0)", false],
       ["select writer()", false],
+      ["select 2fa_verify(1)", false],
+      // Words in strings and SQL's own keywords are no lock, INTO or assignment.
+      ["select substring(name from 1 for 3) as s from t where name in ('lock', 'a:=b', \"into\")", true],
+      ["select j.n from json_table('[1]', '$[*]' columns (n for ordinality)) j", true],
       ["select id from plain_view", true],
       ["select id from locking_view", false],
       ["select id from locking_again", false],

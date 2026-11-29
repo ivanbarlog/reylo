@@ -4,11 +4,10 @@
 //! A trigger or a stored function, whose code the engine does not read, may touch any table, and a
 //! statement that sets one off has its tables unknown.
 
-use crate::errors::{list, VIEWS_QUERY};
+use crate::errors::list;
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::errors::{called, has_word};
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::lex;
 use reylo_engine_core::types::{Access, Capabilities, StatementKind};
@@ -35,37 +34,32 @@ const TABLES_QUERY: &str = "with recursive w(t) as ( \
       union all select t, 0 from r) \
     select cast(concat(database(), '.', t) as char), max(access) from reached group by t";
 
-/// The server's functions that leave state on the session: a named lock, the last insert id.
-const SESSION: [&str; 4] = ["get_lock", "release_lock", "release_all_locks", "last_insert_id"];
-
 /// What the statement may do, or `None` where the engine says nothing: a statement it could not
-/// analyze.
+/// analyze. A command's the analysis read off its tree ([`command`]).
 pub fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     if !analysis.diagnostics.is_empty() {
         return Some(None);
     }
-    let sql = &analysis.rewritten.sql;
     // A table named by its schema, which the catalog's walk does not reach.
     if analysis.capabilities.as_ref().is_some_and(Capabilities::tables_unknown) {
         return Some(analysis.capabilities.clone());
     }
-    // A statement the word scans may misread, where the session ends a string elsewhere.
-    if !crate::errors::scanned_as_read(sql, analysis.sql_mode) {
-        return Some(Some(by_schema()));
-    }
-    let mut capabilities = Capabilities::default();
     match analysis.kind {
-        Some(StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete) => reached(analysis, sql, host, &mut capabilities)?,
-        _ => command(sql, &mut capabilities),
+        Some(StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete) => {
+            let mut capabilities = Capabilities::default();
+            reached(analysis, host, &mut capabilities)?;
+            Some(Some(capabilities))
+        }
+        _ => Some(analysis.capabilities.clone()),
     }
-    Some(Some(capabilities))
 }
 
 /// What a query or a write reaches.
-fn reached(analysis: &Analysis, sql: &str, host: &Host, capabilities: &mut Capabilities) -> Lazy<()> {
-    // A trigger or a stored function runs, which the errors' reading of the catalog found, or the
-    // statement names a table of another database, which it does not read.
-    let Some(tables) = analysis.tables.as_ref().filter(|_| analysis.errors.is_some()) else {
+fn reached(analysis: &Analysis, host: &Host, capabilities: &mut Capabilities) -> Lazy<()> {
+    // A trigger, a stored function or a loadable one runs, which the errors' reading found, or the
+    // statement names a table of another database, which it does not read, or the engine could not
+    // read what the statement does off its parse.
+    let (Some(tables), Some(does)) = (analysis.tables.as_ref().filter(|_| analysis.errors.is_some()), &analysis.does) else {
         unread(capabilities);
         return Some(());
     };
@@ -73,19 +67,20 @@ fn reached(analysis: &Analysis, sql: &str, host: &Host, capabilities: &mut Capab
         unread(capabilities);
         return Some(());
     }
-    // An INSERT changes no key but through ON DUPLICATE KEY UPDATE or as a REPLACE, which deletes.
-    let cascades = !tables.write.is_empty() && (analysis.kind != Some(StatementKind::Insert) || has_word(sql, Dialect::Mysql, &["update", "replace"]));
+    let cascades = !tables.write.is_empty() && does.cascades;
     let query = TABLES_QUERY
         .replace("{written}", &list(tables.write.iter().map(String::as_str)))
         .replace("{read}", &list(tables.read.iter().map(String::as_str)))
         .replace("{cascades}", if cascades { "true" } else { "false" });
-    let Ok(rows) = host.query(&query, Vec::new(), Scope::Statement)? else {
+    // Asked together: each is one round's.
+    let (rows, views) = (host.query(&query, Vec::new(), Scope::Statement), crate::errors::views(tables, host));
+    let (Ok(rows), Some(views)) = (rows?, views?) else {
         unread(capabilities);
         return Some(());
     };
     // A locking read (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`) locks the rows it reads, and
     // so does a write under REPEATABLE READ, InnoDB's default, of the rows its SELECT or subquery reads.
-    let locks = analysis.kind != Some(StatementKind::Select) || has_word(sql, Dialect::Mysql, &["for", "lock"]);
+    let locks = analysis.kind != Some(StatementKind::Select) || does.locks || views.iter().any(|view| view.locks);
     for row in &rows {
         let Some(name) = row.first().and_then(Value::as_str) else { continue };
         let access = match row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())) {
@@ -96,61 +91,42 @@ fn reached(analysis: &Analysis, sql: &str, host: &Host, capabilities: &mut Capab
         };
         capabilities.touch(name, access);
     }
-    let mut functions = called(sql, Dialect::Mysql);
-    // A view calls the server's functions too: each definition it reaches is read as the
-    // statement's own text is, as `read_only` reads them, and one the session cannot read is unread.
-    if !tables.read.is_empty() {
-        let Ok(views) = host.query(&VIEWS_QUERY.replace("{read}", &list(tables.read.iter().map(String::as_str))), Vec::new(), Scope::Statement)? else {
-            unread(capabilities);
-            return Some(());
-        };
-        for view in &views {
-            match view.first().and_then(Value::as_str) {
-                Some(definition) if !definition.is_empty() => functions.extend(called(definition, Dialect::Mysql)),
-                _ => {
-                    unread(capabilities);
-                    return Some(());
-                }
-            }
-        }
+    // A view calls the server's functions too, and one that calls code the engine does not read
+    // runs it.
+    if views.iter().any(|view| !view.unlisted.is_empty()) {
+        unread(capabilities);
+        return Some(());
     }
-    if functions.iter().any(|f| SESSION.contains(&f.as_str())) || sql.contains(":=") {
-        capabilities.session = true;
-    }
-    // `SELECT … INTO` a variable sets it; `INTO OUTFILE` or `DUMPFILE` writes a file on the server.
-    if has_word(sql, Dialect::Mysql, &["outfile", "dumpfile"]) || functions.iter().any(|f| f == "load_file") {
-        capabilities.external = true;
-    } else if has_word(sql, Dialect::Mysql, &["into"]) && analysis.kind == Some(StatementKind::Select) {
-        capabilities.session = true;
-    }
+    // A variable it sets, a named lock; a file it writes or reads, a setting of the server's.
+    capabilities.session = does.session || views.iter().any(|view| view.session);
+    capabilities.external = does.external || views.iter().any(|view| view.external);
     Some(())
 }
 
-/// What a statement that is no query or write does, by its first keywords.
-fn command(sql: &str, capabilities: &mut Capabilities) {
+/// What a statement that is no query or write does, by its first keywords, and where they leave it
+/// open, its tree as a session of `opts` reads it ([`crate::does`]).
+pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
+    let mut capabilities = Capabilities::default();
     let lexed = lex::lex(sql, Dialect::Mysql).ok();
     let word = lexed.as_ref().map(|l| lex::first_word(sql, l, Dialect::Mysql)).unwrap_or_default();
-    let has = |words: &[&str]| has_word(sql, Dialect::Mysql, words);
     match word.as_str() {
         "start" | "begin" | "commit" | "rollback" | "savepoint" | "release" | "xa" => capabilities.transaction = true,
-        // A value worked out by a call or a subquery runs what it calls or reads.
-        "set" if sql.contains('(') => {
-            unread(capabilities);
-            capabilities.transaction = has(&["autocommit"]);
-        }
-        // A global or persisted setting is the server's; any other the session's, a transaction's characteristics included.
-        "set" if has(&["global", "persist", "persist_only"]) || sql.contains("@@global") || sql.contains("@@persist") => capabilities.external = true,
-        // An account's password or default role is the server's to keep, as a GRANT is.
-        "set" if has(&["password"]) || has(&["default"]) && has(&["role"]) => capabilities.ddl = true,
-        // Turning autocommit on commits the open transaction.
-        "set" if has(&["autocommit"]) => {
-            capabilities.session = true;
-            capabilities.transaction = true;
-        }
-        "set" | "use" | "prepare" | "deallocate" => capabilities.session = true,
-        // A plan, and what the server shows of its catalog and state: no table's rows. With ANALYZE, the statement runs.
-        "show" | "help" => {}
-        "explain" | "describe" | "desc" if !has(&["analyze"]) => {}
+        // Each target with every flag it implies; a form the engine does not read, or a value
+        // worked out by a subquery or a call of code it does not read, runs what it does not read.
+        "set" => match crate::does::set_command(sql, opts) {
+            Some(set) => capabilities = set,
+            None => {
+                unread(&mut capabilities);
+                capabilities.transaction = true;
+            }
+        },
+        "use" | "prepare" | "deallocate" => capabilities.session = true,
+        // What the server shows of its catalog and state, and a plan: no table's rows, but what a
+        // WHERE of a SHOW reads and calls, and what the optimizer may evaluate of the statement's
+        // own calls. With ANALYZE, the statement runs.
+        "show" => shown(sql, opts, true, &mut capabilities),
+        "help" => {}
+        "explain" | "describe" | "desc" if !crate::does::explain_runs(sql, opts) => shown(sql, opts, false, &mut capabilities),
         // LOCK TABLES commits the open transaction, and the session holds the locks.
         "lock" | "unlock" => {
             capabilities.unknown_tables();
@@ -163,17 +139,39 @@ fn command(sql: &str, capabilities: &mut Capabilities) {
             capabilities.transaction = true;
             capabilities.unknown_tables();
             // A temporary table is the session's.
-            capabilities.session = has(&["temporary"]);
+            capabilities.session = crate::does::temporary(sql, opts);
         }
-        "kill" | "flush" | "shutdown" | "restart" | "reset" | "purge" | "change" | "binlog" | "clone" => capabilities.external = true,
+        // FLUSH and RESET commit the open transaction too.
+        "flush" | "reset" => {
+            capabilities.external = true;
+            capabilities.transaction = true;
+        }
+        "kill" | "shutdown" | "restart" | "purge" | "change" | "binlog" | "clone" => capabilities.external = true,
         // A procedure, a prepared statement, LOAD DATA and EXPLAIN ANALYZE run what the engine does not read; a procedure may commit.
         _ => {
-            unread(capabilities);
+            unread(&mut capabilities);
             capabilities.transaction = true;
             if word == "load" {
                 capabilities.external = true;
             }
         }
+    }
+    capabilities
+}
+
+/// What a SHOW or a plan runs of the calls it holds ([`crate::does`]): the flags of the server's
+/// built-ins, and code the engine does not read for any other call or where it does not read the
+/// statement; with `reads`, a subquery reads tables it does not name.
+fn shown(sql: &str, opts: syntax::mysql::Options, reads: bool, capabilities: &mut Capabilities) {
+    match crate::does::read(sql, opts) {
+        Some(read) if read.unlisted.is_empty() => {
+            capabilities.session = read.session;
+            capabilities.external = read.external;
+            if reads && read.subquery {
+                capabilities.unknown_tables();
+            }
+        }
+        _ => unread(capabilities),
     }
 }
 

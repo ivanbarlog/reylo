@@ -924,11 +924,18 @@ pub struct Hazard {
 /// before it ran, blocks writes to it while it reads every row. That is MySQL's own answer: the
 /// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
 /// through (a column's type changed, which copies the table, a table partitioned anew, partitions
-/// reorganized), and otherwise makes as it is. A file that holds its changes under `lock tables`
+/// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
+/// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
+/// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
+/// which reads no row of an InnoDB table, and may rebuild the indexes of another engine's (MyISAM's
+/// `enable keys`) from every row while it blocks reads and writes: MySQL answers a MyISAM table's
+/// rename alike, which is said to block too. A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
-/// The file then runs as written.
+/// The file then runs as written. A try is refused by MySQL's number for a change it can't make with
+/// that algorithm or lock (`MYSQL_ONLINE_REFUSED`); one that fails for another reason, its own or the
+/// copy's, says nothing of how the statement runs.
 async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error> {
     let statements = crate::sql::split_statements(&m.sql, Dialect::Mysql);
     let there = mysql_tables(db).await?;
@@ -945,7 +952,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
             // Where no copy can be made to try it on, it is taken to block.
             let refused = match db.exec(&format!("create table {copy} like `{}`", table.replace('`', "``"))).await {
                 Ok(()) => {
-                    let refused = matches!(db.script(&tried).await, Err(e) if e.0.contains("ALGORITHM=INSTANT is not supported"));
+                    let refused = matches!(db.script(&tried).await, Err(e) if online_refused(&e));
                     db.exec(&format!("drop table {copy}")).await?;
                     refused
                 }
@@ -962,31 +969,50 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
         [one] if crate::sql::alters_table(one) => with_option(&one.text, None, "lock=none"),
         _ => None,
     };
-    let Some((table, tried)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
+    let Some((table, _)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
         run(db, m).await?;
         return Ok(vec![]);
     };
     let written = &statements[0].text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
-    // the author's, said as it is; `lock=default` is tried as `lock=none` in its place.
-    let tried = match named_lock(written) {
+    // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
+    // tried with each lock in its place.
+    let named = named_lock(written);
+    match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
             run(db, m).await?;
             return Ok(vec![Hazard { what: mysql_hazard(written, &table, lock == "EXCLUSIVE"), table }]);
         }
-        Some((lock, start, end)) if lock == "DEFAULT" => format!("{}none{}", &written[..start], &written[end..]),
-        Some(_) => written.clone(),
-        None => tried,
+        Some((lock, ..)) if lock != "DEFAULT" => return run(db, m).await.map(|()| vec![]),
+        _ => {}
+    }
+    let with_lock = |lock: &str| match &named {
+        Some((_, start, end)) => format!("{}{lock}{}", &written[..*start], &written[*end..]),
+        None => with_option(written, None, &format!("lock={lock}")).map_or_else(|| written.clone(), |(_, tried)| tried),
     };
-    match db.script(&tried).await {
-        Ok(()) => Ok(vec![]),
-        Err(e) if e.0.contains("LOCK=NONE is not supported") => {
-            run(db, m).await?;
-            Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }])
-        }
+    match db.script(&with_lock("none")).await {
+        Ok(()) => return Ok(vec![]),
+        Err(e) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
+        Err(_) => return run(db, m).await.map(|()| vec![]),
+    }
+    match db.script(&with_lock("shared")).await {
+        Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }]),
+        Err(e) if online_refused(&e) => {
+            // The table as the server resolves the name, by its own rules for a name's case; the name
+            // as hex, which every `sql_mode` reads alike, compared by the column's own collation.
+            let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
+            let engine = db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?.first().map(|r| r.text("e").to_string());
+            run(db, m).await?;
+            Ok(if engine.is_some_and(|e| e.eq_ignore_ascii_case("InnoDB")) { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] })
+        }
         Err(_) => run(db, m).await.map(|()| vec![]),
     }
+}
+
+/// Whether MySQL refused an `alter table` for the algorithm or the lock it names.
+fn online_refused(e: &Error) -> bool {
+    e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_ONLINE_REFUSED.iter().any(|&(refused, _)| refused == n))
 }
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.

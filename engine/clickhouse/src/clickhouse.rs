@@ -53,7 +53,7 @@
 
 use crate::api::{Analysis, Column, Diagnostic, Param, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::tree::{Flow, Operands, Pick};
+use crate::tree::{Flow, Item, Operands, Pick};
 use crate::types::{self, Arg, Named};
 use reylo_engine_core::analysis::{self, ResultTarget};
 use reylo_engine_core::api::DbError;
@@ -72,11 +72,15 @@ pub const ROW_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE na
 /// one that has a CAST keep its value's nullability, whatever type it names.
 const INFERS: &str = "cast_string_to_dynamic_use_inference";
 const KEEPS_NULLABLE: &str = "cast_keep_nullable";
+/// The two, as a statement's SETTINGS are read for them.
+const SETTINGS_READ: [&str; 2] = [INFERS, KEEPS_NULLABLE];
 /// Asks what the session has the two set to.
 const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable')";
 
 const DESCRIBE: &str = "DESCRIBE (\n";
 const TREE: &str = "EXPLAIN QUERY TREE\n";
+/// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
+const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
 const AST: &str = "EXPLAIN AST\n";
 /// Asks the type the server reads a name as; the name, quoted, and `))` follow.
@@ -223,7 +227,12 @@ fn word_before(sql: &str, end: usize) -> (String, usize) {
     (sql[start..end].to_ascii_lowercase(), start)
 }
 
-/// Where the placeholder `p` stands.
+/// Where the placeholder `p` stands, as the words before it say. This is read off the text, not a
+/// tree: it decides how the first question is written, before the server has said anything, and
+/// the one answer that places a parameter without reading it, the tree of a statement as parsed,
+/// is of a SELECT alone. A place it misses, as `FETCH FIRST {n:UInt8} ROWS` is, is found by
+/// asking ([`Position::Constant`]); one it takes for an `IN`, as `position(s IN {p:String})`,
+/// only writes a constant where a column would do.
 fn position(sql: &str, lexed: &Lexed, p: &Placeholder) -> Position {
     let b = sql.as_bytes();
     let before = code_before(sql, lexed, p.start);
@@ -288,25 +297,27 @@ const FRACTIONS: [&str; 9] = ["0.5", "0.25", "0.75", "1", "0", "2", "10", "100",
 /// The constants a parameter of `ty` is written as where the server reads one: each as the
 /// expression that stands in its place, and as a message shows it. The first two differ for every
 /// type that has two values, so that a type or a name that changes with the value shows; a type
-/// whose values are not written here has its default alone, which no describe can vary.
-fn constants(ty: &Named) -> Vec<(String, String)> {
-    let name = types::quoted(&ty.to_string());
+/// whose values are not written here has its default alone, which no describe can vary. The
+/// outermost type's name carries `mark`, which tells the stand-in from the statement's own
+/// conversions in the server's tree ([`crate::tree::mark`]).
+fn constants(ty: &Named, mark: &str) -> Vec<(String, String)> {
+    let name = types::quoted(&format!("{ty}{mark}"));
     let cast = |value: &str| format!("CAST({value}, {name})");
     let of = |values: &[&str]| values.iter().map(|v| (cast(v), v.to_string())).collect::<Vec<_>>();
     let texts = |values: &[&str]| values.iter().map(|v| (cast(&types::quoted(v)), types::quoted(v))).collect::<Vec<_>>();
     let mut out = match (ty.name.as_str(), ty.args.as_slice()) {
         // A value, NULL, and its other values.
         ("Nullable", [Arg::Type(inner)]) => {
-            let inner = constants(inner);
+            let inner = constants(inner, "");
             let mut out = vec![(cast(&inner[0].0), inner[0].1.clone()), (cast("NULL"), "NULL".to_string())];
             out.extend(inner[1..].iter().map(|(sql, shown)| (cast(sql), shown.clone())));
             out
         }
-        ("LowCardinality", [Arg::Type(inner)]) => constants(inner).into_iter().map(|(sql, shown)| (cast(&sql), shown)).collect(),
+        ("LowCardinality", [Arg::Type(inner)]) => constants(inner, "").into_iter().map(|(sql, shown)| (cast(&sql), shown)).collect(),
         // One element, none, two, the two the other way, three, and those the other way: two of
         // each length a statement may ask for.
         ("Array", [Arg::Type(inner)]) => {
-            let inner = constants(inner);
+            let inner = constants(inner, "");
             let at = |i: usize| &inner[i.min(inner.len() - 1)];
             let listed = |indexes: &[usize]| {
                 let sql: Vec<&str> = indexes.iter().map(|&i| at(i).0.as_str()).collect();
@@ -318,7 +329,7 @@ fn constants(ty: &Named) -> Vec<(String, String)> {
         // Each element's first value, then each one's second, and third.
         ("Tuple", args) if !args.is_empty() && args.iter().all(|a| matches!(a, Arg::Type(_) | Arg::Member(..))) => {
             let elements: Vec<Vec<(String, String)>> = args.iter().map(|a| match a {
-                Arg::Type(t) | Arg::Member(_, t) => constants(t),
+                Arg::Type(t) | Arg::Member(_, t) => constants(t, ""),
                 _ => Vec::new(),
             }).collect();
             (0..3)
@@ -331,7 +342,7 @@ fn constants(ty: &Named) -> Vec<(String, String)> {
         }
         // One pair, none, and another pair.
         ("Map", [Arg::Type(key), Arg::Type(value)]) => {
-            let (keys, values) = (constants(key), constants(value));
+            let (keys, values) = (constants(key, ""), constants(value, ""));
             let pair = |j: usize| (&keys[j.min(keys.len() - 1)], &values[j.min(values.len() - 1)]);
             let one = |j: usize| (cast(&format!("map({}, {})", pair(j).0 .0, pair(j).1 .0)), format!("{{{}: {}}}", pair(j).0 .1, pair(j).1 .1));
             vec![one(0), (cast("map()"), "{}".to_string()), one(1)]
@@ -363,7 +374,9 @@ fn constants(ty: &Named) -> Vec<(String, String)> {
 }
 
 /// The statement's parameters as the analysis reads them: each placeholder's type, where it
-/// stands, and the constants that stand for it.
+/// stands, and the constants that stand for it. Every stand-in of the placeholder at `k` has the
+/// comment that numbers it after its type's name ([`crate::tree::mark`]), which the server reads
+/// past and its tree writes as it is.
 struct Parameters {
     types: Vec<Named>,
     positions: Vec<Position>,
@@ -372,14 +385,19 @@ struct Parameters {
 
 impl Parameters {
     fn of(types: Vec<Named>, positions: Vec<Position>) -> Parameters {
-        let constants = types.iter().map(constants).collect();
+        let constants = types.iter().enumerate().map(|(k, ty)| constants(ty, &crate::tree::mark(k))).collect();
         Parameters { types, positions, constants }
     }
 
     /// The placeholder at `k` as a column: a value of its type that is no constant, which the
     /// server neither reads nor computes with.
     fn column(&self, k: usize) -> String {
-        format!("materialize(defaultValueOfTypeName({}))", types::quoted(&self.types[k].to_string()))
+        format!("materialize(defaultValueOfTypeName({}))", types::quoted(&format!("{}{}", self.types[k], crate::tree::mark(k))))
+    }
+
+    /// Each placeholder's type by its number, as the server's tree is read with.
+    fn named(&self) -> Vec<String> {
+        self.types.iter().map(ToString::to_string).collect()
     }
 
     /// The placeholder's constant numbered `j`, or its last where it has fewer: the expression,
@@ -569,89 +587,64 @@ fn name_length(text: &str) -> Option<usize> {
     }
 }
 
-/// Whether an item of a select list is a `*`: alone, a table's (`u.*`), with its modifiers
-/// (`* EXCEPT (a)`), a `COLUMNS('…')` matcher, or a tuple spread by `untuple`. Each stands for
-/// any number of columns. A table's is read from the item's start, name by name, so that a `.*`
-/// in a string the item holds is none.
-fn is_star(item: &str) -> bool {
-    let item = item.trim();
-    let opens = |call: &str| item.get(..call.len()).is_some_and(|head| head.eq_ignore_ascii_case(call));
-    if item.starts_with('*') || opens("columns(") || opens("untuple(") {
-        return true;
-    }
-    let mut rest = item;
-    while let Some(length) = name_length(rest) {
-        rest = &rest[length..];
-        if let Some(after) = rest.strip_prefix(".*") {
-            return after.is_empty() || after.starts_with(char::is_whitespace);
+/// How many `SETTINGS` clauses the server's parse of a SELECT (`EXPLAIN AST`, a node a line, a
+/// space a level) has of its own query, or of the queries of its set operation: each is a node of
+/// its own, `Set`, under a query no subquery's or expression's node holds.
+fn set_clauses(rows: &[Vec<Value>]) -> usize {
+    let lines = node_lines(rows);
+    let depth = |i: usize| lines[i].len() - lines[i].trim_start_matches(' ').len();
+    let parent = |i: usize| (0..i).rev().find(|&j| depth(j) + 1 == depth(i));
+    let kind = |i: usize| lines[i].trim_start().split(' ').next().unwrap_or_default();
+    let top = |i: usize| {
+        let mut at = parent(i);
+        while let Some(j) = at {
+            if !matches!(kind(j), "SelectWithUnionQuery" | "ExpressionList" | "SelectQuery") {
+                return false;
+            }
+            at = parent(j);
         }
-        match rest.strip_prefix('.') {
-            Some(after) => rest = after,
-            None => break,
-        }
-    }
-    false
+        true
+    };
+    (0..lines.len()).filter(|&i| lines[i].trim() == "Set" && top(i)).count()
 }
 
-/// Whether an item's own text says its column's name: a column read as it is, by its name behind
-/// any table's or tuple's (`u.name`, `spot.x`, `` `odd name` ``), or an alias after `AS`.
-fn names_itself(item: &str) -> bool {
-    let item = item.trim();
-    // Names joined by dots, and nothing else.
-    let mut rest = item;
-    let column = loop {
-        let Some(length) = name_length(rest) else { break false };
-        rest = &rest[length..];
-        match rest.strip_prefix('.') {
-            Some(after) => rest = after,
-            None => break rest.is_empty(),
-        }
-    };
-    // `… AS name`: the item's last name, after the word.
-    let alias = || {
-        let bytes = item.as_bytes();
-        let start = match *bytes.last()? {
-            // A name in typographic quotes, as the lexer's span that ends the item: a `“` in an earlier
-            // string or comment opens none.
-            _ if item.ends_with('”') => lex::lex(item, Dialect::Clickhouse).ok()?.opaque.last().filter(|&&(_, end)| end == item.len())?.0,
-            quote @ (b'`' | b'"') => (0..bytes.len() - 1).rev().find(|&i| bytes[i] == quote && (i == 0 || bytes[i - 1] != b'\\'))?,
-            _ => bytes.iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80)).map_or(0, |i| i + 1),
-        };
-        (name_length(&item[start..]) == Some(item.len() - start)).then_some(())?;
-        let before = item[..start].trim_end();
-        let word = before.len().checked_sub(2).and_then(|at| before.get(at..))?;
-        (word.eq_ignore_ascii_case("as") && before[..before.len() - 2].ends_with(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '\'' | '`' | '"' | '’' | '”'))).then_some(())
-    };
-    column || alias().is_some()
+/// Why a statement whose tree shows fewer `SETTINGS` clauses than its parse has is refused.
+const HIDDEN: &str = "The server's description of this statement leaves out a SETTINGS clause it holds, as it does where one sets limit or offset, so Reylo cannot read what the clause changes: write LIMIT and OFFSET in the statement instead.";
+
+/// The lines of a tree the server answers with, a row a line.
+fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
+    rows.iter().filter_map(|row| row.first().and_then(as_str)).flat_map(str::lines).collect()
 }
 
-/// The statement's select list, as far as its text and its columns' names say which of its items
-/// name their column. An item is named where the server's name for its column reads as one, as an
-/// alias and a column's own do, or where its text says the name, as a quoted alias and a member
-/// read by its path do (`items.sku`); else the server made the name up from the expression. Where
-/// the text's items cannot be the columns', each column is judged by its name alone.
-fn targets(sql: &str, columns: &[Column]) -> Vec<ResultTarget> {
+/// The statement's select list, as far as the server's parse of it and its columns' names say
+/// which of its items name their column ([`crate::tree::items`]). An item is named where the
+/// server's name for its column reads as one, as an alias and a column's own do, or where the
+/// parse gives it an alias, quoted or not and with `AS` or without, or reads it as a column, a
+/// member by its path among them (`items.sku`); else the server made the name up from the
+/// expression. Where the parse's items cannot be the columns', each column is judged by its name
+/// alone. The statement's text only places a diagnostic, where its items are the parse's.
+fn targets(sql: &str, columns: &[Column], items: Option<Vec<Item>>) -> Vec<ResultTarget> {
     let by_name = || columns.iter().map(|c| if is_identifier(&c.name) { ResultTarget::Named } else { ResultTarget::Unnamed(None) }).collect::<Vec<_>>();
-    let Some(items) = analysis::result_items(sql, Dialect::Clickhouse) else { return by_name() };
-    let texts: Vec<&str> = items.iter().map(|&(start, length)| &sql[start..start + length]).collect();
-    let stars = texts.iter().filter(|text| is_star(text)).count();
-    if (stars == 0 && texts.len() != columns.len()) || texts.len() - stars > columns.len() {
+    let Some(items) = items else { return by_name() };
+    let spans = analysis::result_items(sql, Dialect::Clickhouse).filter(|spans| spans.len() == items.len());
+    let stars = items.iter().filter(|item| **item == Item::Star).count();
+    if (stars == 0 && items.len() != columns.len()) || items.len() - stars > columns.len() {
         return by_name();
     }
-    let first = texts.iter().position(|text| is_star(text)).unwrap_or(texts.len());
-    let last = texts.iter().rposition(|text| is_star(text)).unwrap_or(0);
-    texts
+    let first = items.iter().position(|item| *item == Item::Star).unwrap_or(items.len());
+    let last = items.iter().rposition(|item| *item == Item::Star).unwrap_or(0);
+    items
         .iter()
         .enumerate()
-        .map(|(k, text)| {
-            if is_star(text) {
+        .map(|(k, item)| {
+            if *item == Item::Star {
                 return ResultTarget::Star;
             }
             // The item's column: counted from the left before the first `*`, from the right after
             // the last, and unknown between two.
-            let column = if k < first { columns.get(k) } else if k > last { columns.get(columns.len() - (texts.len() - k)) } else { None };
+            let column = if k < first { columns.get(k) } else if k > last { columns.get(columns.len() - (items.len() - k)) } else { None };
             match column {
-                Some(column) if !is_identifier(&column.name) && !names_itself(text) => ResultTarget::Unnamed(Some(items[k])),
+                Some(column) if !is_identifier(&column.name) && *item == Item::Unnamed => ResultTarget::Unnamed(spans.as_ref().map(|spans| spans[k])),
                 _ => ResultTarget::Named,
             }
         })
@@ -723,8 +716,9 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let in_text = |i: usize| lexed.opaque.iter().any(|&(start, end)| start <= i && i < end) || lexed.placeholders.iter().any(|p| p.start <= i && i < p.end);
     let body = &sql[..sql.bytes().enumerate().find(|&(i, c)| c == b';' && !in_text(i)).map_or(sql.len(), |(i, _)| i)];
     // A format the statement's own SETTINGS names outranks the one a result is asked for in, the
-    // server's answers to the questions below included, so it is read off the text.
-    // A column or an alias may have the setting's name: the setting is the one a SETTINGS clause gives a value.
+    // server's answers to the questions below included, its tree's among them, so it is read off
+    // the text. A column or an alias may have the setting's name: the setting is the one a
+    // SETTINGS clause gives a value.
     let all = words(body, &lexed);
     let set = |at: usize, word: &str| word == "default_format" && body.as_bytes().get(code_after(body, &lexed, at + word.len())) == Some(&b'=');
     if let Some((start, word)) = all.iter().skip_while(|(_, word)| word != "settings").find(|(at, word)| set(*at, word)) {
@@ -769,9 +763,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // settings, and the statement as it runs, each parameter a constant, with two values of each.
     let described = describe(&parameters, &parameters.columns(&first));
     let tree = host.query(&format!("{TREE}{}", asked.sql), Vec::new(), Scope::Statement);
+    let parsed = host.query(&format!("{PARSED}{}", asked.sql), Vec::new(), Scope::Statement);
+    let ast = host.query(&format!("{AST}{}", asked.sql), Vec::new(), Scope::Statement);
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
-    let (described, tree, settings) = (described?, tree?, settings?);
+    let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
     let (rows, tree, varying) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
@@ -833,8 +829,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // How many rows: what the tree proves, where the session's settings leave an aggregate its row.
     // A limit a parameter gives is the caller's: the tree shows it folded from the value it was
     // read with, which is no number the statement fixes.
-    let lines: Vec<&str> = tree.as_ref().map(|rows| rows.iter().filter_map(|row| row.first().and_then(as_str)).flat_map(str::lines).collect()).unwrap_or_default();
-    // What a result in rows cannot carry, or a setting of the statement's own would write otherwise.
+    let lines: Vec<&str> = tree.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
+    // What a result in rows cannot carry, or a setting of the statement's own would write otherwise,
+    // where the tree shows each SETTINGS clause the statement has.
+    if ast.as_ref().is_ok_and(|ast| crate::tree::clauses(&lines).is_some_and(|shown| shown < set_clauses(ast))) {
+        return refuse(vec![whole(sql, HIDDEN, 10, None)]);
+    }
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
@@ -861,7 +861,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.cardinality_reason = reason.map(String::from);
     typed.read_only = true;
     // ClickHouse names a column with no alias by its expression's text, which is no name to rely on.
-    let targets = targets(sql, &typed.columns);
+    let items = parsed.as_ref().ok().and_then(|rows| crate::tree::items(&node_lines(rows)));
+    let targets = targets(sql, &typed.columns, items);
     analysis::names(sql, Dialect::Clickhouse, &mut typed, Some(&targets), &|_| None);
     // A name ClickHouse makes of an expression holds each constant in it, a parameter's value too,
     // so it changes from run to run: the one column of a statement that returns a value goes by
@@ -1255,6 +1256,10 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         return refuse(vec![Diagnostic { message: "This name holds a control character or an escape, and the server's description of the statement writes a name as it is, a line break included, so Reylo cannot read what the statement writes. Write the name without it.".into(), start, length: end - start, code: 10, server_code: None }]);
     }
     let ask = |text: String| host.query(&text, Vec::new(), Scope::Statement);
+    // The server's parse of the statement, which names the table it writes, the columns an
+    // INSERT lists and the column each assignment of an UPDATE names: the text says where each
+    // stands, and the parse what each is.
+    let parsed = ask(format!("{AST}{}", asked.sql));
     let most = parameters.constants.iter().map(Vec::len).max().unwrap_or(1);
     let first = parameters.joint(0);
     let columns = parameters.columns(&first);
@@ -1289,9 +1294,8 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     }
     // and the values an UPDATE assigns, each as it is.
     let assigned = if insert || lexed.placeholders.is_empty() { None } else { as_select(body, lexed, &code, false).filter(|(_, assignments)| !assignments.is_empty()) };
-    let updated_table = if assigned.is_some() { updated(body, lexed, &code) } else { None };
     // An `UPDATE … SET`, which ClickHouse reads otherwise than an `ALTER TABLE … UPDATE`.
-    let lightweight = words(body, lexed).first().is_some_and(|(_, word)| word == "update");
+    let lightweight = typed.kind == Some(StatementKind::Update);
     // The SETTINGS clause that ends it: the last such word outside every parenthesis that a
     // setting's name and its `=` follow, which a column named as the clause is does not have.
     let update_settings = top_words(body, lexed, &code).into_iter().rev().map(|(at, word)| (at, word)).find(|(at, word)| {
@@ -1299,6 +1303,41 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
     });
     let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
+    // Whether the text reads as the SELECT it is checked as.
+    let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
+    // Asked with the rest, where which rows are asked does not wait on the table's columns.
+    let early = values.is_none().then(|| (asked_as(&columns, &[], false), asked_as(&first, &[], false)));
+    // The session's settings that change what a conversion gives: asked where one may bear on a value.
+    let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
+    let parsed = match parsed? {
+        Ok(rows) => rows,
+        Err(e) => return refuse(vec![server_error(sql, lexed, parameters, asked, AST, &e)]),
+    };
+    let target = target(&node_lines(&parsed));
+    // What the text and the parse say of the statement agree, or what the text says stands
+    // nowhere the parse says: an INSERT's list of columns and the settings it names before its
+    // rows, and an UPDATE's assignments, its kind and its settings.
+    let agrees = target.as_ref().is_some_and(|target| match (&written, &assigned) {
+        (Some(w), _) => w.listed == !matches!(target.listed, Listed::Table) && w.function == target.table.is_none() && (w.settings.is_none() || target.settings) && (w.rows.is_none() || target.settings == w.settings.is_some()),
+        (None, Some((_, assignments))) => target.assigned.len() == assignments.len() && target.lightweight == lightweight && (!lightweight || target.settings == update_settings.is_some()),
+        (None, None) => true,
+    });
+    let target = target.filter(|_| agrees);
+    let updated_table = target.as_ref().filter(|_| assigned.is_some()).and_then(|target| target.table.clone());
+    // The parameters a stretch of the statement's text holds.
+    let inside = |start: usize, end: usize| -> Vec<usize> { (0..lexed.placeholders.len()).filter(|&k| start <= lexed.placeholders[k].start && lexed.placeholders[k].end <= end).collect() };
+    // The placeholders the SELECT a write is checked as holds, each of whose stand-ins its tree shows.
+    let held_by_select: Vec<usize> = if let Some(start) = select_from {
+        inside(start, body.len())
+    } else if !computed.is_empty() {
+        computed.iter().flat_map(|&(_, start, end)| inside(start, end)).collect()
+    } else {
+        match (&assigned, lightweight) {
+            (Some((_, assignments)), true) => assignments.iter().flat_map(|&(_, equals, cut)| inside(equals + 1, cut)).collect(),
+            (Some(_), false) => (0..lexed.placeholders.len()).collect(),
+            (None, _) => Vec::new(),
+        }
+    };
     let flowing = |choice: &Choice| -> Option<String> {
         let text = parameters.text(body, lexed, choice);
         // The settings an INSERT names before its rows are the rows' too: a setting may change a value's type.
@@ -1331,26 +1370,15 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     };
     // What the server is asked of that SELECT: its columns' types, and its tree, which says the
     // columns that depend on a parameter, and on which.
-    let flow = |choice: &Choice| -> Option<(Lazy<Described>, Lazy<Described>)> {
+    let flow = |choice: &Choice| -> Option<(Lazy<Described>, Lazy<Described>, Lazy<Described>)> {
         let select = flowing(choice)?;
-        Some((own_columns(ask(format!("{DESCRIBE}{select}\n)"))), ask(format!("{TREE}{select}"))))
+        Some((own_columns(ask(format!("{DESCRIBE}{select}\n)"))), ask(format!("{TREE}{select}")), ask(format!("{AST}{select}"))))
     };
     let flowed = flow(&columns);
-    // The session's settings that change what a conversion gives: asked where one may bear on a value.
-    let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
-    let parsed = ask(format!("{AST}{}", asked.sql));
-    // The table's columns: of an INSERT … VALUES, whose rows VALUES reads by them, and of any
-    // write that may give a column a value that depends on a parameter.
-    let table = written.as_ref().and_then(|w| w.table.as_ref()).filter(|_| values.is_some() || select_from.is_some()).or(updated_table.as_ref());
-    let table = table.map(|table| own_columns(ask(format!("DESCRIBE TABLE {table}"))));
-    // Whether the text reads as the SELECT it is checked as.
-    let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
-    // Asked with the rest, where which rows are asked does not wait on the table's columns.
-    let early = values.is_none().then(|| (asked_as(&columns, &[], false), asked_as(&first, &[], false)));
-    let parsed = match parsed? {
-        Ok(rows) => rows,
-        Err(e) => return refuse(vec![server_error(sql, lexed, parameters, asked, AST, &e)]),
-    };
+    // The table's columns, as the parse names the table: of an INSERT … VALUES, whose rows VALUES
+    // reads by them, and of any write that may give a column a value that depends on a parameter.
+    let into_table = target.as_ref().filter(|_| insert && (values.is_some() || select_from.is_some())).and_then(|target| target.table.clone());
+    let table = into_table.or(updated_table.clone()).map(|table| own_columns(ask(format!("DESCRIBE TABLE {table}"))));
     // An ALTER's commands, as the server's parse names them: one that changes no rows changes the
     // table, or a part of it on disk, which is no statement of an application's data.
     if typed.kind == Some(StatementKind::Other) {
@@ -1368,7 +1396,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     }
     if !insert {
         let unread = |why: String| refuse(vec![whole(sql, format!("Reylo checks a DELETE or an UPDATE as the SELECT of the rows it changes and the values it writes, and it cannot read this one as that SELECT{why}, so nothing would check it. Write it as DELETE FROM t WHERE …, UPDATE t SET … WHERE … or ALTER TABLE t UPDATE … WHERE …."), 10, None)]);
-        match reads {
+        match reads.filter(|_| target.is_some()) {
             None => return unread(String::new()),
             Some(answer) => {
                 if let Err(e) = answer? {
@@ -1377,8 +1405,9 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             }
         }
     }
-    // An INSERT whose rows the text does not show holds parameters nothing would hold to their columns.
-    if insert && written.is_none() && !lexed.placeholders.is_empty() {
+    // An INSERT whose rows the text does not show, or whose parse says otherwise than its text,
+    // holds parameters nothing would hold to their columns.
+    if insert && (written.is_none() || target.is_none()) && !lexed.placeholders.is_empty() {
         return refuse(vec![whole(sql, "Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT.", 10, None)]);
     }
     let described_table: Option<Described> = match table {
@@ -1389,12 +1418,12 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let unknown_table = matches!(described_table, Some(Err(_)));
     let of_table: Option<Rows> = described_table.and_then(Result::ok);
     // A table function's rows go where no description says the columns.
-    let function = written.as_ref().is_some_and(|w| w.table.is_none());
+    let function = written.as_ref().is_some_and(|w| w.function);
     let text = |row: &Vec<Value>, i: usize| row.get(i).and_then(as_str).unwrap_or_default().to_string();
     let named = |name: &String| of_table.as_ref()?.iter().find(|row| text(row, 0) == *name).map(|row| (text(row, 0), text(row, 1)));
     // The columns an INSERT writes, in the order of its values, each by its name and its type:
     // none where the text and the table's description do not say them.
-    let into: Option<Vec<(String, String)>> = written.as_ref().and_then(|w| match &w.listed {
+    let into: Option<Vec<(String, String)>> = target.as_ref().filter(|_| written.is_some()).and_then(|target| match &target.listed {
         Listed::Names(names) => names.iter().map(|name| named(name)).collect(),
         // With no list, every column but the ones the table computes itself, in its order: a
         // description without each column's kind, as a session's describe_compact_output gives, says no order.
@@ -1422,8 +1451,11 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // one's type, the parameters it depends on and the values it chooses between, and, of a
     // `whole` answer, whether it is a conversion to a type the statement names. None where the
     // server refuses the SELECT, or answers with what the engine does not read.
-    type Flows = (Vec<Told>, Option<Vec<bool>>);
-    let read = |choice: &Choice, described: &Described, tree: &Described, whole: bool| -> Option<Flows> {
+    // The third, what its SETTINGS set the two settings to, as its tree says: none where the
+    // tree shows fewer of its clauses than its parse has.
+    type Flows = (Vec<Told>, Option<Vec<bool>>, Option<[Option<bool>; 2]>);
+    let placeholder_types = parameters.named();
+    let read = |described: &Described, tree: &Described, ast: &Described, whole: bool| -> Option<Flows> {
         let rows = described.as_ref().ok()?;
         // A column's name with a line break in it parts a line of the tree.
         if rows.iter().any(|row| text(row, 0).chars().any(char::is_control)) {
@@ -1436,10 +1468,8 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             Err(_) if !computed.is_empty() && !whole => None,
             Err(_) => return None,
         };
-        // A parameter written as a constant is a conversion to its type, as the tree names it.
-        let constants: Vec<String> = (0..choice.len()).filter(|&k| choice[k].is_some()).map(|k| parameters.types[k].to_string()).collect();
-        let constant = |ty: &str| types::parse(ty).is_none_or(|ty| constants.contains(&ty.to_string()));
-        let told = lines.as_ref().and_then(|lines| crate::tree::flows(lines, &constant));
+        // Each stand-in is told by the comment that numbers its placeholder.
+        let told = lines.as_ref().and_then(|lines| crate::tree::flows(lines, &placeholder_types, &held_by_select));
         let flows: Vec<Flow> = if computed.is_empty() {
             told?
         } else {
@@ -1456,30 +1486,27 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             (false, _) => None,
         };
         let chosen = lines.as_ref().map(|lines| crate::tree::choices(lines)).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
-        let computed_from = lines.as_ref().map(|lines| crate::tree::operands(lines, &constant)).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
-        (flows.len() == rows.len()).then(|| (rows.iter().zip(flows).zip(chosen).zip(computed_from).map(|(((row, flow), choices), operands)| Told { ty: text(row, 1), flow, operands, choices }).collect(), converted))
+        let computed_from = lines.as_ref().map(|lines| crate::tree::operands(lines, &placeholder_types)).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
+        // What its SETTINGS set the settings that change what a conversion gives to, where its tree says.
+        let hidden = lines.as_ref().zip(ast.as_ref().ok()).is_some_and(|(lines, ast)| crate::tree::clauses(lines).is_some_and(|shown| shown < set_clauses(ast)));
+        let set = (!hidden).then(|| SETTINGS_READ.map(|name| lines.as_ref().and_then(|lines| crate::tree::setting(lines, name))));
+        (flows.len() == rows.len()).then(|| (rows.iter().zip(flows).zip(chosen).zip(computed_from).map(|(((row, flow), choices), operands)| Told { ty: text(row, 1), flow, operands, choices }).collect(), converted, set))
     };
     // Why the server's answer says nothing, where it does not.
     let mut untyped: Option<Option<DbError>> = None;
     let mut answers: Vec<Flows> = Vec::new();
-    if let Some((described, tree)) = flowed {
-        let (described, tree) = (described?, tree?);
-        match read(&columns, &described, &tree, false) {
+    if let Some((described, tree, ast)) = flowed {
+        let (described, tree, ast) = (described?, tree?, ast?);
+        match read(&described, &tree, &ast, false) {
             Some(found) => answers.push(found),
             None => {
                 // The server takes a parameter as a constant alone: the SELECT is asked with each
                 // constant tried, of every parameter at once, and each answer is held.
-                let asks: Vec<(Choice, Option<(Lazy<Described>, Lazy<Described>)>)> = (0..most)
-                    .map(|j| {
-                        let choice = parameters.joint(j);
-                        let asked = flow(&choice);
-                        (choice, asked)
-                    })
-                    .collect();
-                for (choice, asked) in asks {
-                    let Some((described, tree)) = asked else { continue };
-                    let (described, tree) = (described?, tree?);
-                    if let Some(answer) = read(&choice, &described, &tree, true).filter(|answer| !answers.contains(answer)) {
+                let asks: Vec<Option<(Lazy<Described>, Lazy<Described>, Lazy<Described>)>> = (0..most).map(|j| flow(&parameters.joint(j))).collect();
+                for asked in asks {
+                    let Some((described, tree, ast)) = asked else { continue };
+                    let (described, tree, ast) = (described?, tree?, ast?);
+                    if let Some(answer) = read(&described, &tree, &ast, true).filter(|answer| !answers.contains(answer)) {
                         answers.push(answer);
                     }
                 }
@@ -1503,8 +1530,6 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     for &(place, k) in written.iter().flat_map(|w| &w.written) {
         held.extend(column_at(place).map(|column| Held { column, ty: Some(parameters.types[k].clone()), alone: Some(k), at: Spot::Parameter(k), fixed: true, converted: false, on: None, operands: None, choices: None }));
     }
-    // The parameters a stretch of the statement's text holds.
-    let inside = |start: usize, end: usize| -> Vec<usize> { (0..lexed.placeholders.len()).filter(|&k| start <= lexed.placeholders[k].start && lexed.placeholders[k].end <= end).collect() };
     // Where a value's refusal points: at its one parameter, or at the value.
     let spot = |start: usize, end: usize| {
         match inside(start, end)[..] {
@@ -1512,7 +1537,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             _ => Spot::Value(code_after(body, lexed, start), text_end(body, lexed, &code, start, end)),
         }
     };
-    for (flows, converted) in &answers {
+    for (flows, converted, _) in &answers {
         let fixed = |i: usize| converted.as_ref().is_none_or(|converted| converted[i]);
         let by_conversion = converted.is_some();
         // `written` is the stretch of the text that is the value, where the text says it: each
@@ -1553,10 +1578,10 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             if flows.len() != assignments.len() {
                 untyped = Some(None);
             }
-            for (i, (&(start, equals, cut), told)) in assignments.iter().zip(flows).enumerate() {
+            for (i, (&(_, equals, cut), told)) in assignments.iter().zip(flows).enumerate() {
                 if told.flow.depends() {
-                    // The column is the table's own, by the name the assignment gives it.
-                    let column = column_name(plain(body, lexed, start, equals).trim()).and_then(|name| named(&name));
+                    // The column is the table's own, by the name the parse says the assignment gives it.
+                    let column = target.as_ref().and_then(|target| target.assigned.get(i)).and_then(named);
                     held.push(value(column, told, alone(body, lexed, equals + 1, cut), spot(equals + 1, cut), i, Some((equals + 1, cut))));
                 }
             }
@@ -1569,20 +1594,26 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let infers = held.iter().any(|value| matches!((typed_column(&value.column), &value.ty), (Some((_, column)), Some(ty)) if text_to_dynamic(ty, &column)));
     // And a conversion names its value's type where a CAST keeps no nullability of its own.
     let converts = held.iter().any(|value| value.converted);
-    // A setting is on where the statement names it, quoted or not, whatever it sets it to, or
-    // where the session has it so: one the engine cannot ask may have.
+    // A setting is on where the session has it so, or where a SETTINGS clause of the statement
+    // turns it on, as the tree of each SELECT the statement is checked as says: one the engine
+    // cannot ask, or a tree it does not read, may have. A clause that turns it off is none the
+    // tree tells from a text another setting is given, so it leaves the session's.
     let session: Option<Described> = match conversions.filter(|_| infers || converts) {
         Some(answer) => Some(answer?),
         None => None,
     };
-    let on = |setting: &str| {
-        body.contains(setting)
-            || session.as_ref().is_some_and(|answer| match answer {
-                Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
-                Err(_) => true,
-            })
+    if (infers || converts) && answers.iter().any(|(_, _, set)| set.is_none()) {
+        return refuse(vec![whole(sql, HIDDEN, 10, None)]);
+    }
+    let on = |at: usize| {
+        let setting = SETTINGS_READ[at];
+        let by_session = session.as_ref().is_some_and(|answer| match answer {
+            Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
+            Err(_) => true,
+        });
+        by_session || answers.is_empty() || answers.iter().any(|(_, _, set)| set.as_ref().is_none_or(|set| set[at].unwrap_or(true)))
     };
-    let (inferred, keeps_nullable) = (infers && on(INFERS), converts && on(KEEPS_NULLABLE));
+    let (inferred, keeps_nullable) = (infers && on(0), converts && on(1));
     // A value of a type the column does not keep that stands all the same, where it is of the
     // type `ty`: a number of the column's kind that arithmetic alone computes, from operands and
     // parameters whose types the column each keeps; and a text that is one of an enum's labels
@@ -1702,7 +1733,7 @@ fn nulls(insert: bool) -> &'static str {
     }
 }
 /// What it does with a text written to a Dynamic where its setting says to infer a type.
-const INFERS_TEXT: &str = "ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is for this statement, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off, or give the value a type that is no text.";
+const INFERS_TEXT: &str = "ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is in the type check's session or in the statement's SETTINGS, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off there, or give the value a type that is no text.";
 /// What it does with a text written to a Variant of more than text.
 const READS_TEXT: &str = "ClickHouse reads a text written to a Variant as whichever of its types the text reads as, so the column would not hold the text as it was given: 123 is stored as a number where the Variant has one.";
 /// A column the statement's text does not name, and one of a table function, for a refusal.
@@ -1812,7 +1843,7 @@ fn not_fixed(sql: &str, lexed: &Lexed, spot: Spot, name: &str, column: &Named, c
     let into = types::plain(column);
     let fix = if converted {
         // A conversion that names the type, where a setting has one keep its value's nullability.
-        "A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on for this statement: turn it off.".to_string()
+        "A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on in the type check's session or in the statement's SETTINGS: turn it off there.".to_string()
     } else {
         format!("Give the value one type in the statement, as CAST(… AS {into}) does.")
     };
@@ -1897,71 +1928,102 @@ fn alone(body: &str, lexed: &Lexed, start: usize, end: usize) -> Option<usize> {
     (before.is_empty() && rest.is_empty()).then_some(k)
 }
 
-/// The table a statement names at `start`: names joined by dots, each plain or quoted, with the
-/// spaces and comments ClickHouse takes around a dot read past, and where it ends.
-fn table_at(body: &str, lexed: &Lexed, start: usize) -> Option<(String, usize)> {
+/// Where the table a statement names at `start` ends: names joined by dots, each plain or quoted,
+/// with the spaces and comments ClickHouse takes around a dot read past.
+fn table_end(body: &str, lexed: &Lexed, start: usize) -> Option<usize> {
     let b = body.as_bytes();
-    let mut parts: Vec<&str> = Vec::new();
     let mut at = start;
     loop {
         let end = at + name_length(&body[at..])?;
-        parts.push(&body[at..end]);
         let dot = code_after(body, lexed, end);
         if b.get(dot) != Some(&b'.') {
-            return Some((parts.join("."), end));
+            return Some(end);
         }
         at = code_after(body, lexed, dot + 1);
     }
 }
 
-/// The table an UPDATE or an ALTER TABLE … UPDATE writes, as the statement names it.
-fn updated(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<String> {
-    let top = top_words(body, lexed, code);
-    let word = |i: usize| top.get(i).map(|(_, word)| word.as_str());
-    let named = match (word(0)?, word(1), word(2)) {
-        ("update", ..) => 0,
-        ("alter", Some("table"), _) => 1,
-        ("alter", Some("temporary"), Some("table")) => 2,
-        _ => return None,
+/// What a write's parse (`EXPLAIN AST`, a node a line, a space a level) says it writes.
+struct Parse {
+    /// The table, by its database's name and its own, each quoted: none where an INSERT's rows go
+    /// to a table function, or the parse names none.
+    table: Option<String>,
+    /// The columns an INSERT lists.
+    listed: Listed,
+    /// The column each assignment of an UPDATE names, in its order.
+    assigned: Vec<String>,
+    /// Whether it names settings of its own: an INSERT's settings, before its rows or its
+    /// SELECT's own, and an UPDATE's or an ALTER's at its end.
+    settings: bool,
+    /// Whether it is an `UPDATE … SET`.
+    lightweight: bool,
+}
+
+/// What a write's parse says it writes ([`Parse`]). Each node's line is its kind and its own
+/// name, the table's, the column's or the assignment's, and the count of its children where it
+/// has any. The engine refuses a write whose names hold a line break before it asks
+/// ([`write`]), so a node is a line; a parse whose nodes do not have the children they count,
+/// or stand where no node can, is none it reads. `None` there.
+fn target(lines: &[&str]) -> Option<Parse> {
+    let nodes: Vec<(usize, &str)> = lines.iter().map(|line| (line.len() - line.trim_start_matches(' ').len(), line.trim_start_matches(' '))).collect();
+    let end = |i: usize| (i + 1..nodes.len()).find(|&j| nodes[j].0 <= nodes[i].0).unwrap_or(nodes.len());
+    let children = |i: usize| (i + 1..end(i)).filter(|&j| nodes[j].0 == nodes[i].0 + 1).collect::<Vec<_>>();
+    let counted = |i: usize| nodes[i].1.rsplit_once(" (children ").map_or(Some(0), |(_, count)| count.strip_suffix(')')?.parse().ok()) == Some(children(i).len());
+    let placed = nodes.first()?.0 == 0 && nodes.windows(2).all(|pair| pair[1].0 >= 1 && pair[1].0 <= pair[0].0 + 1);
+    if !placed || !(0..nodes.len()).all(counted) {
+        return None;
+    }
+    let text = |i: usize| nodes[i].1.rsplit_once(" (children ").map_or(nodes[i].1, |(text, _)| text);
+    let kind = |i: usize| text(i).split(' ').next().unwrap_or_default();
+    // An INSERT's and an ALTER's parse write a quote and a backslash in a name after a backslash,
+    // and an UPDATE's as they are.
+    let escaped = kind(0) != "UpdateQuery";
+    let unescaped = |name: &str| {
+        let mut out = String::with_capacity(name.len());
+        let mut chars = name.chars();
+        while let Some(c) = chars.next() {
+            out.extend(if c == '\\' && escaped { chars.next() } else { Some(c) });
+        }
+        out
     };
-    table_at(body, lexed, code_after(body, lexed, top[named].0 + top[named].1.len())).map(|(table, _)| table)
-}
-
-/// A name as the table's description gives it: without the quotes it is written in, a quote or
-/// a backslash after a backslash, and a quote written twice, as the one it stands for. A write
-/// whose names hold any other escape is refused before one is read ([`write`]).
-fn unquoted(name: &str) -> String {
-    let Some(quote) = name.chars().next().filter(|c| matches!(c, '`' | '"')) else { return name.to_string() };
-    let mut out = String::with_capacity(name.len());
-    let mut chars = name[1..name.len() - 1].chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.extend(chars.next()),
-            c if c == quote && chars.peek() == Some(&quote) => {
-                chars.next();
-                out.push(quote);
-            }
-            c => out.push(c),
+    let name = |i: usize| text(i).strip_prefix("Identifier ").map(unescaped);
+    let quoted = |names: &[String]| names.iter().map(|name| format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))).collect::<Vec<_>>().join(".");
+    let table = |names: &[String]| matches!(names.len(), 1 | 2).then(|| quoted(names));
+    let root = children(0);
+    let settings = root.iter().any(|&child| kind(child) == "Set");
+    match kind(0) {
+        // Its database and its table, or a table function; the columns it lists; its SELECT; its settings.
+        "InsertQuery" => {
+            let names: Vec<String> = root.iter().map_while(|&child| name(child)).collect();
+            let function = root.first().is_some_and(|&child| kind(child) == "Function");
+            let listed = match root.iter().find(|&&child| kind(child) == "ExpressionList") {
+                None => Listed::Table,
+                Some(&list) => children(list).into_iter().map(name).collect::<Option<Vec<_>>>().map_or(Listed::Unread, Listed::Names),
+            };
+            Some(Parse { table: if function { None } else { table(&names[..]) }, listed, assigned: Vec::new(), settings, lightweight: false })
         }
-    }
-    out
-}
-
-/// A column's name as the table's description gives it, where `text` is one and no more: each of
-/// its parts without its quotes, a Nested column's (`items.sku`) joined by their dot.
-fn column_name(text: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut rest = text;
-    loop {
-        let length = name_length(rest)?;
-        parts.push(unquoted(&rest[..length]));
-        rest = &rest[length..];
-        match rest.strip_prefix('.') {
-            Some(after) => rest = after,
-            None => break,
+        // Its database and its table, its WHERE, its assignments and its settings; or its
+        // commands, then its database and its table, and its settings.
+        query @ ("UpdateQuery" | "AlterQuery") => {
+            let lightweight = query == "UpdateQuery";
+            let (names, list) = if lightweight {
+                let own: Vec<usize> = root.iter().copied().filter(|&child| kind(child) != "Set").collect();
+                let (named, rest) = own.split_at(own.len().checked_sub(2)?);
+                (named.iter().map(|&child| name(child)).collect::<Option<Vec<_>>>()?, rest.last().copied())
+            } else {
+                let commands = children(*root.first()?);
+                let names: Vec<String> = root[1..].iter().filter_map(|&child| name(child)).collect();
+                // An UPDATE's assignments are its command's last child: after its partition and its WHERE.
+                (names, commands.into_iter().find(|&command| text(command) == "AlterCommand UPDATE").and_then(|command| children(command).last().copied()))
+            };
+            let assigned = match list {
+                Some(list) => children(list).into_iter().map(|assignment| text(assignment).strip_prefix("Assignment ").map(unescaped)).collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            Some(Parse { table: table(&names[..]), listed: Listed::Table, assigned, settings, lightweight })
         }
+        _ => Some(Parse { table: None, listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false }),
     }
-    rest.is_empty().then(|| parts.join("."))
 }
 
 /// The statement's code between two places.
@@ -1997,11 +2059,13 @@ enum Listed {
     Unread,
 }
 
-/// What an INSERT writes, as far as its text says.
+/// Where the parts of an INSERT stand in its text: what each is, the table and the columns it
+/// lists, is the parse's to say ([`target`]).
 struct Inserted {
-    /// The table, as the statement names it: none where the rows go to a table function.
-    table: Option<String>,
-    listed: Listed,
+    /// Whether its rows go to a table function.
+    function: bool,
+    /// Whether it lists its columns.
+    listed: bool,
     /// Where `VALUES` starts, and each row after it, from past its `(` to its `)`: none of an
     /// `INSERT … SELECT`.
     rows: Option<(usize, Vec<(usize, usize)>)>,
@@ -2026,8 +2090,8 @@ fn top_words(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Vec<(usi
     words(body, lexed).into_iter().filter(|(start, _)| code.binary_search_by_key(start, |&(at, _, _)| at).is_ok_and(|i| code[i].2 == 0)).collect()
 }
 
-/// What an INSERT writes ([`Inserted`]): its table, the columns it lists, and where its rows
-/// come from. `None` where the statement opens otherwise, or names nothing its rows come from.
+/// Where the parts of an INSERT stand ([`Inserted`]): whether it lists its columns, and where its
+/// rows come from. `None` where the statement opens otherwise, or names nothing its rows come from.
 fn inserted(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<Inserted> {
     let b = body.as_bytes();
     let top = top_words(body, lexed, code);
@@ -2041,12 +2105,11 @@ fn inserted(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<In
     let target = code_after(body, lexed, top[named].0 + top[named].1.len());
     // A table function's rows go where no table's description says the columns: its call is read past.
     let function = top.get(named + 1).filter(|(at, word)| *at == target && word == "function").is_some();
-    let (table, end) = if function {
+    let end = if function {
         let open = between(code, target, body.len()).iter().find(|&&(_, byte, depth)| byte == b'(' && depth == 0)?.0;
-        (None, closes(open)? + 1)
+        closes(open)? + 1
     } else {
-        let (table, end) = table_at(body, lexed, target)?;
-        (Some(table), end)
+        table_end(body, lexed, target)?
     };
     // The list of columns after it: a parenthesis that what the rows come from follows. One that
     // nothing follows, or a set operation, is a SELECT in parentheses.
@@ -2055,29 +2118,7 @@ fn inserted(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<In
         let next = code_after(body, lexed, close + 1);
         b.get(next) == Some(&b'(') || top.iter().any(|(at, word)| *at == next && matches!(word.as_str(), "values" | "select" | "with" | "from" | "format" | "settings"))
     });
-    let listed = match (list, &table) {
-        (_, None) => Listed::Unread,
-        (None, _) => Listed::Table,
-        // Each a name, between the commas of the list's own level.
-        (Some(close), _) => {
-            let mut cuts: Vec<usize> = between(code, after + 1, close).iter().filter(|&&(_, byte, depth)| byte == b',' && depth == 1).map(|&(at, _, _)| at).collect();
-            cuts.push(close);
-            let mut start = after + 1;
-            let mut names = Some(Vec::with_capacity(cuts.len()));
-            for cut in cuts {
-                let name = plain(body, lexed, start, cut);
-                // A comma after the last name is one ClickHouse takes.
-                if !(cut == close && name.trim().is_empty() && start > after + 1) {
-                    names = names.and_then(|mut names: Vec<String>| {
-                        names.push(column_name(name.trim())?);
-                        Some(names)
-                    });
-                }
-                start = cut + 1;
-            }
-            names.map_or(Listed::Unread, Listed::Names)
-        }
-    };
+    let listed = list.is_some();
     // What the rows come from: the first of these words past the list, outside every
     // parenthesis, or a parenthesis that stands before any of them, which holds a SELECT.
     let from = list.map_or(after, |close| close + 1);
@@ -2086,9 +2127,9 @@ fn inserted(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<In
     let source = source.filter(|(at, _)| paren.is_none_or(|paren| paren > *at)).map(|(at, word)| (*at, word.as_str()));
     let rows_at = source.map(|(at, _)| at).or(paren);
     let settings = top.iter().find(|(at, word)| *at >= from && word == "settings").map(|(at, _)| *at).zip(rows_at).filter(|(at, rows)| at < rows);
-    let none = Inserted { table: None, listed: Listed::Unread, rows: None, written: Vec::new(), valued: Vec::new(), format: None, settings, select: None };
+    let none = Inserted { function, listed, rows: None, written: Vec::new(), valued: Vec::new(), format: None, settings, select: None };
     match source {
-        Some((at, "format")) => Some(Inserted { table, listed, format: Some(at), ..none }),
+        Some((at, "format")) => Some(Inserted { format: Some(at), ..none }),
         Some((at, "values")) => {
             // Each row's values, a level inside its parentheses, and each parameter of a value:
             // the placeholders stand in the text's order.
@@ -2116,9 +2157,9 @@ fn inserted(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)]) -> Option<In
                     (place, item) = (place + 1, at + 1);
                 }
             }
-            Some(Inserted { table, listed, rows: Some((at, rows)), written, valued, ..none })
+            Some(Inserted { rows: Some((at, rows)), written, valued, ..none })
         }
-        found => Some(Inserted { table, listed, select: Some(found.map(|(at, _)| at).into_iter().chain(paren).min()?), ..none }),
+        found => Some(Inserted { select: Some(found.map(|(at, _)| at).into_iter().chain(paren).min()?), ..none }),
     }
 }
 
@@ -2343,12 +2384,128 @@ mod tests {
             }
             for need in host.needs() {
                 let Need::Query { id, sql, .. } = need else { panic!("ClickHouse asks no describe") };
-                answers.insert(id, match answer(&sql) {
+                // A write's parse, where the test says nothing of it, is the one its text reads as.
+                let answered = match answer(&sql) {
+                    Ok(rows) if rows.is_empty() && sql.starts_with(AST) => Ok(parse_of(&sql[AST.len()..])),
+                    answered => answered,
+                };
+                answers.insert(id, match answered {
                     Ok(rows) => Answer::Rows { rows },
                     Err(error) => Answer::Error { error },
                 });
             }
         }
+    }
+
+    /// The server's parse of a write (`EXPLAIN AST`), as far as the tests' statements are written:
+    /// its table and the columns an INSERT lists, as the text names them, the column each
+    /// assignment names before its `=`, and whether it names settings. Each node is a line, a
+    /// space a level, with the count of its children.
+    fn parse_of(sql: &str) -> Vec<Vec<Value>> {
+        let lexed = lex::lex(sql, Dialect::Clickhouse).unwrap();
+        let code = code(sql, &lexed);
+        let top = top_words(sql, &lexed, &code);
+        let word = |i: usize| top.get(i).map_or("", |(_, word)| word.as_str());
+        // A name without its quotes: a dotted one, part by part.
+        let unquoted = |text: &str| {
+            let text = text.trim();
+            match text.chars().next() {
+                Some(quote @ ('`' | '"')) => text[1..text.len() - 1].replace(&format!("{quote}{quote}"), &quote.to_string()).replace("\\\\", "\\"),
+                _ => text.to_string(),
+            }
+        };
+        let parts = |from: usize, to: usize| {
+            let mut out = Vec::new();
+            let mut at = code_after(sql, &lexed, from);
+            while let Some(length) = name_length(&sql[at..]).filter(|_| at < to) {
+                out.push(unquoted(&sql[at..at + length]));
+                let dot = code_after(sql, &lexed, at + length);
+                if sql.as_bytes().get(dot) != Some(&b'.') {
+                    break;
+                }
+                at = code_after(sql, &lexed, dot + 1);
+            }
+            out
+        };
+        let identifiers = |names: Vec<String>, depth: usize| names.into_iter().map(move |name| (depth, format!("Identifier {name}"))).collect::<Vec<_>>();
+        let assignments = |depth: usize| {
+            let (_, found) = as_select(sql, &lexed, &code, false).unwrap_or_default();
+            let mut out = vec![(depth, "ExpressionList".to_string())];
+            for (start, equals, _) in found {
+                out.push((depth + 1, format!("Assignment {}", unquoted(&plain(sql, &lexed, start, equals)))));
+                out.push((depth + 2, "Literal UInt64_1".to_string()));
+            }
+            out
+        };
+        let settings = top.iter().any(|(_, word)| word == "settings");
+        let mut nodes: Vec<(usize, String)> = Vec::new();
+        match word(0) {
+            "insert" => {
+                nodes.push((0, "InsertQuery  ".to_string()));
+                let named = if word(2) == "table" { 2 } else { 1 };
+                let target = code_after(sql, &lexed, top[named].0 + top[named].1.len());
+                let w = inserted(sql, &lexed, &code).unwrap_or(Inserted { function: false, listed: false, rows: None, written: Vec::new(), valued: Vec::new(), format: None, settings: None, select: None });
+                let end = if w.function {
+                    nodes.extend([(1, "Function remote".to_string()), (2, "ExpressionList".to_string())]);
+                    let open = between(&code, target, sql.len()).iter().find(|&&(_, byte, depth)| byte == b'(' && depth == 0).unwrap().0;
+                    between(&code, open + 1, sql.len()).iter().find(|&&(_, byte, depth)| byte == b')' && depth == 0).unwrap().0 + 1
+                } else {
+                    let end = table_end(sql, &lexed, target).unwrap();
+                    nodes.extend(identifiers(parts(target, end), 1));
+                    end
+                };
+                {
+                    let open = code_after(sql, &lexed, end);
+                    if w.listed {
+                        let close = between(&code, open + 1, sql.len()).iter().find(|&&(_, byte, depth)| byte == b')' && depth == 0).unwrap().0;
+                        nodes.push((1, "ExpressionList".to_string()));
+                        let mut cuts: Vec<usize> = between(&code, open + 1, close).iter().filter(|&&(_, byte, depth)| byte == b',' && depth == 1).map(|&(at, _, _)| at).collect();
+                        cuts.push(close);
+                        let mut from = open + 1;
+                        for cut in cuts {
+                            let item = plain(sql, &lexed, from, cut);
+                            match item.trim() {
+                                "" => {}
+                                name if name_length(name) == Some(name.len()) || name.contains('.') && !name.contains('(') => nodes.push((2, format!("Identifier {}", parts(from, cut).join(".")))),
+                                _ => nodes.push((2, "ColumnsRegexpMatcher".to_string())),
+                            }
+                            from = cut + 1;
+                        }
+                    }
+                }
+                if w.settings.is_some() || settings && w.rows.is_none() {
+                    nodes.push((1, "Set".to_string()));
+                }
+            }
+            "update" => {
+                let set = top.iter().find(|(_, word)| word == "set").unwrap().0;
+                let names = parts(top[0].0 + "update".len(), set);
+                nodes.push((0, format!("UpdateQuery  {}", names.join(" "))));
+                nodes.extend(identifiers(names, 1));
+                nodes.push((1, "Literal UInt64_1".to_string()));
+                nodes.extend(assignments(1));
+                if settings {
+                    nodes.push((1, "Set".to_string()));
+                }
+            }
+            "alter" => {
+                let named = if word(1) == "temporary" { 2 } else { 1 };
+                let command = top.iter().skip(named + 1).find(|(_, word)| word == "update" || word == "delete").unwrap();
+                nodes.extend([(0, "AlterQuery ".to_string()), (1, "ExpressionList".to_string()), (2, format!("AlterCommand {}", command.1.to_ascii_uppercase())), (3, "Literal UInt64_1".to_string())]);
+                if command.1 == "update" {
+                    nodes.extend(assignments(3));
+                }
+                nodes.extend(identifiers(parts(top[named].0 + "table".len(), command.0), 1));
+            }
+            _ => nodes.extend([(0, "DeleteQuery ".to_string()), (1, "Literal UInt64_1".to_string()), (1, "Identifier t".to_string())]),
+        }
+        (0..nodes.len())
+            .map(|i| {
+                let children = nodes[i + 1..].iter().take_while(|(depth, _)| *depth > nodes[i].0).filter(|(depth, _)| *depth == nodes[i].0 + 1).count();
+                let counted = if children > 0 { format!(" (children {children})") } else { String::new() };
+                vec![json!(format!("{}{}{counted}", " ".repeat(nodes[i].0), nodes[i].1))]
+            })
+            .collect()
     }
 
     fn error(message: &str, code: &str) -> DbError {
@@ -2366,6 +2523,8 @@ mod tests {
                 Ok(tree.lines().map(|line| vec![json!(line)]).collect())
             } else if sql.starts_with(TYPE_NAME) {
                 Err(error("Code: 50. DB::Exception: Unknown data type family: nope. (UNKNOWN_TYPE) (version 26.9.23.15 (official build))", "50"))
+            } else if sql.starts_with(AST) || sql.starts_with(PARSED) {
+                Ok(Vec::new())
             } else {
                 Ok(DEFAULTS())
             }
@@ -2400,16 +2559,16 @@ mod tests {
         // A column where a value goes, the subquery of an IN included; a constant after LIMIT and on the right of an IN.
         assert_eq!(
             describes[0],
-            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = materialize(defaultValueOfTypeName('String')) AND id IN (CAST(1, 'UInt8'), 5) AND id NOT IN CAST([CAST(1, 'UInt64')], 'Array(UInt64)') AND id IN (SELECT id FROM t WHERE a = materialize(defaultValueOfTypeName('Nullable(UInt8)'))) -- why\n LIMIT CAST(1, 'UInt64'), CAST(1, 'UInt64')\n)"
+            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = materialize(defaultValueOfTypeName('String /*reylo 0*/')) AND id IN (CAST(1, 'UInt8 /*reylo 1*/'), 5) AND id NOT IN CAST([CAST(1, 'UInt64')], 'Array(UInt64) /*reylo 2*/') AND id IN (SELECT id FROM t WHERE a = materialize(defaultValueOfTypeName('Nullable(UInt8) /*reylo 3*/'))) -- why\n LIMIT CAST(1, 'UInt64 /*reylo 4*/'), CAST(1, 'UInt64 /*reylo 5*/')\n)"
         );
         // Then the statement as it runs, each parameter a constant, with two values of each.
         assert_eq!(
             describes[1],
-            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = CAST('a', 'String') AND id IN (CAST(1, 'UInt8'), 5) AND id NOT IN CAST([CAST(1, 'UInt64')], 'Array(UInt64)') AND id IN (SELECT id FROM t WHERE a = CAST(CAST(1, 'UInt8'), 'Nullable(UInt8)')) -- why\n LIMIT CAST(1, 'UInt64'), CAST(1, 'UInt64')\n)"
+            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = CAST('a', 'String /*reylo 0*/') AND id IN (CAST(1, 'UInt8 /*reylo 1*/'), 5) AND id NOT IN CAST([CAST(1, 'UInt64')], 'Array(UInt64) /*reylo 2*/') AND id IN (SELECT id FROM t WHERE a = CAST(CAST(1, 'UInt8'), 'Nullable(UInt8) /*reylo 3*/')) -- why\n LIMIT CAST(1, 'UInt64 /*reylo 4*/'), CAST(1, 'UInt64 /*reylo 5*/')\n)"
         );
         assert_eq!(
             describes[2],
-            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = CAST('b', 'String') AND id IN (CAST(2, 'UInt8'), 5) AND id NOT IN CAST([], 'Array(UInt64)') AND id IN (SELECT id FROM t WHERE a = CAST(NULL, 'Nullable(UInt8)')) -- why\n LIMIT CAST(2, 'UInt64'), CAST(2, 'UInt64')\n)"
+            "DESCRIBE (\nSELECT max(age) AS q FROM users WHERE name = CAST('b', 'String /*reylo 0*/') AND id IN (CAST(2, 'UInt8 /*reylo 1*/'), 5) AND id NOT IN CAST([], 'Array(UInt64) /*reylo 2*/') AND id IN (SELECT id FROM t WHERE a = CAST(NULL, 'Nullable(UInt8) /*reylo 3*/')) -- why\n LIMIT CAST(2, 'UInt64 /*reylo 4*/'), CAST(2, 'UInt64 /*reylo 5*/')\n)"
         );
         assert_eq!(describes.len(), 3);
         // A limit a parameter gives bounds nothing.
@@ -2430,7 +2589,7 @@ mod tests {
         // Two values of a parameter that give two types: the statement has no one type.
         let sql = "SELECT pick(age, {n:UInt8}) AS hit FROM users";
         let b = run(sql, &|sent| match sent.strip_prefix(DESCRIBE) {
-            Some(text) if text.contains("CAST(2, 'UInt8')") => Ok(vec![vec![json!("hit"), json!("String")]]),
+            Some(text) if text.contains("CAST(2, 'UInt8 /*reylo 0*/')") => Ok(vec![vec![json!("hit"), json!("String")]]),
             Some(_) => Ok(vec![vec![json!("hit"), json!("UInt8")]]),
             None => server(&[], "QUERY id: 0")(sent),
         });
@@ -2455,7 +2614,7 @@ mod tests {
             asked.borrow_mut().push(sent.to_string());
             match sent.strip_prefix(DESCRIBE) {
                 Some(text) if text.contains("materialize(") => Ok(vec![vec![json!("label"), json!("String")]]),
-                Some(text) if text.contains("toDateTime(CAST('2001-02-03 04:05:06', 'String'))") || text.contains("toDateTime(CAST('2004-05-06 07:08:09', 'String'))") => Ok(vec![vec![json!("label"), json!("LowCardinality(String)")]]),
+                Some(text) if text.contains("toDateTime(CAST('2001-02-03 04:05:06', 'String /*reylo 1*/'))") || text.contains("toDateTime(CAST('2004-05-06 07:08:09', 'String /*reylo 1*/'))") => Ok(vec![vec![json!("label"), json!("LowCardinality(String)")]]),
                 Some(_) => unparsed("CANNOT_PARSE_DATETIME", "41"),
                 None => server(&[], "QUERY id: 0")(sent),
             }
@@ -2470,8 +2629,8 @@ mod tests {
         let sql = "SELECT toDate(created, {zone:String}) AS day FROM users WHERE created >= {since:String}";
         let b = run(sql, &|sent| match sent.strip_prefix(DESCRIBE) {
             Some(text) if text.contains("materialize(") => Err(error("Code: 43. DB::Exception: Illegal type of argument. (ILLEGAL_TYPE_OF_ARGUMENT) (version 26.9)", "43")),
-            Some(text) if !["'UTC'", "'Asia/Tokyo'"].iter().any(|zone| text.contains(&format!("toDate(created, CAST({zone}, 'String'))"))) => unparsed("BAD_ARGUMENTS", "36"),
-            Some(text) if !["'2001-02-03 04:05:06'", "'2004-05-06 07:08:09'"].iter().any(|time| text.contains(&format!(">= CAST({time}, 'String')"))) => unparsed("CANNOT_PARSE_DATETIME", "41"),
+            Some(text) if !["'UTC'", "'Asia/Tokyo'"].iter().any(|zone| text.contains(&format!("toDate(created, CAST({zone}, 'String /*reylo 0*/'))"))) => unparsed("BAD_ARGUMENTS", "36"),
+            Some(text) if !["'2001-02-03 04:05:06'", "'2004-05-06 07:08:09'"].iter().any(|time| text.contains(&format!(">= CAST({time}, 'String /*reylo 1*/')"))) => unparsed("CANNOT_PARSE_DATETIME", "41"),
             Some(_) => Ok(vec![vec![json!("day"), json!("Date")]]),
             None => server(&[], "QUERY id: 0\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64\n      EXPRESSION\n        FUNCTION id: 5, function_name: CAST, function_type: ordinary, result_type: UInt64")(sent),
         });
@@ -2484,7 +2643,7 @@ mod tests {
         let sql = "SELECT parse({code:String}) AS n FROM users WHERE id = {id:UInt64}";
         let c = run(sql, &|sent| match sent.strip_prefix(DESCRIBE) {
             Some(text) if text.contains("parse(materialize(") => Ok(vec![vec![json!("n"), json!("UInt8")]]),
-            Some(_) => Err(error("Code: 6. DB::Exception: Cannot parse the code: In scope SELECT parse(CAST('a', 'String')). (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+            Some(_) => Err(error("Code: 6. DB::Exception: Cannot parse the code: In scope SELECT parse(CAST('a', 'String /*reylo 0*/')). (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
             None => server(&[], "QUERY id: 0")(sent),
         });
         assert_eq!(c.diagnostics.len(), 1, "{:?}", c.diagnostics);
@@ -2498,9 +2657,11 @@ mod tests {
         let named = |sent: &str| match sent.strip_prefix(DESCRIBE) {
             Some(text) => {
                 let value = text.split("CAST(").nth(1).and_then(|rest| rest.split(',').next()).unwrap_or("?").to_string();
-                let name = if text.contains("materialize(") { "plus(id, materialize(defaultValueOfTypeName('UInt32')))".to_string() } else { format!("plus(id, CAST({value}, 'UInt32'))") };
+                let name = if text.contains("materialize(") { "plus(id, materialize(defaultValueOfTypeName('UInt32 /*reylo 0*/')))".to_string() } else { format!("plus(id, CAST({value}, 'UInt32 /*reylo 0*/'))") };
                 Ok(if text.contains("SELECT *") { vec![vec![json!("id"), json!("UInt32")], vec![json!(name), json!("UInt64")]] } else { vec![vec![json!(name), json!("UInt64")]] })
             }
+            // The parse of a `*` alone.
+            None if sent.starts_with(PARSED) && sent.contains("SELECT *") => Ok(parsed(&[("MATCHER", "matcher_type: ASTERISK")])),
             None => server(&[], "QUERY id: 0")(sent),
         };
         // One such column alone goes by no name: the statement returns its values.
@@ -2580,11 +2741,12 @@ mod tests {
         assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
         assert_eq!(a.columns.iter().map(|c| c.described.as_deref().unwrap()).collect::<Vec<_>>(), ["String", "Float64"]);
         // Each of the two is tried with every value of its list, alone, in the statement as it runs.
-        for value in ["CAST('a', 'String')) AS shown, quantile(CAST(0.5, 'Float64'))", "CAST('b', 'String')) AS shown, quantile(CAST(0.5, 'Float64'))", "CAST('UTC', 'String')) AS shown, quantile(CAST(0.5, 'Float64'))", "CAST('a', 'String')) AS shown, quantile(CAST(0.25, 'Float64'))", "CAST('a', 'String')) AS shown, quantile(CAST(-1, 'Float64'))"] {
-            assert!(asked.borrow().iter().any(|s| s.starts_with(DESCRIBE) && s.contains(value) && s.contains("id = CAST(1, 'UInt64')")), "{value}");
+        for (format, level) in [("a", "0.5"), ("b", "0.5"), ("UTC", "0.5"), ("a", "0.25"), ("a", "-1")] {
+            let value = format!("CAST('{format}', 'String /*reylo 0*/')) AS shown, quantile(CAST({level}, 'Float64 /*reylo 1*/'))");
+            assert!(asked.borrow().iter().any(|s| s.starts_with(DESCRIBE) && s.contains(&value) && s.contains("id = CAST(1, 'UInt64 /*reylo 2*/')")), "{value}");
         }
         // The tree is read with the two written as constants, and the third parameter a column.
-        assert!(asked.borrow().iter().any(|s| s.starts_with(TREE) && s.contains("CAST('a', 'String')) AS shown, quantile(CAST(0.5, 'Float64'))") && s.contains("id = materialize(")));
+        assert!(asked.borrow().iter().any(|s| s.starts_with(TREE) && s.contains("CAST('a', 'String /*reylo 0*/')) AS shown, quantile(CAST(0.5, 'Float64 /*reylo 1*/'))") && s.contains("id = materialize(")));
         // A limit such a parameter is folded into is the caller's: the tree shows what it was folded from.
         assert_eq!(a.cardinality, Cardinality::Many);
     }
@@ -2604,7 +2766,7 @@ mod tests {
         // A value the statement fails with says nothing of its types, where another describes as the first.
         let sql = "SELECT tupleElement(pair, {at:UInt8}) AS side FROM users";
         let failing_from = |from: u8| {
-            move |text: &str| match (from..=3).any(|at| text.contains(&format!("CAST({at}, 'UInt8')"))) {
+            move |text: &str| match (from..=3).any(|at| text.contains(&format!("CAST({at}, 'UInt8 /*reylo 0*/')"))) {
                 true => Err(error("Code: 10. DB::Exception: Tuple doesn't have element with that index. (NOT_FOUND_COLUMN_IN_BLOCK) (version 26.9.23.15 (official build))", "10")),
                 false => Ok(vec![vec![json!("side"), json!("UInt8")]]),
             }
@@ -2613,7 +2775,7 @@ mod tests {
         assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
         // A place in the tuple past the first values tried is tried too, and one counted from its end.
         let sql = "SELECT tupleElement(spot, {at:Int8}) AS side FROM users";
-        let by_place = |text: &str| Ok(vec![vec![json!("side"), json!(if text.contains("CAST(4, 'Int8')") || text.contains("CAST(-1, 'Int8')") { "String" } else { "Float64" })]]);
+        let by_place = |text: &str| Ok(vec![vec![json!("side"), json!(if text.contains("CAST(4, 'Int8 /*reylo 0*/')") || text.contains("CAST(-1, 'Int8 /*reylo 0*/')") { "String" } else { "Float64" })]]);
         let last = run(sql, &constant_only("tupleElement(spot, ", &by_place));
         assert_eq!(last.diagnostics.len(), 1, "{:?}", last.diagnostics);
         assert_eq!(last.diagnostics[0].message, "ClickHouse reads {at:Int8} as a constant here, and the result's types change with its value: column 1 (side) has the type Float64 with 1 and String with 4. Write the value in the statement.");
@@ -2629,7 +2791,7 @@ mod tests {
         assert_eq!(unit.diagnostics[0].message, "ClickHouse reads {unit:String} as a constant here, and the result's types change with its value: column 1 (start) has the type DateTime64(0, 'UTC') with 'day' and Date32 with 'month'. Write the value in the statement.");
         // Where no other value describes, nothing shows that the types hold.
         let sql = "SELECT tupleElement(pair, {at:UInt8}) AS side FROM users";
-        let failing_from = |_: u8| move |text: &str| match text.contains("CAST(1, 'UInt8')") {
+        let failing_from = |_: u8| move |text: &str| match text.contains("CAST(1, 'UInt8 /*reylo 0*/')") {
             true => Ok(vec![vec![json!("side"), json!("UInt8")]]),
             false => Err(error("Code: 10. DB::Exception: Tuple doesn't have element with that index. (NOT_FOUND_COLUMN_IN_BLOCK) (version 26.9.23.15 (official build))", "10")),
         };
@@ -2645,8 +2807,8 @@ mod tests {
 
     #[test]
     fn a_parameter_read_as_a_constant_is_found_where_its_first_constant_is_refused_too() {
-        let cast = "Code: 43. DB::Exception: Second argument to CAST must be a constant string describing type. Instead there is non-constant column of type String: In scope SELECT CAST(age, materialize(defaultValueOfTypeName('String'))) AS a FROM users. (ILLEGAL_TYPE_OF_ARGUMENT) (version 26.9.23.15 (official build))";
-        let unknown_type = "Code: 50. DB::Exception: Unknown data type family: a: In scope SELECT CAST(age, CAST('a', 'String')) AS a FROM users. (UNKNOWN_TYPE) (version 26.9.23.15 (official build))";
+        let cast = "Code: 43. DB::Exception: Second argument to CAST must be a constant string describing type. Instead there is non-constant column of type String: In scope SELECT CAST(age, materialize(defaultValueOfTypeName('String /*reylo 0*/'))) AS a FROM users. (ILLEGAL_TYPE_OF_ARGUMENT) (version 26.9.23.15 (official build))";
+        let unknown_type = "Code: 50. DB::Exception: Unknown data type family: a: In scope SELECT CAST(age, CAST('a', 'String /*reylo 0*/')) AS a FROM users. (UNKNOWN_TYPE) (version 26.9.23.15 (official build))";
         let answer = |sent: &str| {
             if !sent.starts_with(DESCRIBE) {
                 server(&[], "QUERY id: 0")(sent)
@@ -2733,30 +2895,34 @@ mod tests {
         assert!(c.diagnostics[0].message.starts_with("The statement's SETTINGS turns on extremes"), "{}", c.diagnostics[0].message);
     }
 
+    /// The server's parse of a SELECT whose list is `items`, each a node's kind and what its line
+    /// writes after its id.
+    fn parsed(items: &[(&str, &str)]) -> Vec<Vec<Value>> {
+        let nodes: Vec<String> = items.iter().enumerate().map(|(i, (kind, rest))| format!("      {kind} id: {}, {rest}", i + 2)).collect();
+        format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: {}\n{}\n  JOIN TREE\n    IDENTIFIER id: 99, identifier: t", items.len(), nodes.join("\n")).lines().map(|line| vec![json!(line)]).collect()
+    }
+
     #[test]
     fn a_column_s_name_is_an_alias_or_a_column_s_own() {
         let value = run("SELECT count() FROM users", &server(&[("count()", "UInt64")], "QUERY id: 0"));
         assert!(value.value && value.diagnostics.is_empty());
+        // A server whose parse of the statement's list is `items`.
+        let with = |columns: &'static [(&'static str, &'static str)], items: &'static [(&'static str, &'static str)]| move |sent: &str| if sent.starts_with(PARSED) { Ok(parsed(items)) } else { server(columns, "QUERY id: 0")(sent) };
         let sql = "SELECT id, age + 1 FROM users";
-        let unnamed = run(sql, &server(&[("id", "UInt64"), ("plus(age, 1)", "UInt16")], "QUERY id: 0"));
+        let unnamed = run(sql, &with(&[("id", "UInt64"), ("plus(age, 1)", "UInt16")], &[("IDENTIFIER", "identifier: id"), ("FUNCTION", "function_name: plus, function_type: ordinary")]));
         assert_eq!(unnamed.diagnostics.len(), 1);
         assert_eq!((unnamed.diagnostics[0].code, &sql[unnamed.diagnostics[0].start..unnamed.diagnostics[0].start + unnamed.diagnostics[0].length]), (analysis::UNNAMED_COLUMN, "age + 1"));
-        // A name that reads as no identifier is still the statement's where its text says it: a
-        // member read by its path, a quoted column or alias, and whatever a `*` stands for.
-        let named = |sql: &str, columns: &[(&str, &str)]| run(sql, &server(columns, "QUERY id: 0")).diagnostics;
-        assert!(named("SELECT items.sku, o.`odd name`, total * 2 AS `twice the total`, \"q\" FROM orders o", &[("items.sku", "Array(String)"), ("odd name", "UInt8"), ("twice the total", "UInt64"), ("q", "UInt8")]).is_empty());
-        assert!(named("SELECT * FROM orders", &[("items.sku", "Array(String)"), ("odd name", "UInt8")]).is_empty());
-        assert!(named("SELECT id, o.* EXCEPT (id), COLUMNS('^t'), total AS t FROM orders o", &[("id", "UInt64"), ("items.sku", "Array(String)"), ("total", "UInt64"), ("t", "UInt64")]).is_empty());
-        assert_eq!(named("SELECT *, total * 2, id FROM orders", &[("odd name", "UInt8"), ("multiply(total, 2)", "UInt64"), ("id", "UInt64")]).len(), 1);
-        assert!(is_star("*") && is_star("t.*") && is_star("db.`t`.* EXCEPT (a)") && is_star("* EXCEPT (a)") && is_star("COLUMNS('a')") && is_star("untuple(pair)") && !is_star("a * b") && !is_star("count(*)") && !is_star("t.*x"));
-        // A `.*` in a string an item holds is no table's star.
-        assert!(!is_star("match(name, 'a.* b')") && !is_star("'t.*'"));
-        assert_eq!(named("SELECT id, match(name, 'a.* b') FROM users", &[("id", "UInt64"), ("match(name, 'a.* b')", "UInt8")]).len(), 1);
-        assert!(names_itself("a.b.c") && names_itself("`a b`") && names_itself("f(x) AS `a b`") && names_itself("x as y") && names_itself("(1)AS y"));
-        // A name in typographic quotes, which ClickHouse reads as it reads one in backquotes.
-        assert!(names_itself("“a b”") && names_itself("1 AS “a b”") && names_itself("‘x’ AS “a b”") && !names_itself("1 + “a”"));
-        assert!(names_itself("'“' AS “a b”") && names_itself("“a“b”") && names_itself("1 /* “ */ AS “a b”"));
-        assert!(!names_itself("a + b") && !names_itself("f(x)") && !names_itself("pair.1") && !names_itself("CAST(x AS String)") && !names_itself("x IS NULL"));
+        // A name that reads as no identifier is still the statement's where its parse says it: a
+        // member read by its path, a quoted column, an alias with AS or without, and whatever a `*` stands for.
+        let named = |sql: &str, columns: &'static [(&'static str, &'static str)], items: &'static [(&'static str, &'static str)]| run(sql, &with(columns, items)).diagnostics;
+        assert!(named("SELECT items.sku, o.`odd name`, total * 2 AS `twice the total`, count() \"row count\" FROM orders o", &[("items.sku", "Array(String)"), ("odd name", "UInt8"), ("twice the total", "UInt64"), ("row count", "UInt64")], &[("IDENTIFIER", "identifier: items.sku"), ("IDENTIFIER", "identifier: o.odd name"), ("FUNCTION", "alias: twice the total, function_name: multiply, function_type: ordinary"), ("FUNCTION", "alias: row count, function_name: count, function_type: ordinary")]).is_empty());
+        assert!(named("SELECT * FROM orders", &[("items.sku", "Array(String)"), ("odd name", "UInt8")], &[("MATCHER", "matcher_type: ASTERISK")]).is_empty());
+        assert!(named("SELECT id, o.* EXCEPT (id), COLUMNS('^t'), untuple(pair), total AS t FROM orders o", &[("id", "UInt64"), ("items.sku", "Array(String)"), ("total", "UInt64"), ("pair.1", "UInt8"), ("t", "UInt64")], &[("IDENTIFIER", "identifier: id"), ("MATCHER", "matcher_type: ASTERISK, qualified_identifier: o"), ("MATCHER", "matcher_type: COLUMNS_REGEXP, columns_pattern: ^t"), ("FUNCTION", "function_name: untuple, function_type: ordinary"), ("IDENTIFIER", "alias: t, identifier: total")]).is_empty());
+        assert_eq!(named("SELECT *, total * 2, id FROM orders", &[("odd name", "UInt8"), ("multiply(total, 2)", "UInt64"), ("id", "UInt64")], &[("MATCHER", "matcher_type: ASTERISK"), ("FUNCTION", "function_name: multiply, function_type: ordinary"), ("IDENTIFIER", "identifier: id")]).len(), 1);
+        // A text that reads as an alias or a star is a constant's, which names nothing.
+        assert_eq!(named("SELECT id, 'a.* b, alias: c' FROM users", &[("id", "UInt64"), ("'a.* b, alias: c'", "String")], &[("IDENTIFIER", "identifier: id"), ("CONSTANT", "constant_value: 'a.* b, alias: c', constant_value_type: String")]).len(), 1);
+        // A parse the engine does not read leaves each column judged by its name.
+        assert_eq!(named("SELECT id, `odd name` FROM users", &[("id", "UInt64"), ("odd name", "UInt8")], &[]).len(), 1);
     }
 
     #[test]
@@ -2777,7 +2943,7 @@ mod tests {
     /// The same, the function that computes the value from its stand-ins by its name.
     fn computed_with(i: usize, name: &str, ty: &str, on: &[&str]) -> String {
         let id = (i + 1) * 10;
-        let stand_in = |id: usize, ty: &str, indent: usize| format!("{:indent$}FUNCTION id: {id}, function_name: materialize, function_type: ordinary, result_type: {ty}", "");
+        let stand_in = |id: usize, ty: &str, indent: usize| format!("{:indent$}STAND-IN {id} {ty}", "");
         match on {
             [] => format!("      COLUMN id: {id}, column_name: c{i}, result_type: {ty}, source_id: 3"),
             [own] if *own == ty => stand_in(id, ty, 6),
@@ -2797,7 +2963,7 @@ mod tests {
             word if word.chars().all(|c| c.is_ascii_alphanumeric()) => format!("            CONSTANT id: {}, constant_value: '{word}', constant_value_type: String", id + 3 + k),
             node => format!("            {}", node.replacen("id: #", &format!("id: {}", id + 3 + k), 1)),
         };
-        format!("      FUNCTION id: {id}, function_name: if, function_type: ordinary, result_type: {ty}\n        ARGUMENTS\n          LIST id: {}, nodes: 3\n            FUNCTION id: {}, function_name: materialize, function_type: ordinary, result_type: {on}\n{}\n{}", id + 1, id + 2, result(0), result(1))
+        format!("      FUNCTION id: {id}, function_name: if, function_type: ordinary, result_type: {ty}\n        ARGUMENTS\n          LIST id: {}, nodes: 3\n            STAND-IN {} {on}\n{}\n{}", id + 1, id + 2, result(0), result(1))
     }
 
     /// What a server answers of the values a write gives its columns, each by its type and its
@@ -2808,12 +2974,51 @@ mod tests {
             let names: String = values.iter().enumerate().map(|(i, (ty, _))| format!("\n    c{i} {ty}")).collect();
             let items: String = values.iter().map(|(_, item)| format!("\n{item}")).collect();
             let tree = format!("QUERY id: 0\n  PROJECTION COLUMNS{names}\n  PROJECTION\n    LIST id: 1, nodes: {}{items}\n  JOIN TREE\n    TABLE id: 3, table_name: t", values.len());
-            Some(tree.lines().map(|line| vec![json!(line)]).collect())
+            Some(stood(&tree, sent).lines().map(|line| vec![json!(line)]).collect())
         } else if sent.starts_with(DESCRIBE) && !sent.contains("toTypeName(") {
             Some(values.iter().enumerate().map(|(i, (ty, _))| vec![json!(format!("c{i}")), json!(ty)]).collect())
         } else {
             None
         }
+    }
+
+    /// A tree's `STAND-IN <id> <type>` lines, each written as the stand-in the server's tree shows
+    /// of a placeholder of that type the statement `sent` holds, by the comment that numbers it:
+    /// the placeholders no line stands for are in the tree's WHERE, and the settings the SELECT
+    /// ends with in its SETTINGS.
+    fn stood(tree: &str, sent: &str) -> String {
+        // Each placeholder `sent` holds, by its number, and its type.
+        let marked: Vec<(usize, String)> = sent
+            .match_indices(" /*reylo ")
+            .map(|(at, _)| {
+                let k = sent[at + 9..].split("*/").next().unwrap().parse().unwrap();
+                let open = sent[..at].char_indices().rev().find(|&(i, c)| c == '\'' && !sent[..i].ends_with('\\')).unwrap().0;
+                (k, sent[open + 1..at].replace("\\'", "'"))
+            })
+            .collect();
+        let mut unused: Vec<(usize, String)> = marked.clone();
+        let mut out: Vec<String> = Vec::new();
+        for line in tree.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("STAND-IN ") else {
+                out.push(line.to_string());
+                continue;
+            };
+            let (id, ty) = rest.split_once(' ').unwrap();
+            // A value of another type than its parameter's, as a conversion is, stands for any of them,
+            // and one of a SELECT that holds none for the statement's first.
+            let k = marked.iter().find(|(_, of)| of == ty).or(marked.first()).map_or(0, |(k, _)| *k);
+            unused.retain(|(j, _)| *j != k);
+            out.push(crate::tree::stand_in(line.len() - line.trim_start().len(), id.parse().unwrap(), ty, k));
+        }
+        if !unused.is_empty() {
+            out.push(format!("  WHERE\n    FUNCTION id: 900, function_name: and, function_type: ordinary, result_type: UInt8\n      ARGUMENTS\n        LIST id: 901, nodes: {}", unused.len()));
+            out.extend(unused.iter().enumerate().map(|(j, (k, ty))| crate::tree::stand_in(10, 1000 + 10 * j, ty, *k)));
+        }
+        if let Some((_, settings)) = sent.rsplit_once("SETTINGS ").filter(|(before, _)| before.ends_with(['\n', ' '])) {
+            let pairs: Vec<String> = settings.split(',').map(|pair| pair.replace([' ', '`', '\n'], "")).collect();
+            out.push(format!("  SETTINGS {}", pairs.join(" ")));
+        }
+        out.join("\n")
     }
 
     /// The same, each value by its type and whether it depends on a parameter: one that does is
@@ -2827,7 +3032,7 @@ mod tests {
     fn a_write_returns_no_rows_and_is_checked_as_far_as_the_server_checks_one() {
         let asked = std::cell::RefCell::new(Vec::new());
         let orders = |sent: &str| -> Result<Vec<Vec<Value>>, DbError> {
-            Ok(if sent == "DESCRIBE TABLE orders" { vec![vec![json!("id"), json!("UInt64"), json!("")], vec![json!("note"), json!("Nullable(String)"), json!("")], vec![json!("total"), json!("Decimal(18, 2)"), json!("")]] } else { Vec::new() })
+            Ok(if sent == "DESCRIBE TABLE `orders`" { vec![vec![json!("id"), json!("UInt64"), json!("")], vec![json!("note"), json!("Nullable(String)"), json!("")], vec![json!("total"), json!("Decimal(18, 2)"), json!("")]] } else { Vec::new() })
         };
         let ok = |sent: &str| {
             asked.borrow_mut().push(sent.to_string());
@@ -2841,7 +3046,7 @@ mod tests {
         asked.borrow_mut().clear();
         let delete = run("DELETE FROM orders WHERE id = {id:UInt64}", &ok);
         assert_eq!((delete.kind, delete.cardinality), (Some(StatementKind::Delete), Cardinality::None));
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1 FROM orders WHERE id = materialize(defaultValueOfTypeName('UInt64'))\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1 FROM orders WHERE id = materialize(defaultValueOfTypeName('UInt64 /*reylo 0*/'))\n)"), "{:?}", asked.borrow());
         let refused = run("DELETE FROM orders WHERE nope = 1", &|sent| if sent.starts_with(DESCRIBE) { Err(error("Code: 47. DB::Exception: Unknown expression identifier `nope`. (UNKNOWN_IDENTIFIER) (version 26.9)", "47")) } else { Ok(Vec::new()) });
         assert_eq!(refused.diagnostics[0].message, "Unknown expression identifier `nope`. (UNKNOWN_IDENTIFIER)");
         // An UPDATE reads as the SELECT of each column it writes and each value it computes, converted to the column's type.
@@ -2855,31 +3060,32 @@ mod tests {
         // And as the list of its values as they are, for the type each has and where it comes from; the
         // columns are the table's own, by its description. A lightweight UPDATE's values see no name its
         // WHERE gives, so they are described without it.
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE TABLE orders"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE TABLE `orders`"), "{:?}", asked.borrow());
         for question in [DESCRIBE, TREE] {
-            let select = "SELECT\n(\n materialize(defaultValueOfTypeName('Nullable(String)'))\n),\n(\n round(total, 2) + 1 \n)\nFROM orders";
+            let select = "SELECT\n(\n materialize(defaultValueOfTypeName('Nullable(String) /*reylo 0*/'))\n),\n(\n round(total, 2) + 1 \n)\nFROM `orders`";
             assert!(asked.borrow().iter().any(|s| s.strip_prefix(question).is_some_and(|rest| rest.trim_end_matches("\n)") == select)), "{:?}", asked.borrow());
         }
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT note , CAST( materialize(defaultValueOfTypeName('Nullable(String)')), toTypeName(note)), total , CAST( round(total, 2) + 1, toTypeName(total)) WHERE id IN (SELECT id FROM gone WHERE at = 1) AND id = materialize(defaultValueOfTypeName('UInt64'))\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT note , CAST( materialize(defaultValueOfTypeName('Nullable(String) /*reylo 0*/')), toTypeName(note)), total , CAST( round(total, 2) + 1, toTypeName(total)) WHERE id IN (SELECT id FROM gone WHERE at = 1) AND id = materialize(defaultValueOfTypeName('UInt64 /*reylo 1*/'))\n)"), "{:?}", asked.borrow());
         // An ALTER is one of rows where each of its commands is, as the server's parse names them.
         let log = &asked;
+        // A command of no rows by its kind alone; an UPDATE and a DELETE are parsed as their text reads.
         let parse = |commands: &'static str| move |sent: &str| {
             log.borrow_mut().push(sent.to_string());
             match sent.strip_prefix(AST) {
-                Some(text) if text.starts_with("ALTER") => Ok(format!("AlterQuery  orders (children 2)\n ExpressionList (children 1)\n{commands}").lines().map(|line| vec![json!(line)]).collect()),
+                Some(text) if text.starts_with("ALTER") && !commands.is_empty() => Ok(format!("AlterQuery  orders (children 2)\n ExpressionList (children 1)\n{commands}").lines().map(|line| vec![json!(line)]).collect()),
                 _ => written(&[("Nullable(String)", true)], sent).map_or_else(|| orders(sent), Ok),
             }
         };
         asked.borrow_mut().clear();
-        let altered = run("ALTER TABLE orders UPDATE note = {note:Nullable(String)} WHERE id = {id:UInt64}", &parse("  AlterCommand UPDATE (children 2)"));
+        let altered = run("ALTER TABLE orders UPDATE note = {note:Nullable(String)} WHERE id = {id:UInt64}", &parse(""));
         assert_eq!((altered.cardinality, altered.diagnostics.len()), (Cardinality::None, 0), "{:?}", altered.diagnostics);
         // An ALTER's values see the names its WHERE gives, and are described with it.
-        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nFROM orders SELECT materialize(defaultValueOfTypeName('Nullable(String)')) WHERE id = materialize(defaultValueOfTypeName('UInt64'))"), "{:?}", asked.borrow());
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT note , CAST( materialize(defaultValueOfTypeName('Nullable(String)')), toTypeName(note)) WHERE id = materialize(defaultValueOfTypeName('UInt64'))\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nFROM orders SELECT materialize(defaultValueOfTypeName('Nullable(String) /*reylo 0*/')) WHERE id = materialize(defaultValueOfTypeName('UInt64 /*reylo 1*/'))"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT note , CAST( materialize(defaultValueOfTypeName('Nullable(String) /*reylo 0*/')), toTypeName(note)) WHERE id = materialize(defaultValueOfTypeName('UInt64 /*reylo 1*/'))\n)"), "{:?}", asked.borrow());
         asked.borrow_mut().clear();
-        let cut = run("ALTER TABLE orders DELETE WHERE id = {id:UInt64}", &parse("  AlterCommand DELETE (children 1)"));
+        let cut = run("ALTER TABLE orders DELETE WHERE id = {id:UInt64}", &parse(""));
         assert!(cut.diagnostics.is_empty(), "{:?}", cut.diagnostics);
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT 1 WHERE id = materialize(defaultValueOfTypeName('UInt64'))\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM orders SELECT 1 WHERE id = materialize(defaultValueOfTypeName('UInt64 /*reylo 0*/'))\n)"), "{:?}", asked.borrow());
         let added = run("ALTER TABLE orders ADD COLUMN z UInt8", &parse("  AlterCommand ADD_COLUMN (children 1)"));
         assert!(added.diagnostics[0].message.starts_with("Reylo types an ALTER TABLE that changes rows, with UPDATE or DELETE, and ADD COLUMN is neither, so if it is a migration"), "{}", added.diagnostics[0].message);
         let frozen = run("ALTER TABLE orders UPDATE note = '' WHERE 1, FREEZE", &parse("  AlterCommand UPDATE (children 2)\n  AlterCommand FREEZE_ALL"));
@@ -2896,7 +3102,7 @@ mod tests {
         assert_eq!(missing.diagnostics[0].message, "Unknown expression identifier `nope`. (UNKNOWN_IDENTIFIER)");
         // A parameter written to a column as it is declares a type the column keeps every value of.
         let lines = |sent: &str| match sent {
-            "DESCRIBE TABLE shop.`order lines`" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("total"), json!("Decimal(9, 2)"), json!("")], vec![json!("seen"), json!("UInt8"), json!("MATERIALIZED")], vec![json!("note"), json!("LowCardinality(String)"), json!("DEFAULT")]]),
+            "DESCRIBE TABLE `shop`.`order lines`" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("total"), json!("Decimal(9, 2)"), json!("")], vec![json!("seen"), json!("UInt8"), json!("MATERIALIZED")], vec![json!("note"), json!("LowCardinality(String)"), json!("DEFAULT")]]),
             _ => Ok(Vec::new()),
         };
         // The same table, and the types of the values a statement computes with a parameter.
@@ -2928,7 +3134,7 @@ mod tests {
         });
         assert!(fits.diagnostics.is_empty(), "{:?}", fits.diagnostics);
         // The values that compute with a parameter are described as one SELECT's columns, each on lines of its own.
-        assert!(described.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT\n(\n toDecimal32(materialize(defaultValueOfTypeName('Decimal(9, 2)')), 2)\n),\n(\n concat(materialize(defaultValueOfTypeName('String')), 'x') -- joined\n\n)\n)"), "{:?}", described.borrow());
+        assert!(described.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT\n(\n toDecimal32(materialize(defaultValueOfTypeName('Decimal(9, 2) /*reylo 4*/')), 2)\n),\n(\n concat(materialize(defaultValueOfTypeName('String /*reylo 5*/')), 'x') -- joined\n\n)\n)"), "{:?}", described.borrow());
         let format = run("INSERT INTO orders FORMAT JSONEachRow", &ok);
         assert!(format.diagnostics[0].message.starts_with("An INSERT … FORMAT takes its rows"));
         let ddl = run("CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id", &ok);
@@ -2940,7 +3146,7 @@ mod tests {
         let column = |name: &str, ty: &str| vec![json!(name), json!(ty), json!("")];
         // The table, and of the values a statement gives its columns what the server says: `values`.
         let server = |values: &'static [(&'static str, bool)]| move |sent: &str| match sent {
-            "DESCRIBE TABLE u" => Ok(vec![column("id", "UInt8"), column("a", "UInt8"), column("at", "DateTime64(3)"), column("n.a", "Array(UInt8)"), column("format", "String"), column("d", "Dynamic"), column("v", "Variant(UInt64, String)"), column("j", "JSON")]),
+            "DESCRIBE TABLE `u`" => Ok(vec![column("id", "UInt8"), column("a", "UInt8"), column("at", "DateTime64(3)"), column("n.a", "Array(UInt8)"), column("format", "String"), column("d", "Dynamic"), column("v", "Variant(UInt64, String)"), column("j", "JSON")]),
             _ => Ok(written(values, sent).unwrap_or_default()),
         };
         let refused = |sql: &str, values: &'static [(&'static str, bool)]| run(sql, &server(values)).diagnostics.iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message.clone())).collect::<Vec<_>>();
@@ -2974,11 +3180,7 @@ mod tests {
         let named = refused(sql, &[("DateTime64(3)", false), ("UInt64", true)]);
         assert_eq!(named, [("late".to_string(), "This value of the type UInt64 depends on a parameter and is written to the column a, of the type UInt8. ClickHouse converts a value of another type to the column's, and changes one the column cannot hold without an error. Give each parameter the value is computed from a type the column keeps, or convert the value in the statement, as CAST(… AS UInt8) does.".to_string())]);
         // And an ALTER's.
-        let parse = |sent: &str| match sent.strip_prefix(AST) {
-            Some(text) if text.starts_with("ALTER") => Ok("AlterQuery  u (children 2)\n ExpressionList (children 1)\n  AlterCommand UPDATE (children 2)".lines().map(|line| vec![json!(line)]).collect()),
-            _ => server(&[("UInt64", true)])(sent),
-        };
-        let altered = run("ALTER TABLE u UPDATE a = {x:UInt64} WHERE id = 1", &parse);
+        let altered = run("ALTER TABLE u UPDATE a = {x:UInt64} WHERE id = 1", &server(&[("UInt64", true)]));
         assert_eq!(altered.diagnostics[0].message, "{x:UInt64} is written as it is to the column a, of the type UInt8. ClickHouse converts a value of another type to the column's, and changes one the column cannot hold without an error. Declare the parameter as the column's type, {x:UInt8}.");
         // VALUES reads a value for a Dynamic by its text where the value is a parameter alone or opens with a
         // parenthesis or a bracket, and stores the placeholder's own text: what a call, a cast or an operator computes is stored.
@@ -3010,15 +3212,14 @@ mod tests {
             Ok(Vec::new())
         };
         run("INSERT INTO app . /* the table */ u (id) VALUES ({i:UInt8})", &logged);
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE TABLE app.u"), "{:?}", asked.borrow());
-        assert_eq!((unquoted("`x\\\\y`"), unquoted("`a``b`"), unquoted("\"a\\\"b\""), unquoted("plain")), ("x\\y".to_string(), "a`b".to_string(), "a\"b".to_string(), "plain".to_string()));
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE TABLE `app`.`u`"), "{:?}", asked.borrow());
         // The settings an INSERT names before its rows are those its values are computed with.
         asked.borrow_mut().clear();
         run("INSERT INTO u (id, a) SETTINGS async_insert = 1 VALUES ({i:UInt8}, {x:UInt8} + 0)", &logged);
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT\n(\n materialize(defaultValueOfTypeName('UInt8')) + 0\n)\nSETTINGS async_insert = 1\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT\n(\n materialize(defaultValueOfTypeName('UInt8 /*reylo 1*/')) + 0\n)\nSETTINGS async_insert = 1\n)"), "{:?}", asked.borrow());
         asked.borrow_mut().clear();
         run("INSERT INTO u (id, a) SETTINGS async_insert = 1 SELECT 1, {x:UInt8}", &logged);
-        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nSELECT * FROM (\nSELECT 1, materialize(defaultValueOfTypeName('UInt8'))\n) SETTINGS async_insert = 1"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nSELECT * FROM (\nSELECT 1, materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/'))\n) SETTINGS async_insert = 1"), "{:?}", asked.borrow());
         // A name with a line break in it would break the server's description of the statement.
         let sql = "INSERT INTO u (id, a) SELECT 1 AS `one\\n      CONSTANT id: 9`, {x:UInt8}";
         assert_eq!(refused(sql, &[]), [("`one\\n      CONSTANT id: 9`".to_string(), "This name holds a control character or an escape, and the server's description of the statement writes a name as it is, a line break included, so Reylo cannot read what the statement writes. Write the name without it.".to_string())]);
@@ -3029,7 +3230,7 @@ mod tests {
         let inferring = |on: &'static str| move |sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(KEEPS_NULLABLE), json!("0")], vec![json!(INFERS), json!(on)]]) } else { server(&[("UInt8", false), ("String", true)])(sent) };
         let sql = "INSERT INTO u (id, d) SELECT 1, {s:String}";
         assert!(run(sql, &inferring("0")).diagnostics.is_empty());
-        assert_eq!(run(sql, &inferring("1")).diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["{s:String} is in a value of the type String that is written to the column d, of the type Dynamic. ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is for this statement, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off, or give the value a type that is no text."]);
+        assert_eq!(run(sql, &inferring("1")).diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["{s:String} is in a value of the type String that is written to the column d, of the type Dynamic. ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is in the type check's session or in the statement's SETTINGS, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off there, or give the value a type that is no text."]);
         assert_eq!(run("INSERT INTO u (id, d) SELECT 1, {s:String} SETTINGS cast_string_to_dynamic_use_inference = 1", &inferring("0")).diagnostics.len(), 1);
         assert_eq!(run("INSERT INTO u (id, d) SELECT 1, {s:String} SETTINGS `cast_string_to_dynamic_use_inference` = 1", &inferring("0")).diagnostics.len(), 1);
         assert!(run("INSERT INTO u (id, d) SELECT 1, {n:UInt64}", &|sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(INFERS), json!("1")]]) } else { server(&[("UInt8", false), ("UInt64", true)])(sent) }).diagnostics.is_empty());
@@ -3039,7 +3240,7 @@ mod tests {
             asked.borrow_mut().push(sent.to_string());
             server(&[("UInt8", true)])(sent)
         });
-        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nSELECT\n(\n materialize(defaultValueOfTypeName('UInt8')) + 0 \n)\nFROM u\nSETTINGS prefer_column_name_to_alias = 1, max_threads = 2"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN QUERY TREE\nSELECT\n(\n materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')) + 0 \n)\nFROM `u`\nSETTINGS prefer_column_name_to_alias = 1, max_threads = 2"), "{:?}", asked.borrow());
         // A table the server does not know is the server's error, not a column the text does not name.
         let unknown = |sent: &str| if sent.starts_with("DESCRIBE TABLE") || sent.starts_with(PIPELINE) { Err(error("Code: 60. DB::Exception: Unknown table expression identifier 'nope'. (UNKNOWN_TABLE) (version 26.9)", "60")) } else { Ok(Vec::new()) };
         assert_eq!(run("INSERT INTO nope (id) VALUES ({i:UInt8})", &unknown).diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["Unknown table expression identifier 'nope'. (UNKNOWN_TABLE)"]);
@@ -3048,7 +3249,7 @@ mod tests {
         assert_eq!(refused(sql, &[]), [(sql.to_string(), "Reylo cannot read the type of a value this statement writes with a parameter, so nothing would hold the value to its column.".to_string())]);
         // A table described without each column's kind, as a session's describe_compact_output gives it, says no order of its own.
         let compact = |sent: &str| match sent {
-            "DESCRIBE TABLE u" => Ok(vec![vec![json!("id"), json!("UInt8")], vec![json!("a"), json!("UInt8")]]),
+            "DESCRIBE TABLE `u`" => Ok(vec![vec![json!("id"), json!("UInt8")], vec![json!("a"), json!("UInt8")]]),
             _ => Ok(Vec::new()),
         };
         let unplaced = run("INSERT INTO u VALUES ({i:UInt8}, {x:UInt8})", &compact);
@@ -3062,7 +3263,7 @@ mod tests {
         let column = |name: &str, ty: &str| vec![json!(name), json!(ty), json!("")];
         let server = |values: Vec<(&'static str, String)>| {
             move |sent: &str| match sent {
-                "DESCRIBE TABLE t" => Ok(vec![column("id", "UInt8"), column("n", "UInt8"), column("role", "Enum8('new' = 1, 'paid' = 2)"), column("v", "Variant(UInt64, String)"), column("name", "String"), column("was", "Nullable(Enum8('new' = 1, 'paid' = 2))")]),
+                "DESCRIBE TABLE `t`" => Ok(vec![column("id", "UInt8"), column("n", "UInt8"), column("role", "Enum8('new' = 1, 'paid' = 2)"), column("v", "Variant(UInt64, String)"), column("name", "String"), column("was", "Nullable(Enum8('new' = 1, 'paid' = 2))")]),
                 _ => Ok(told(&values, sent).unwrap_or_default()),
             }
         };
@@ -3085,7 +3286,7 @@ mod tests {
             assert_eq!(refused(sql, vec![("UInt64", computed_with(0, name, "UInt64", &["UInt8"]))]), [format!("{{a:UInt8}} is in a value of the type UInt64 that is written to the column n, of the type UInt8. {converts} Convert the value in the statement, as CAST(… AS UInt8) does.")], "{sql}");
         }
         // And neither is a sum with a column or a constant of a type the column does not keep.
-        let sum = |operand: &str| format!("      FUNCTION id: 10, function_name: plus, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 11, nodes: 2\n            {operand}\n            FUNCTION id: 13, function_name: materialize, function_type: ordinary, result_type: UInt8");
+        let sum = |operand: &str| format!("      FUNCTION id: 10, function_name: plus, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 11, nodes: 2\n            {operand}\n            STAND-IN 13 UInt8");
         assert!(refused("UPDATE t SET n = id + {by:UInt8} WHERE id = 1", vec![("UInt64", sum("COLUMN id: 12, column_name: id, result_type: UInt8, source_id: 3"))]).is_empty());
         for operand in ["COLUMN id: 12, column_name: big, result_type: UInt64, source_id: 3", "CONSTANT id: 12, constant_value: UInt64_1000, constant_value_type: UInt16"] {
             assert_eq!(refused("UPDATE t SET n = big + {by:UInt8} WHERE id = 1", vec![("UInt64", sum(operand))]), [format!("{{by:UInt8}} is in a value of the type UInt64 that is written to the column n, of the type UInt8. {converts} Convert the value in the statement, as CAST(… AS UInt8) does.")], "{operand}");
@@ -3149,7 +3350,7 @@ mod tests {
             move |sent: &str| {
                 asked.borrow_mut().push(sent.to_string());
                 match sent {
-                    "DESCRIBE TABLE u" => Ok(vec![column("id", "UInt8"), column("a", "UInt8"), column("at", "DateTime64(3)"), column("d", "Dynamic"), column("j", "JSON")]),
+                    "DESCRIBE TABLE `u`" => Ok(vec![column("id", "UInt8"), column("a", "UInt8"), column("at", "DateTime64(3)"), column("d", "Dynamic"), column("j", "JSON")]),
                     _ => Ok(written(values, sent).unwrap_or_default()),
                 }
             }
@@ -3161,7 +3362,7 @@ mod tests {
         let sql = "INSERT INTO u SELECT {i:UInt8} AS id, {x:UInt64} total, now64(3) FROM numbers(1) UNION ALL (SELECT 1, {y:Int16}, now64(3))";
         assert_eq!(refused(sql, &[("UInt8", true), ("UInt64", true), ("DateTime64(3)", false)]), [(sql.to_string(), format!("The statement writes a value of the type UInt64 that depends on a parameter to the column a, of the type UInt8. {kept}"))]);
         for question in [DESCRIBE, TREE] {
-            let select = "SELECT materialize(defaultValueOfTypeName('UInt8')) AS id, materialize(defaultValueOfTypeName('UInt64')) total, now64(3) FROM numbers(1) UNION ALL (SELECT 1, materialize(defaultValueOfTypeName('Int16')), now64(3))";
+            let select = "SELECT materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')) AS id, materialize(defaultValueOfTypeName('UInt64 /*reylo 1*/')) total, now64(3) FROM numbers(1) UNION ALL (SELECT 1, materialize(defaultValueOfTypeName('Int16 /*reylo 2*/')), now64(3))";
             assert!(asked.borrow().iter().any(|s| s.strip_prefix(question).is_some_and(|rest| rest.trim_end_matches("\n)") == select)), "{:?}", asked.borrow());
         }
         // The one parameter of a SELECT is the one a value depends on.
@@ -3188,14 +3389,16 @@ mod tests {
         let constant = |top: &'static str, types: [&'static str; 2], named: bool| move |sent: &str| match sent.strip_prefix(DESCRIBE).or(sent.strip_prefix(TREE)) {
             Some(text) if text.contains("materialize(") => Err(error("Code: 44. DB::Exception: Illegal column. (ILLEGAL_COLUMN) (version 26.9)", "44")),
             // The value's tree: a function at its top, whose last argument is the type a CAST names, written or computed.
-            Some(_) if sent.starts_with(TREE) => Ok(format!(
-                "QUERY id: 0\n  PROJECTION COLUMNS\n    s UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n        EXPRESSION\n          FUNCTION id: 3, function_name: {top}, function_type: ordinary, result_type: UInt8\n            ARGUMENTS\n              LIST id: 4, nodes: 2\n                CONSTANT id: 6, constant_value: UInt64_1, constant_value_type: UInt8\n                  EXPRESSION\n                    FUNCTION id: 7, function_name: CAST, function_type: ordinary, result_type: UInt8\n                CONSTANT id: 8, constant_value: 'UInt8', constant_value_type: String{}",
-                if named { "" } else { "\n                  EXPRESSION\n                    FUNCTION id: 9, function_name: if, function_type: ordinary, result_type: String" }
+            Some(text) if sent.starts_with(TREE) => Ok(format!(
+                "QUERY id: 0\n  PROJECTION COLUMNS\n    s UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n        EXPRESSION\n          FUNCTION id: 3, function_name: {top}, function_type: ordinary, result_type: UInt8\n            ARGUMENTS\n              LIST id: 4, nodes: 2\n                CONSTANT id: 6, constant_value: UInt64_1, constant_value_type: UInt8\n                  EXPRESSION\n                    FUNCTION id: 7, function_name: CAST, function_type: ordinary, result_type: UInt8\n                      ARGUMENTS\n                        LIST id: 10, nodes: 2\n                          CONSTANT id: 11, constant_value: UInt64_1, constant_value_type: UInt8\n                          CONSTANT id: 12, constant_value: 'UInt8 /*reylo 0*/', constant_value_type: String\n                CONSTANT id: 8, constant_value: 'UInt8', constant_value_type: String{}{}",
+                if named { "" } else { "\n                  EXPRESSION\n                    FUNCTION id: 9, function_name: if, function_type: ordinary, result_type: String" },
+                // The SETTINGS the SELECT ends with, as its tree writes them.
+                text.rsplit_once("SETTINGS ").map(|(_, set)| format!("\n  SETTINGS {}", set.replace(' ', ""))).unwrap_or_default()
             )
             .lines()
             .map(|line| vec![json!(line)])
             .collect()),
-            Some(text) => Ok(vec![vec![json!("s"), json!(types[usize::from(text.contains("CAST(2, 'UInt8')"))])]]),
+            Some(text) => Ok(vec![vec![json!("s"), json!(types[usize::from(text.contains("CAST(2, 'UInt8 /*reylo 0*/')"))])]]),
             None => server(&[])(sent),
         };
         let messages = |sql: &str, answer: &dyn Fn(&str) -> Result<Vec<Vec<Value>>, DbError>| run(sql, answer).diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>();
@@ -3208,8 +3411,13 @@ mod tests {
         assert!(messages("INSERT INTO u (at) SELECT CAST(toTimeZone(now(), {n:UInt8}) AS DateTime)", &constant("_CAST", ["DateTime('UTC')", "DateTime('Asia/Tokyo')"], true)).is_empty());
         // And a CAST names its value's type only where the server has it keep no nullability of its value's.
         let keeping = |sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(KEEPS_NULLABLE), json!("1")]]) } else { constant("CAST", ["UInt8", "UInt8"], true)(sent) };
-        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8)", &keeping), ["{n:UInt8} is in a value that is written to the column id, of the type UInt8. ClickHouse reads a parameter of this statement as a constant, and the type of a value computed with one may change with the parameter's value. A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on for this statement: turn it off."]);
+        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8)", &keeping), ["{n:UInt8} is in a value that is written to the column id, of the type UInt8. ClickHouse reads a parameter of this statement as a constant, and the type of a value computed with one may change with the parameter's value. A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on in the type check's session or in the statement's SETTINGS: turn it off there."]);
         assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 1", &constant("CAST", ["UInt8", "UInt8"], true)).len(), 1);
+        // A clause that turns it off leaves the session's on, since the tree tells it from no text another
+        // setting is given; it is off where the session has it so, and a setting the statement only names is none it sets.
+        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 0", &keeping).len(), 1);
+        assert!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 0", &constant("CAST", ["UInt8", "UInt8"], true)).is_empty());
+        assert!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) -- cast_keep_nullable is off\n", &constant("CAST", ["UInt8", "UInt8"], true)).is_empty());
         let either = messages("INSERT INTO u (id) SELECT CAST(x AS {n:UInt8})", &constant("CAST", ["UInt8", "UInt16"], true));
         assert_eq!(either.len(), 1, "{either:?}");
         assert!(either[0].starts_with("{n:UInt8} is in a value of the type UInt16 that is written to the column id, of the type UInt8."), "{}", either[0]);
@@ -3239,7 +3447,7 @@ mod tests {
         // The first row as a SELECT, its parameter a column. A row that writes a DEFAULT, or a map
         // as VALUES alone reads one, is no SELECT, and is asked nothing.
         let sent = asked.borrow();
-        assert!(sent.iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, u) SELECT materialize(defaultValueOfTypeName('UInt8')), generateUUIDv4()"), "{sent:?}");
+        assert!(sent.iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, u) SELECT materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), generateUUIDv4()"), "{sent:?}");
         assert!(!sent.iter().any(|s| s.starts_with(PIPELINE) && (s.contains("DEFAULT") || s.contains("'a'"))), "{sent:?}");
         drop(sent);
         // VALUES reads a value for a Variant by the column's type, and a SELECT by the value's own: a 5 is
@@ -3249,7 +3457,7 @@ mod tests {
         let variant = |sent: &str| {
             asked.borrow_mut().push(sent.to_string());
             match sent {
-                "DESCRIBE TABLE t" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("v"), json!("Variant(String, UInt64)"), json!("")]]),
+                "DESCRIBE TABLE `t`" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("v"), json!("Variant(String, UInt64)"), json!("")]]),
                 _ if sent.starts_with(PIPELINE) && sent.contains("SELECT") => Err(error("Code: 70. DB::Exception: Cannot convert. (CANNOT_CONVERT_TYPE) (version 26.9)", "70")),
                 _ if sent.starts_with(DESCRIBE) && sent.contains("nonexistent") => Err(error("Code: 47. DB::Exception: Unknown expression or function identifier `nonexistent`. (UNKNOWN_IDENTIFIER) (version 26.9)", "47")),
                 _ => Ok(Vec::new()),
@@ -3257,8 +3465,8 @@ mod tests {
         };
         let read = run("INSERT INTO t (id, v) VALUES (1, 5), ({id:UInt8}, 'x')", &variant);
         assert!(read.diagnostics.is_empty(), "{:?}", read.diagnostics);
-        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, v) VALUES (1, 5), (materialize(defaultValueOfTypeName('UInt8')), 'x')"), "{:?}", asked.borrow());
-        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1, 5\n)") && asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT materialize(defaultValueOfTypeName('UInt8')), 'x'\n)"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, v) VALUES (1, 5), (materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x')"), "{:?}", asked.borrow());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1, 5\n)") && asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x'\n)"), "{:?}", asked.borrow());
         let sql = "INSERT INTO t (id, v) VALUES (1, 5), (2, nonexistent + 1)";
         let unknown = run(sql, &variant);
         assert_eq!(unknown.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect::<Vec<_>>(), ["(2, nonexistent + 1)"]);
@@ -3268,7 +3476,7 @@ mod tests {
     fn a_long_list_of_rows_and_a_word_against_a_placeholder_are_read() {
         // A column named as a clause is, a table named as one, and rows by the thousand.
         let table = |sent: &str| match sent {
-            "DESCRIBE TABLE format" => Ok(vec![vec![json!("id"), json!("UInt32"), json!("")], vec![json!("values"), json!("String"), json!("")]]),
+            "DESCRIBE TABLE `format`" => Ok(vec![vec![json!("id"), json!("UInt32"), json!("")], vec![json!("values"), json!("String"), json!("")]]),
             _ => Ok(Vec::new()),
         };
         let rows: String = (0..4000).map(|i| format!("({i}, 'a (b), c')")).collect::<Vec<_>>().join(", ");
@@ -3300,7 +3508,7 @@ mod tests {
             assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
             asked.borrow().iter().find(|s| s.starts_with(DESCRIBE)).cloned().unwrap_or_default()
         };
-        assert_eq!(described("DELETE FROM t ON CLUSTER main IN PARTITION tuple() WHERE id = {id:UInt64}"), "DESCRIBE (\nSELECT 1 FROM t  WHERE ( tuple() ) IS NOT NULL AND id = materialize(defaultValueOfTypeName('UInt64'))\n)");
+        assert_eq!(described("DELETE FROM t ON CLUSTER main IN PARTITION tuple() WHERE id = {id:UInt64}"), "DESCRIBE (\nSELECT 1 FROM t  WHERE ( tuple() ) IS NOT NULL AND id = materialize(defaultValueOfTypeName('UInt64 /*reylo 0*/'))\n)");
         // Each value an UPDATE writes is converted to its column's type, as the UPDATE converts it.
         assert_eq!(described("UPDATE t ON CLUSTER 'c' SET a = 1 IN PARTITION ID '2024' WHERE id = 1"), "DESCRIBE (\nFROM t  SELECT a , CAST( 1, toTypeName(a)) WHERE ( '2024' ) IS NOT NULL AND id = 1\n)");
         // A partition's id is the statement's to write: no check can stand a value in for a parameter there.
@@ -3314,15 +3522,33 @@ mod tests {
         assert!(refused.diagnostics[0].message.starts_with("Reylo checks a DELETE or an UPDATE as the SELECT of the rows it changes and the values it writes, and it cannot read this one as that SELECT (Syntax error: failed at position 20 (x). (SYNTAX_ERROR)), so nothing would check it."), "{}", refused.diagnostics[0].message);
         // An ALTER of several commands, each of which would be a SELECT of its own; a temporary table's reads as any other's.
         let parse = |commands: &'static str| move |sent: &str| match sent.strip_prefix(AST) {
-            Some(text) if text.starts_with("ALTER") => Ok(format!("AlterQuery  t (children 2)\n ExpressionList (children 1)\n{commands}").lines().map(|line| vec![json!(line)]).collect()),
+            Some(text) if text.starts_with("ALTER") && !commands.is_empty() => Ok(format!("AlterQuery  t (children 2)\n ExpressionList (children 1)\n{commands}").lines().map(|line| vec![json!(line)]).collect()),
             _ => ok(sent),
         };
         let several = run("ALTER TABLE t UPDATE a = 1 WHERE 1, DELETE WHERE 0", &parse("  AlterCommand UPDATE (children 2)\n  AlterCommand DELETE (children 1)"));
         assert_eq!(several.diagnostics[0].message, "Reylo types an ALTER TABLE of one command, an UPDATE or a DELETE, and this one has 2: write each as a statement of its own.");
         asked.borrow_mut().clear();
-        let temporary = run("ALTER TEMPORARY TABLE t UPDATE a = 1 WHERE id = 1", &parse("  AlterCommand UPDATE (children 2)"));
+        let temporary = run("ALTER TEMPORARY TABLE t UPDATE a = 1 WHERE id = 1", &parse(""));
         assert!(temporary.diagnostics.is_empty(), "{:?}", temporary.diagnostics);
         assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM t SELECT a , CAST( 1, toTypeName(a)) WHERE id = 1\n)"), "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn a_write_s_parse_names_its_table_its_columns_and_its_assignments() {
+        let read = |ast: &str| target(&ast.lines().collect::<Vec<_>>()).unwrap();
+        // An INSERT's parse writes a quote and a backslash in a name after a backslash, and an UPDATE's as they are.
+        let insert = read("InsertQuery   (children 3)\n Identifier db\n Identifier it\\'s\n ExpressionList (children 2)\n  Identifier a\\'b\n  Identifier c\\\\d");
+        assert_eq!(insert.table.as_deref(), Some("`db`.`it's`"));
+        assert!(matches!(&insert.listed, Listed::Names(names) if names == &["a'b", "c\\d"]), "{:?}", insert.table);
+        let update = read("UpdateQuery  it's (children 3)\n Identifier it's\n Literal UInt64_1\n ExpressionList (children 2)\n  Assignment a'b (children 1)\n   Literal UInt64_1\n  Assignment c\\d (children 1)\n   Literal UInt64_2");
+        assert_eq!((update.table.as_deref(), update.assigned.clone(), update.lightweight), (Some("`it's`"), vec!["a'b".to_string(), "c\\d".to_string()], true));
+        let altered = read("AlterQuery  t (children 2)\n ExpressionList (children 1)\n  AlterCommand UPDATE (children 2)\n   Literal UInt64_1\n   ExpressionList (children 1)\n    Assignment a\\'b (children 1)\n     Literal UInt64_1\n Identifier t");
+        assert_eq!((altered.table.as_deref(), altered.assigned.clone(), altered.lightweight), (Some("`t`"), vec!["a'b".to_string()], false));
+        // A name's spaces are its own, at its end too.
+        let spaced = read("InsertQuery   (children 2)\n Identifier t\n ExpressionList (children 2)\n  Identifier a \n  Identifier a");
+        assert!(matches!(&spaced.listed, Listed::Names(names) if names == &["a ", "a"]));
+        // A node with other children than it counts is no parse the engine reads.
+        assert!(target(&["InsertQuery   (children 2)", " Identifier t"]).is_none());
     }
 
     #[test]

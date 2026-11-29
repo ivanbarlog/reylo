@@ -28,7 +28,7 @@ table_function.sql: many (count: UInt8) -> { number: UInt64, twice: UInt64 }
 top_k.sql: one (k: UInt8) -> { top: String(UTF-8, ill-formed)[] }
 transform_arrays.sql: many (from: String(UTF-8, ill-formed)[], to: String(UTF-8, ill-formed)[]) -> { mapped: String(UTF-8, ill-formed) }
 unit_text.sql: many (unit: String(UTF-8, ill-formed)) -> { age: Int64 }
-value_alone.sql: many (x: UInt8) -> { CAST(1, 'UInt8'): UInt8 } value
-value_expression.sql: one (x: UInt32) -> { plus(max(id), CAST(1, 'UInt32')): UInt64 } value
+value_alone.sql: many (x: UInt8) -> { CAST(1, 'UInt8 /*reylo 0*/'): UInt8 } value
+value_expression.sql: one (x: UInt32) -> { plus(max(id), CAST(1, 'UInt32 /*reylo 0*/')): UInt64 } value
 with.sql: many (than: UInt8) -> { id: UInt64, older: UInt8, by: Int16 }
 zone_text.sql: many (zone: String(UTF-8, ill-formed)) -> { day: Date, n: UInt64 }

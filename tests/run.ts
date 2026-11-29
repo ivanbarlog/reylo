@@ -1,6 +1,6 @@
 // `execute` and `executeSync` (src/execute.ts) on a query module a test writes by hand, which names
 // its dialect: it runs with that dialect's half of the run time, as `defineQuery` gives it one, and
-// with `js.codecs`'s, as a build step passes it where the module holds a codec. A
+// with `js.codecs`'s and every value check, as a build step passes them where the module needs them. A
 // module with Reylo's placeholders and no `text` is compiled first, as a build step compiles one,
 // by the engine's lexer (`handWritten`): the run time takes a statement without it as written.
 import * as run from "../src/execute.ts";
@@ -10,8 +10,9 @@ import { sqlite, sqliteDrivers } from "../src/decode-sqlite.ts";
 import { clickhouse } from "../src/decode-clickhouse.ts";
 import { codecRuntime } from "../src/codecs.ts";
 import { postgresTypes } from "../src/postgres-types.ts";
-import { allReaders, installPostgresTypes, installReaders, numbersInJson, withKinds, writeJson } from "../src/values.ts";
+import { allReaders, installPostgresTypes, installReaders, numbersInJson, withinDimensions, withKinds, writeJson } from "../src/values.ts";
 import type { ClientFor, Dialect, ParamsInput, SyncClientFor } from "../src/execute.ts";
+import { allValueChecks } from "../src/value-checks.ts";
 import { handWritten } from "./helpers.ts";
 
 /** A query module as a test writes it: its dialect, and no runtime. */
@@ -32,7 +33,7 @@ function runnable<D extends Dialect>(q: QueryModule<D>): run.QueryModule<D> {
   let m = withRuntime.get(q);
   if (!m) {
     const compiled = q.text && q.order ? q : handWritten(q.sql, q.dialect, q.params);
-    withRuntime.set(q, (m = { ...q, inputs: withKinds(q.inputs, q.dialect), text: compiled.text, order: compiled.order, marks: compiled.marks, runtime: RUNTIMES[q.dialect], codecRuntime, jsonNumbers: numbersInJson, jsonWriter: writeJson, drivers: DRIVERS[q.dialect] } as run.QueryModule));
+    withRuntime.set(q, (m = { ...q, inputs: withKinds(q.inputs, q.dialect), text: compiled.text, order: compiled.order, marks: compiled.marks, runtime: RUNTIMES[q.dialect], codecRuntime, jsonNumbers: numbersInJson, jsonWriter: writeJson, valueChecks: q.valueChecks ?? allValueChecks, dimensions: q.dimensions ?? withinDimensions, drivers: DRIVERS[q.dialect] } as run.QueryModule));
   }
   return m as run.QueryModule<D>;
 }

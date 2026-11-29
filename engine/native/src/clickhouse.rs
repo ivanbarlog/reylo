@@ -166,7 +166,7 @@ impl Connection {
         }
         match analyzed {
             Ok(analysis) => Ok((analysis, judged)),
-            Err(ReplayError::Host(e)) if e.0.starts_with("the query did not reach the server") => Err(json!({ "status": "unreachable", "message": e.0.lines().next().unwrap_or_default() })),
+            Err(ReplayError::Host(e)) if e.kind == crate::HostErrorKind::Lost => Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() })),
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }

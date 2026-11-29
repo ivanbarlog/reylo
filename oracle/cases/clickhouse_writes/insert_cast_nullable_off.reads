@@ -1,0 +1,1 @@
+SELECT count() > 0 FROM users WHERE id = 93 AND age = CAST(tupleElement(tuple(1, {x:Nullable(UInt8)}), {i:UInt8}) AS UInt8)

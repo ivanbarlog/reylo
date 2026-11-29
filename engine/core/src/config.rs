@@ -96,16 +96,16 @@ pub struct Codecs {
     /// `BLOB`. A `string` is their base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<BytesCodec>,
-    /// A date: `date`, MySQL's `DATE`, a SQLite column declared `DATE`.
+    /// A date: `date` and MySQL's `DATE`. SQLite has no date type, and enforces no declared
+    /// type that names one, so no SQLite column takes this codec, nor `time`'s or `datetime`'s.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<DateCodec>,
-    /// A time of day with no zone: Postgres's `time`, a SQLite column declared
-    /// `TIME`. One that keeps its offset (`timetz`) keeps its text.
+    /// A time of day with no zone: Postgres's `time`. One that keeps its offset (`timetz`)
+    /// keeps its text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<TimeCodec>,
     /// A date and time of day as a wall clock reads, with no zone: Postgres's `timestamp`,
-    /// MySQL's `DATETIME` and `TIMESTAMP`, a SQLite column declared
-    /// `DATETIME` or `TIMESTAMP`.
+    /// MySQL's `DATETIME` and `TIMESTAMP`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datetime: Option<DateTimeCodec>,
     /// An instant: Postgres's `timestamptz`.

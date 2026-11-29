@@ -20,10 +20,11 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
   if (code === undefined) return false;
   switch (dialect) {
     case "postgres":
-      return code === "55000" || code === "26000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
+      return code === "55000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
     case "mysql": {
       const name = /^\d+$/.test(code) ? mysqlNames().get(Number(code)) : undefined;
-      if (name !== undefined) return !MYSQL_SERVER.has(name) && !(name === "ER_UNKNOWN_ERROR" && message !== undefined && vitessState(message));
+      if (name === "ER_UNKNOWN_ERROR") return ["03", "05", "09", "12"].includes(vitessClass(message) ?? "");
+      if (name !== undefined) return !MYSQL_SERVER.has(name);
       return /^\d+$/.test(code) && sqlState !== undefined && /^(42|22|21|0A|3D)...$/.test(sqlState);
     }
     case "clickhouse": {
@@ -39,14 +40,14 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
 export function keptError(dialect: Dialect, code: string, message?: string): boolean {
   if (!statementError(dialect, code, undefined, message)) return false;
   if (dialect === "postgres") return code !== "42501";
-  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!);
+  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!) && (code !== "1105" || ["03", "12"].includes(vitessClass(message) ?? ""));
   if (dialect === "clickhouse") return ![CLICKHOUSE_PRIVILEGE, CLICKHOUSE_INFERRED].some((list) => list.has(clickhouseNames().get(Number(code))!));
   return true;
 }
 
-/** Whether a Vitess message is about a tablet's or the cluster's state rather than the statement (engine/native/src/server_errors.rs, `vitess_state`). */
-function vitessState(message: string): boolean {
-  return ["no healthy tablet available", "found no available tablet", "operation not allowed in state", "there may be a reparent operation in progress", "current keyspace is being resharded", "tx engine can't accept new connections", "code = Unavailable"].some((words) => message.includes(words));
+/** The class of the Vitess code a message opens with, as `12` of `VT12001`, which tells an `ER_UNKNOWN_ERROR` of the statement's from one of the moment (engine/native/src/server_errors.rs, `UNKNOWN_ERROR`). */
+function vitessClass(message: string | undefined): string | undefined {
+  return message === undefined ? undefined : /^VT(\d\d)\d{3}:/.exec(message)?.[1];
 }
 
 let mysqlByNumber: Map<number, string> | undefined;

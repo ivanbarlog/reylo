@@ -9,7 +9,7 @@
 //! answer is noted by the server that gave it (`X-ClickHouse-Server-Display-Name`), so that a caller
 //! can tell an analysis whose answers came from more than one ([`Server::answered`]).
 
-use crate::{server_errors, AnswerCache, Analysis, Answerer, DbError, HostError, ReplayError};
+use crate::{server_errors, AnswerCache, Analysis, Answerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use reylo_engine_clickhouse::Clickhouse;
 use reylo_engine_core::database::Database;
 use serde_json::Value;
@@ -271,7 +271,7 @@ impl Answerer<Describe> for Answers<'_> {
     type Error = HostError;
 
     fn describe(&mut self, sql: &str) -> Result<Result<Describe, DbError>, HostError> {
-        Err(HostError(format!("the ClickHouse engine asked to describe {sql}, which it asks as a query")))
+        Err(HostError::new(Kind::Host, format!("the ClickHouse engine asked to describe {sql}, which it asks as a query")))
     }
 
     fn query(&mut self, sql: &str, _params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
@@ -282,9 +282,12 @@ impl Answerer<Describe> for Answers<'_> {
             // Any other, as a query cancelled, a timeout, the server's memory or its limit on
             // queries, or a remote source `s3()` reads unreachable: not the statement's, so nothing
             // is kept as its error, and the next analysis asks again.
-            Ok(Outcome::Refused { message, .. }) => Err(HostError(format!("The server failed the analysis of this statement for a reason of its own, so run it again: {}", plain(&message)))),
-            Ok(Outcome::Foreign(what)) => Err(HostError(format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not", self.0.place()))),
-            Err(e) => Err(HostError(format!("the query did not reach the server: {e}"))),
+            Ok(Outcome::Refused { message, code, .. }) => {
+                let error = HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {}", plain(&message)));
+                Err(HostError { code, ..error })
+            }
+            Ok(Outcome::Foreign(what)) => Err(HostError::new(Kind::Host, format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not", self.0.place()))),
+            Err(e) => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {e}"))),
         }
     }
 }
@@ -449,7 +452,7 @@ mod tests {
             serving.join().unwrap();
             match (answered, statements) {
                 (Ok(Err(e)), Some(code)) => assert_eq!(e.code.as_deref(), Some(code)),
-                (Err(HostError(message)), None) => assert!(message.starts_with("The server failed the analysis of this statement for a reason of its own, so run it again: ") && !message.contains("Code: ") && message.ends_with(')'), "{message}"),
+                (Err(HostError { kind: Kind::Transient, message, .. }), None) => assert!(message.starts_with("The server failed the analysis of this statement for a reason of its own, so run it again: ") && !message.contains("Code: ") && message.ends_with(')'), "{message}"),
                 (other, _) => panic!("{other:?}"),
             }
         }

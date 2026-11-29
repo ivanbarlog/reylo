@@ -9,8 +9,8 @@ import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
 import { libraryProblem, sourceName } from "./project.ts";
 import { rowSource } from "./row.ts";
-import { columnKind, holdsRareKind, READER_EXPORTS, scalarKinds } from "./values.ts";
-import { jsonNumbers } from "./render.ts";
+import { columnKind, holdsArray, holdsJsonArray, holdsRareKind, READER_EXPORTS, scalarKinds } from "./values.ts";
+import { jsonNumbers, lastOfEachName } from "./render.ts";
 import { analysisWithBases, analysisWithNestedArrays, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { planLibraries, planOf, type Codecs, type Library, type Plan } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
@@ -172,6 +172,32 @@ function writesJson({ analysis }: ModuleInput): boolean {
   return analysis.params.some((p) => p.members !== undefined || p.type.kind === "json" || (p.type.kind === "array" && p.type.element.type.kind === "json"));
 }
 
+/**
+ * Whether a Postgres column the row holds holds an array the run time holds to its dimensions
+ * (src/decode.ts, `postgresRows`): any array, or under allow_nested_arrays one of JSON alone, which
+ * nests no further.
+ */
+function holdsArrays({ analysis, dialect, allowNestedArrays }: ModuleInput): boolean {
+  // The last column of each name, whose value the row holds, as the run time reads it.
+  return dialect === "postgres" && lastOfEachName(analysis.columns).some((c) => (allowNestedArrays ? holdsJsonArray : holdsArray)(columnKind(c.type, dialect)));
+}
+
+/**
+ * The checks of a parameter's value its statement needs (src/value-checks.ts), by the kinds its
+ * parameters bind, as the run time asks for them (src/execute.ts, `checkValue`): a date or a time,
+ * binary data, and a NaN or an infinity, which MySQL and SQLite hold for no parameter and Postgres
+ * for none but a float's or a numeric's. A structured parameter's members are checked by `checks`.
+ */
+function moduleValueChecks(m: ModuleInput): (readonly [check: string, piece: string])[] {
+  const kinds = Object.values(moduleInputs(m)).filter((i) => i.members === undefined).map((i) => i.kind ?? "");
+  const nonFinite = m.dialect === "mysql" || m.dialect === "sqlite" ? kinds.length > 0 : m.dialect === "postgres" && m.analysis.params.some((p) => p.members === undefined && (p.type.kind === "float" || p.type.kind === "decimal"));
+  return [
+    ...(kinds.some((k) => /\b(?:timestamptz|timestamp|date)\b/.test(k)) ? [["time", "timeCheck"] as const] : []),
+    ...(kinds.some((k) => /\bbytes\b/.test(k)) ? [["binary", "binaryCheck"] as const] : []),
+    ...(nonFinite ? [["nonFinite", "nonFiniteCheck"] as const] : []),
+  ];
+}
+
 /** The text of a statement's module: its imports, its exports, and the definition of its query, field by field. */
 export function moduleCode(m: ModuleInput): string {
   const { pieces, imports } = moduleImports(m);
@@ -207,7 +233,7 @@ export function trimmedStatement(sql: string): string {
  * library a codec builds its values with, by the names the module's definition calls them
  * (`ReyloDecimal`, `ReyloIpAddress`).
  */
-export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolean; typed: boolean; readers: (readonly [kind: string, piece: string])[]; pieces: string[]; imports: string[] } {
+export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolean; typed: boolean; readers: (readonly [kind: string, piece: string])[]; valueChecks: (readonly [check: string, piece: string])[]; dimensions: boolean; pieces: string[]; imports: string[] } {
   const { analysis } = m;
   // A decimal library's class by a default import, which every version gives as its class, and
   // ip-address whole.
@@ -236,8 +262,10 @@ export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolea
   const kinds = new Set<string>();
   if (m.dialect === "postgres") for (const c of analysis.columns) scalarKinds(kind(c.type), kinds);
   const readers = [...kinds].filter((k) => Object.hasOwn(READER_EXPORTS, k)).sort().map((k) => [k, READER_EXPORTS[k]!] as const);
-  const pieces = [...(checked ? ["checks"] : []), ...(coded ? ["codecRuntime"] : []), ...(typed ? ["postgresTypes"] : []), ...new Set(readers.map(([, piece]) => piece)), ...(moduleNonFinite(m).some((at) => at !== null) ? ["jsonNumbers"] : []), ...(writesJson(m) ? ["jsonWriter"] : []), ...(m.drivers ?? [])];
-  return { checked, coded, typed, readers, pieces, imports };
+  const valueChecks = moduleValueChecks(m);
+  const dimensions = holdsArrays(m);
+  const pieces = [...(dimensions ? ["arrayDimensions"] : []), ...(checked ? ["checks"] : []), ...(coded ? ["codecRuntime"] : []), ...(typed ? ["postgresTypes"] : []), ...new Set(readers.map(([, piece]) => piece)), ...(moduleNonFinite(m).some((at) => at !== null) ? ["jsonNumbers"] : []), ...(writesJson(m) ? ["jsonWriter"] : []), ...valueChecks.map(([, piece]) => piece), ...(m.drivers ?? [])];
+  return { checked, coded, typed, readers, valueChecks, dimensions, pieces, imports };
 }
 
 /**
@@ -268,7 +296,7 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
   const libraries = moduleLibraries(m);
   const library = [...libraries].find((l) => l !== "ip-address");
   const handed = [...(library === undefined ? [] : ["decimal: ReyloDecimal"]), ...(libraries.has("ip-address") ? ["inet: ReyloIpAddress"] : [])];
-  const { checked, coded, typed, readers } = moduleImports(m);
+  const { checked, coded, typed, readers, valueChecks, dimensions } = moduleImports(m);
   const text = compiledText(m);
   // A structured parameter's lists, at JavaScript's offsets into the statement (the engine's are
   // UTF-8 bytes).
@@ -297,6 +325,8 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
     ["nonFinite", nonFinite.some((at) => at !== null) ? literal(nonFinite) : undefined],
     ["jsonNumbers", nonFinite.some((at) => at !== null) ? names.piece("jsonNumbers") : undefined],
     ["jsonWriter", writesJson(m) ? names.piece("jsonWriter") : undefined],
+    ["dimensions", dimensions ? names.piece("arrayDimensions") : undefined],
+    ["valueChecks", valueChecks.length ? `{ ${valueChecks.map(([check, piece]) => `${check}: ${names.piece(piece)}`).join(", ")} }` : undefined],
     ["key", analysis.key && JSON.stringify(analysis.key)],
     ["ordered", analysis.ordered ? "true" : undefined],
     ["structured", structured.length ? literal(structured) : undefined],

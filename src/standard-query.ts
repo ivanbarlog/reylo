@@ -167,7 +167,7 @@ export function standardQuery<D extends Dialect, Output>(module: QueryModule<D>,
       const at = module.nonFinite?.[i] ?? undefined;
       const inJson = at === undefined ? undefined : (v: unknown) => jsonNumbersOf(module)(v, at, name);
       // Postgres's decoder reads a document's plan itself, before an array's dimensions; on MySQL and SQLite it is read here, as `.run()` reads it.
-      const read = module.runtime.decoder(name, kind, delim, dialect === "postgres" ? inJson : undefined, module.nestedArrays, !kept.has(i));
+      const read = module.runtime.decoder(name, kind, delim, dialect === "postgres" ? inJson : undefined, module.nestedArrays, !kept.has(i), module.dimensions);
       const decode = inJson === undefined || dialect === "postgres" ? read : (v: never) => inJson(read(v));
       // A family the project file's `js.codecs` gives another type takes it here too, as in `.run()` (src/codecs.ts).
       const plan = module.codecs?.[name];

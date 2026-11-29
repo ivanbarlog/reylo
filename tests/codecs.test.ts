@@ -53,9 +53,10 @@ test("each family reaches the values that hold its kind, on every database, and 
   // which runs past 24 hours and below zero; its BOOLEAN is a tinyint(1); its SET is a Set.
   const onMy = (t: EngineType) => leafCodec(t, "mysql", every);
   assert.deepEqual(["bigint", "decimal", "datetime", "timestamp", "date", "blob", "time", "set", "tinyint(1)", "int"].map((n) => onMy(my(n))), [undefined, "decimal:number", "datetime", "datetime", "date", "bytes:string", "duration", "set:array", undefined, undefined]);
-  // SQLite has no date type: a column's declaration says what its text is.
+  // SQLite has no date type, and enforces no declaration that names one: a column declared
+  // DATETIME may hold Unix time, so it takes no date's codec.
   const onLite = (t: EngineType) => leafCodec(t, "sqlite", every);
-  assert.deepEqual(["DATE", "datetime", "TIMESTAMP", "TIME", "DATETIME(6)"].map((n) => onLite(declared(n))), ["date", "datetime", "datetime", "time", "datetime"]);
+  assert.deepEqual(["DATE", "datetime", "TIMESTAMP", "TIME", "DATETIME(6)"].map((n) => onLite(declared(n))), [undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual([onLite(lite("numeric")), onLite(lite("bool")), onLite(lite("int8")), onLite(lite("blob")), onLite(lite("integer"))], [undefined, undefined, undefined, "bytes:string", undefined]);
   // A family left out, or set to its default, gives no codec.
   assert.equal(leafCodec(pg("bytea"), "postgres", {}), undefined);
@@ -141,7 +142,7 @@ test("a codec gives each value its type exactly, or refuses it naming the column
   assert.equal(String(decodeCodec("duration", "-12:00:00.500000", "took")), "-PT12H0.5S");
   assert.equal(decodeCodec("date", ["2026-10-20", null], "days")!.toString(), "2026-10-20,");
   // What no Temporal value is: Postgres's infinities, 24:00:00 and an interval whose parts differ
-  // in sign, MySQL's zero date, a SQLite date column holding a number.
+  // in sign, MySQL's zero date, a number.
   const refused = (codec: Parameters<typeof decodeCodec>[0], v: unknown, shown: string, cls: string) =>
     assert.throws(() => decodeCodec(codec, v, "c"), (e: Error) => e instanceof DecodeError && e.message.startsWith(`Column "c" holds ${shown}, which no Temporal.${cls} holds`), shown);
   refused("instant", "infinity", `"infinity"`, "Instant");
@@ -151,7 +152,7 @@ test("a codec gives each value its type exactly, or refuses it naming the column
   refused("duration", "P1M-1D", `"P1M-1D"`, "Duration");
   refused("date", 1729425600, "1729425600", "PlainDate");
   // Temporal's own parsers take more than each codec's text and change it without an error (a leap
-  // second as :59, an offset dropped, a date and time as its date), which a SQLite column can hold.
+  // second as :59, an offset dropped, a date and time as its date).
   for (const [codec, v, cls] of [["time", "23:59:60", "PlainTime"], ["time", "08:00:00+02:00", "PlainTime"], ["datetime", "2016-12-31T23:59:60", "PlainDateTime"], ["datetime", "2016-12-31", "PlainDateTime"], ["datetime", "2016-12-31T10:00[Europe/Paris]", "PlainDateTime"], ["date", "2016-12-31T10:00", "PlainDate"], ["date", "20161231", "PlainDate"], ["instant", "2016-12-31T23:59:60Z", "Instant"]] as const) refused(codec, v, JSON.stringify(v), cls);
   assert.equal(String(decodeCodec("datetime", "2016-12-31 10:00", "c")), "2016-12-31T10:00:00");
   assert.equal(String(decodeCodec("instant", "12345-01-01T00:00:00Z", "c")), "+012345-01-01T00:00:00Z");
@@ -196,7 +197,8 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   for (const v of [NaN, Infinity, -Infinity]) assert.throws(() => encodeCodec("decimal:number", v, "price", "mysql"), new RegExp(`^TypeError: Parameter "price" is ${v}, which MySQL holds no value for\\.$`));
   assert.equal(encodeCodec("instant", Temporal.Instant.from("2026-10-20T08:00:00.123456Z"), "at", "postgres"), "2026-10-20T08:00:00.123456Z");
   assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "postgres"), "2026-10-20T10:00:00");
-  // SQLite's date and time functions write a space before the time, and its text compares as text.
+  // A query defined by hand may name the codec on SQLite, whose date and time functions write a
+  // space before the time, and whose text compares as text.
   assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "sqlite"), "2026-10-20 10:00:00");
   assert.deepEqual(encodeCodec("date", [Temporal.PlainDate.from("2026-10-20")], "days", "postgres"), ["2026-10-20"]);
   assert.deepEqual(encodeCodec("bytes:string", "AQL/", "data", "postgres"), Uint8Array.of(1, 2, 255));
@@ -232,35 +234,36 @@ test("run gives a codec's columns their type and binds its parameters, on a real
   const db = new DatabaseSync(":memory:");
   db.exec("create table events (id bigint primary key, at datetime not null, data blob)");
   db.exec("insert into events values (9007199254740993, '2026-10-20 10:00:00', x'0102ff')");
+  // The module a build writes: a column declared DATETIME takes no codec, since SQLite enforces no
+  // date in it.
   const get: QueryModule<"sqlite"> = {
     dialect: "sqlite",
     sql: "select id, at, data from events where id = :id",
     params: ["id"],
     inputs: { id: { type: lite("int8"), nullable: false } },
     columns: [["id", "int8"], ["at", "int|float|text"], ["data", "bytes"]],
-    codecs: { at: "datetime", data: "bytes:string" },
+    codecs: { data: "bytes:string" },
   };
   const rows = executeSync(db, get, { id: 9007199254740993n }) as any[];
   assert.equal(rows.length, 1);
   assert.equal(rows[0].id, 9007199254740993n);
-  assert.ok(rows[0].at instanceof Temporal.PlainDateTime);
-  assert.equal(String(rows[0].at), "2026-10-20T10:00:00");
+  assert.equal(rows[0].at, "2026-10-20 10:00:00");
   assert.equal(rows[0].data, "AQL/");
   // A row goes back in as it came out.
   const put: QueryModule<"sqlite"> = {
     dialect: "sqlite",
     sql: "insert into events (id, at, data) values (:id, :at, :data)",
     params: ["id", "at", "data"],
-    inputs: { id: { type: lite("int8") }, at: { type: declared("DATETIME"), codec: "datetime" }, data: { type: lite("blob"), codec: "bytes:string" } },
+    inputs: { id: { type: lite("int8") }, at: { type: declared("DATETIME") }, data: { type: lite("blob"), codec: "bytes:string" } },
     columns: [],
   };
   executeSync(db, put, { id: 1n, at: rows[0].at, data: rows[0].data });
   assert.deepEqual({ ...(db.prepare("select at, hex(data) as h from events where id = 1").get() as object) }, { at: "2026-10-20 10:00:00", h: "0102FF" });
-  // A column declared as a date that holds anything but its text is refused.
+  // The same column holding Unix time is read as the number it holds.
   db.exec("insert into events values (2, 1729425600, null)");
-  assert.throws(() => executeSync(db, get, { id: 2n }), (e: Error) => e instanceof DecodeError && /^Column "at" holds 1729425600, which no Temporal.PlainDateTime holds/.test(e.message));
+  assert.deepEqual(executeSync(db, get, { id: 2n }), [{ id: 2n, at: 1729425600, data: null }]);
   // run's path, which answers with a promise on any other client, gives the same values.
-  assert.equal(String((execute(db, get, { id: 9007199254740993n }) as any[])[0].at), "2026-10-20T10:00:00");
+  assert.equal((execute(db, get, { id: 9007199254740993n }) as any[])[0].data, "AQL/");
 });
 
 test("a Standard Query gives a codec's columns the same type as run, by decode and by each column's decoder", () => {
@@ -276,10 +279,10 @@ test("a Standard Query gives a codec's columns the same type as run, by decode a
 
 test("a query defined by its dialect's define function whose columns name a codec is refused without the codecs' run time, which defineQuery passes itself", async () => {
   const q = definePostgresQuery<{}, { at: unknown }, "many">({ sql: "select at from t", params: [], cardinality: "many", columns: [["at", "timestamptz"]], codecs: { at: "instant" }, readers: { timestamptz: readTimestamptz }, source: "at.sql" });
-  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This statement holds a value js\.codecs gives another type, which the run time converts with Reylo's codecRuntime, which a module a build step writes passes: build a module an earlier reylo wrote again \(reylo generate typescript writes the files it wrote\)\. A query defined by hand has it with defineQuery\(\{ dialect: "postgres", … \}\)\.$/ });
+  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
   // `.run()` refuses it before the statement runs, so a write that returns such a column never commits.
   const calls: unknown[] = [];
-  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This statement holds a value js\.codecs gives another type/ });
+  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type/ });
   assert.deepEqual(calls, []);
 });
 
@@ -304,13 +307,14 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     assert.deepEqual(session.project.codecs, { datetime: "Temporal.PlainDateTime", bytes: "string" });
     const outcome = await session.analyze(sql);
     assert.ok(outcome.ok);
-    // A column declared as a date is one by its declaration, which the engine writes as its name.
-    assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, "datetime", null, "bytes:string"]);
+    // A column declared DATETIME holds whatever was written, which SQLite does not check, so it
+    // takes no date's codec and keeps the type of what it may hold.
+    assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, null, null, "bytes:string"]);
     const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), true, ".reylo.yaml", session.project.codecs);
-    assert.match(types.row, /id: bigint;[\s\S]*at: Temporal\.PlainDateTime;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
+    assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
     assert.match(types.params, /id: number \| bigint/);
     const { code } = await sqlModule(file, sql);
-    assert.match(code, /, codecs: \{"at":"datetime","data":"bytes:string"\}/);
+    assert.match(code, /, codecs: \{"data":"bytes:string"\}/);
     // The module passes the codecs' run time, which it alone imports.
     assert.match(code, /^import \{ defineSqliteQuery, codecRuntime, [\w, ]+ \} from "reylo\/module";$/m);
     assert.match(code, /, codecRuntime,/);

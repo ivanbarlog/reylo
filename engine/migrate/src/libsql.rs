@@ -30,7 +30,7 @@ pub struct Target {
 
 /// The server and the token a libSQL URL names, read as `@libsql/client` reads it.
 pub fn target(url: &str) -> Result<Target, Error> {
-    let (scheme, rest) = url.split_once("://").ok_or_else(|| Error(format!("not a libSQL URL: {}", identity(url))))?;
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| Error::new(format!("not a libSQL URL: {}", identity(url))))?;
     let scheme = scheme.to_ascii_lowercase();
     let (rest, query) = match rest.split_once('?') {
         Some((rest, query)) => (rest, query),
@@ -46,9 +46,9 @@ pub fn target(url: &str) -> Result<Target, Error> {
             "tls" => match value {
                 "0" => tls = Some(false),
                 "1" => tls = Some(true),
-                _ => return Err(Error(format!("tls in a libSQL URL is 0 or 1, not {value}"))),
+                _ => return Err(Error::new(format!("tls in a libSQL URL is 0 or 1, not {value}"))),
             },
-            _ => return Err(Error(format!("a libSQL URL takes authToken and tls, not {key}: {}", identity(url)))),
+            _ => return Err(Error::new(format!("a libSQL URL takes authToken and tls, not {key}: {}", identity(url)))),
         }
     }
     let secure = match scheme.as_str() {
@@ -57,7 +57,7 @@ pub fn target(url: &str) -> Result<Target, Error> {
         _ => false,
     };
     if rest.is_empty() || rest.contains('@') {
-        return Err(Error(format!("a libSQL URL names its server as libsql://<host>, its token in ?authToken=: {}", identity(url))));
+        return Err(Error::new(format!("a libSQL URL names its server as libsql://<host>, its token in ?authToken=: {}", identity(url))));
     }
     Ok(Target { base: format!("{}://{rest}", if secure { "https" } else { "http" }), token })
 }
@@ -216,9 +216,9 @@ impl Remote {
             if let Some(token) = &self.target.token {
                 request = request.header("Authorization", format!("Bearer {token}"));
             }
-            let mut response = request.send(&body).map_err(|e| Error(format!("cannot reach the libSQL server at {}: {e}", self.target.base)))?;
+            let mut response = request.send(&body).map_err(|e| Error::new(format!("cannot reach the libSQL server at {}: {e}", self.target.base)))?;
             let status = response.status().as_u16();
-            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error(format!("the libSQL server at {} answered unreadably: {e}", self.target.base)))?;
+            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error::new(format!("the libSQL server at {} answered unreadably: {e}", self.target.base)))?;
             let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if status != 200 {
                 // sqld puts its message in `message`, Turso Cloud in `error`.
@@ -232,11 +232,11 @@ impl Remote {
                         retried = true;
                         continue;
                     }
-                    return Err(Error("the libSQL server ended this connection inside a transaction, which it rolled back: it was idle too long".into()));
+                    return Err(Error::new("the libSQL server ended this connection inside a transaction, which it rolled back: it was idle too long".into()));
                 }
                 // Turso Cloud refuses a token it can't read with a 400, which names the JWT.
                 let refused = matches!(status, 401 | 403) || message.starts_with("JWT error");
-                return Err(Error(match status {
+                return Err(Error::new(match status {
                     _ if refused => format!("the libSQL server at {} refused the auth token: {message}. Put the database's token in the URL, as ?authToken=…", self.target.base),
                     404 => format!("no libSQL server answers at {} (its Hrana 3 pipeline answered 404)", self.target.base),
                     _ => format!("the libSQL server at {} answered {status}: {message}", self.target.base),
@@ -249,14 +249,14 @@ impl Remote {
             let mut results = answer["results"].as_array().cloned().unwrap_or_default();
             for (r, (_, sql)) in results.drain(..restore.len().min(results.len())).zip(&self.pragmas) {
                 if r["type"] != "ok" {
-                    return Err(Error(format!("the libSQL server ended this connection, and the new one refused `{sql}`: {}", sqlite_message(r["error"]["message"].as_str().unwrap_or_default()))));
+                    return Err(Error::new(format!("the libSQL server ended this connection, and the new one refused `{sql}`: {}", sqlite_message(r["error"]["message"].as_str().unwrap_or_default()))));
                 }
             }
             return Ok(results
                 .into_iter()
                 .map(|r| match r["type"].as_str() {
                     Some("ok") => Ok(r["response"].clone()),
-                    _ => Err(Error(sqlite_message(r["error"]["message"].as_str().unwrap_or("the libSQL server refused the request")))),
+                    _ => Err(Error::new(sqlite_message(r["error"]["message"].as_str().unwrap_or("the libSQL server refused the request")))),
                 })
                 .collect());
         }
@@ -288,7 +288,7 @@ fn text(value: &Value) -> Result<Option<String>, Error> {
         Some("float") => value["value"].as_f64().map(|f| f.to_string()),
         Some("text") => value["value"].as_str().map(String::from),
         Some("blob") => Some(String::from_utf8_lossy(&base64(value["base64"].as_str().unwrap_or_default())?).into_owned()),
-        Some(other) => return Err(Error(format!("the libSQL server sent a value of a type it has none of: {other}"))),
+        Some(other) => return Err(Error::new(format!("the libSQL server sent a value of a type it has none of: {other}"))),
     })
 }
 
@@ -301,7 +301,7 @@ fn base64(text: &str) -> Result<Vec<u8>, Error> {
             b'0'..=b'9' => c - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ => return Err(Error("the libSQL server sent a blob that isn't base64".into())),
+            _ => return Err(Error::new("the libSQL server sent a blob that isn't base64".into())),
         } as u32)
     };
     let bytes = text.trim_end_matches('=').as_bytes();
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(target("http://127.0.0.1:8080/").unwrap().base, "http://127.0.0.1:8080");
         assert_eq!(target("wss://app-acme.turso.io").unwrap().base, "https://app-acme.turso.io");
         assert_eq!(target("libsql://h?authToken=a%2Bb").unwrap().token.as_deref(), Some("a+b"));
-        assert!(target("libsql://h?auth_token=abc").unwrap_err().0.contains("not auth_token"));
+        assert!(target("libsql://h?auth_token=abc").unwrap_err().message.contains("not auth_token"));
         assert!(target("libsql://token@h").is_err());
         assert_eq!(identity("libsql://app-acme.turso.io/?authToken=secret"), "libsql://app-acme.turso.io");
         assert!(is_url("LIBSQL://h") && is_url("https://h") && !is_url("file:./dev.db") && !is_url("postgres://h"));
@@ -438,7 +438,7 @@ mod tests {
         let (url, _) = stand_in(vec![answer(Some("b1"), true, vec![one_row()]), answer(Some("b2"), false, vec![ran()]), (404, json!({ "error": "stream not found: d41fd8ff:7aaaaa" }))]);
         let mut remote = Remote::open(&url).unwrap();
         remote.exec("begin").unwrap();
-        let error = remote.rows("select 1 as x").unwrap_err().0;
+        let error = remote.rows("select 1 as x").unwrap_err().message;
         assert!(error.contains("inside a transaction, which it rolled back"), "{error}");
     }
 
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn a_token_turso_cloud_cannot_read_is_said_to_be_refused() {
         let (url, _) = stand_in(vec![(400, json!({ "error": "JWT error: InvalidToken" }))]);
-        let error = Remote::open(&url).err().unwrap().0;
+        let error = Remote::open(&url).err().unwrap().message;
         assert!(error.contains("refused the auth token: JWT error: InvalidToken."), "{error}");
         assert!(!error.contains("secret-token") && !error.contains('{'), "{error}");
     }

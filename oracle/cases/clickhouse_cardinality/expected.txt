@@ -1,4 +1,5 @@
 by_id.sql: many (id: UInt64) -> { id: UInt64, name: String(UTF-8, ill-formed) }
+count_alias_without_as.sql: one () -> { row count: UInt64 }
 count_all.sql: one (than: UInt8) -> { n: UInt64, oldest: UInt8 }
 count_array_join.sql: many () -> { n: UInt64 }
 count_distinct.sql: one () -> { n: UInt64 }
@@ -22,6 +23,7 @@ count_qualified.sql: at_most_one () -> { n: UInt64 }
 count_scalar.sql: many () -> { orders: UInt64?, name: String(UTF-8, ill-formed) }
 count_setting.sql: at_most_one (than: UInt8) -> { n: UInt64 }
 count_settings_other.sql: one () -> { n: UInt64 }
+count_texts.sql: one () -> { n: UInt64, label: String(UTF-8, ill-formed) }
 count_union.sql: many () -> { n: UInt64 }
 count_window.sql: at_most_one () -> { n: UInt64 }
 count_window_named.sql: one () -> { n: UInt64, total: UInt64 }
@@ -35,3 +37,4 @@ limit_ties.sql: many () -> { id: UInt64 }
 limit_two.sql: many () -> { id: UInt64 }
 no_table.sql: many (n: UInt8) -> { one: UInt8, next: UInt16 }
 one_value.sql: one () -> { sum(balance): Decimal(39,4) } value
+unused_cte_settings.sql: many () -> { n: UInt8 }

@@ -7,8 +7,6 @@ use crate::sqlite_tree::{Node, Sel, Tree};
 use reylo_engine_core::api::{Analysis, Scope};
 use crate::host::Host;
 use reylo_engine_core::host::Lazy;
-use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::errors::has_word;
 use reylo_engine_core::types::{Access, Capabilities, CapabilityTables, StatementKind};
 use serde_json::Value;
 
@@ -138,9 +136,7 @@ pub fn of_command(sql: &str, kind: &str) -> Capabilities {
         "vacuum" => {
             capabilities.ddl = true;
             capabilities.unknown_tables();
-            if has_word(sql, Dialect::Sqlite, &["into"]) {
-                capabilities.external = true;
-            }
+            capabilities.external = vacuums_into(sql);
         }
         "create" | "drop" | "alter" | "reindex" | "analyze" => {
             capabilities.ddl = true;
@@ -152,6 +148,13 @@ pub fn of_command(sql: &str, kind: &str) -> Capabilities {
         }
     }
     capabilities
+}
+
+/// Whether a VACUUM writes another file (`VACUUM INTO`), as SQLite's own grammar reads it
+/// ([`syntax::sqlite`]): also where the grammar refuses the statement.
+fn vacuums_into(sql: &str) -> bool {
+    let tree = syntax::sqlite::parse_tree(sql);
+    !tree.errors.is_empty() || tree.nodes.iter().any(|n| !n.leaf && n.end > n.start && syntax::sqlite::kind_name(n.kind) == "vinto")
 }
 
 /// The modules SQLite builds in, whose virtual tables run no code of the application's.
@@ -200,7 +203,7 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     // REPLACE, as SQLite parsed it), or an upsert's UPDATE; a delete and an update may, and a key's
     // action may set off another's.
     let insert = analysis.kind == Some(StatementKind::Insert);
-    let cascades = !insert || has_word(&analysis.rewritten.sql, Dialect::Sqlite, &["replace", "update"]) || crate::sqlite::declares_replace(analysis, host)?;
+    let cascades = !insert || crate::sqlite::may_cascade(analysis, host)?;
     let acts = |action: Option<String>| action.is_some_and(|a| matches!(a.as_str(), "cascade" | "set null" | "set default"));
     // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
     if insert && written.iter().any(|w| tagged("autoincrement").any(|row| text(row, 1).is_some_and(|t| is(&t, w)))) {

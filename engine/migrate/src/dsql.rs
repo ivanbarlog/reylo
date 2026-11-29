@@ -69,7 +69,7 @@ pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), JobFailed
     let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await.map_err(unknown)?;
     let row = why.first();
     let index = row.map(|r| r.text("object_name").to_string()).filter(|n| !n.is_empty());
-    let error = Error(format!(
+    let error = Error::new(format!(
         "the index build {} {}: {}",
         index.as_ref().map(|i| format!("of {i}")).unwrap_or_else(|| format!("job {job}")),
         row.map_or("did not finish", |r| r.text("status")),
@@ -96,7 +96,7 @@ async fn drop_invalid(db: &mut Db, job: &str) -> bool {
 /// Whether DSQL ended a transaction for a conflict with another (SQLSTATE 40001, `OC000` for rows,
 /// `OC001` for the schema), which a retry may get past.
 pub(crate) fn conflicted(e: &Error) -> bool {
-    e.0.contains("(OC000)") || e.0.contains("(OC001)") || e.0.contains("40001")
+    e.code.as_deref() == Some("40001")
 }
 
 /// Whether a statement is `create [unique] index async`.
@@ -140,14 +140,14 @@ impl ControlPlane {
 
     async fn call(&self, method: &'static str, path: String, body: String) -> Result<serde_json::Value, Error> {
         let (agent, host, region) = (self.agent.clone(), self.host.clone(), self.region.clone());
-        tokio::task::spawn_blocking(move || call(&agent, &host, &region, method, &path, &body)).await.map_err(|e| Error(e.to_string()))?
+        tokio::task::spawn_blocking(move || call(&agent, &host, &region, method, &path, &body)).await.map_err(|e| Error::new(e.to_string()))?
     }
 
     /// A new cluster, active, tagged as a shadow: its identifier and endpoint.
     pub(crate) async fn create(&self) -> Result<(String, String), Error> {
         let body = serde_json::json!({ "deletionProtectionEnabled": false, "tags": { SHADOW_TAG.0: SHADOW_TAG.1 }, "clientToken": crate::db::random_name() }).to_string();
         let made = self.call("POST", "/cluster".into(), body).await?;
-        let id = made.get("identifier").and_then(|v| v.as_str()).ok_or_else(|| Error("DSQL answered no cluster identifier".into()))?.to_string();
+        let id = made.get("identifier").and_then(|v| v.as_str()).ok_or_else(|| Error::new("DSQL answered no cluster identifier".into()))?.to_string();
         self.made.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
         let started = std::time::Instant::now();
         loop {
@@ -160,12 +160,12 @@ impl ControlPlane {
                 Some("CREATING") | Some("UPDATING") | None => {}
                 Some(other) => {
                     self.delete(&id).await;
-                    return Err(Error(format!("the shadow cluster {id} became {other} instead of active")));
+                    return Err(Error::new(format!("the shadow cluster {id} became {other} instead of active")));
                 }
             }
             if started.elapsed() > ACTIVE_WITHIN {
                 self.delete(&id).await;
-                return Err(Error(format!("the shadow cluster {id} was not active within {} seconds", ACTIVE_WITHIN.as_secs())));
+                return Err(Error::new(format!("the shadow cluster {id} was not active within {} seconds", ACTIVE_WITHIN.as_secs())));
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
@@ -192,7 +192,7 @@ impl Drop for ControlPlane {
 
 /// One signed request to the control plane, waited for.
 fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str, body: &str) -> Result<serde_json::Value, Error> {
-    let credentials = reylo_engine::dsql::credentials(&|key| std::env::var(key).ok()).map_err(Error)?;
+    let credentials = reylo_engine::dsql::credentials(&|key| std::env::var(key).ok()).map_err(Error::new)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // DSQL's control plane takes a request's idempotency token in its query, as DELETE's client-token.
     let (bare, query) = path.split_once('?').unwrap_or((path, ""));
@@ -215,7 +215,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             request.call()
         }
     };
-    let mut response = sent.map_err(|e| Error(format!("DSQL's control plane could not be reached: {e}")))?;
+    let mut response = sent.map_err(|e| Error::new(format!("DSQL's control plane could not be reached: {e}")))?;
     let status = response.status().as_u16();
     let text = response.body_mut().read_to_string().unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
@@ -226,7 +226,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             "DELETE" => "delete",
             _ => "read",
         };
-        return Err(Error(format!("DSQL refused to {what} a shadow cluster ({status}): {message}")));
+        return Err(Error::new(format!("DSQL refused to {what} a shadow cluster ({status}): {message}")));
     }
     Ok(value)
 }
@@ -913,8 +913,8 @@ mod tests {
 
     #[test]
     fn a_conflict_is_one_a_retry_may_get_past() {
-        assert!(conflicted(&Error("change conflicts with another transaction (OC000)".into())));
-        assert!(conflicted(&Error("schema has been updated by another transaction (OC001)".into())));
-        assert!(!conflicted(&Error("relation \"t\" does not exist".into())));
+        assert!(conflicted(&Error { message: "change conflicts with another transaction (OC000)".into(), code: Some("40001".into()) }));
+        assert!(conflicted(&Error { message: "schema has been updated by another transaction (OC001)".into(), code: Some("40001".into()) }));
+        assert!(!conflicted(&Error { message: "relation \"t\" does not exist".into(), code: Some("42P01".into()) }));
     }
 }

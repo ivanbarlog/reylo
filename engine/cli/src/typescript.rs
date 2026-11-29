@@ -450,8 +450,6 @@ fn codec_type_of(codec: &str) -> &'static str {
     }
 }
 
-static DECLARED_SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\(.*$").unwrap());
-
 /// The family of a value of type `t` that is no array, struct, map or tagged union.
 fn family(t: &Value, dialect: &str) -> Option<&'static str> {
     if kind(t) == "duration" {
@@ -475,12 +473,6 @@ fn family(t: &Value, dialect: &str) -> Option<&'static str> {
         "timestamptz" => (kind(t) != "zoned_datetime").then_some("instant"),
         "text" => (kind(t) == "time" && !truthy(t.get("offset"))).then_some("time"),
         "set" => Some("set"),
-        _ if dialect == "sqlite" && kind(t) == "union" => match DECLARED_SIZE.replace(name.trim(), "").to_uppercase().as_str() {
-            "DATE" => Some("date"),
-            "DATETIME" | "TIMESTAMP" => Some("datetime"),
-            "TIME" => Some("time"),
-            _ => None,
-        },
         _ => None,
     }
 }

@@ -286,6 +286,12 @@ pub struct Analysis {
     /// carries them to its client.
     #[serde(skip_serializing_if = "reads_no_body")]
     pub tables: Option<crate::fresh::Tables>,
+    /// What the statement does beside its rows, as the engine read it off the statement's parse
+    /// ([`crate::errors::Does`]), for the reads after the analysis: its errors, whether it writes
+    /// nothing and its capabilities, which take the most a statement may do where it is absent.
+    /// Never on the wire, where the capabilities say it.
+    #[serde(skip)]
+    pub does: Option<crate::errors::Does>,
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {

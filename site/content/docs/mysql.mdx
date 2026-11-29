@@ -568,7 +568,6 @@ With [`.try()`](/docs/typescript#try), an error MySQL raised comes back as `{ er
 
 | Field | What it holds |
 | --- | --- |
-| `code` | The error's name, as `"ER_DUP_ENTRY"`, from the 1,777 that MySQL 8.4 sends a client, or `undefined` for a number it doesn't define, such as one a `signal` sets |
 | `errno` | The error's number, as `1062` |
 | `sqlState` | The SQLSTATE, as `"23000"` |
 | `message` | The server's message |
@@ -577,9 +576,9 @@ With [`.try()`](/docs/typescript#try), an error MySQL raised comes back as `{ er
 | `table` | On a foreign key the row fails, the table it belongs to |
 | `column` | On a null, a missing value, or a value too long or out of range, the column |
 
-Reylo names the error from MySQL's own list, whichever driver ran it. MySQL names a key, a constraint or a column only in its message. Reylo reads it in English, so with another `lc_messages` language those fields are `undefined`.
+An error's name is `mysqlErrors[errno]`, imported from `reylo`, from MySQL's own list. MySQL names a key, a constraint or a column only in its message. Reylo reads it in English, so with another `lc_messages` language those fields are `undefined`.
 
-When the query fires no trigger and calls no stored function, its error type is narrowed. A duplicate entry names only the unique keys of the tables it writes. Other errors name only their constraints and columns. A value's column may also be one of the query's `JSON_TABLE` columns with `ERROR ON ERROR`. It isn't narrowed where the query holds a recursive `WITH` query, or reads a view that holds one or such a `JSON_TABLE`. Nor is an out-of-range value's where either casts to `DECIMAL`, which MySQL names by the cast's select item.
+When the query fires no trigger and calls only MySQL's own functions, its error type is narrowed. A duplicate entry names only the unique keys of the tables it writes. Other errors name only their constraints and columns. A value too long or out of range may still name any column.
 
 ## Drivers
 
@@ -764,7 +763,6 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `BIT` that a view, a derived table or a `WITH` query computes, which MySQL sends as bytes or as decimal digits by what computes it: read as a column, it is typed `unknown` | Make it a number where it is computed: `max(mask) + 0` |
 | A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`, which MySQL before 9.2 sends as a `TINYINT`, so 2026 arrives as -22: it is typed `unknown`. Read through a view, a derived table or a `WITH` query, a `TINYINT` computed there is typed `unknown` wherever a `YEAR` the type check's account can see may reach it | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
 | A `UNION` column with a `YEAR` on one side and a `TINYINT` on another, which MySQL before 9.2 stores as a `TINYINT`, so 2026 becomes 127: it is typed `unknown` | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
-| A loadable function (`create function … soname`), which `information_schema` doesn't list, so `.readOnly` can't see one | Don't retry a query that calls one |
 | A call of `md5`, `sha` or `sha1` on MySQL 9.6 and later, which moved them out of the server: a component or a function of yours answers it, so Reylo keeps MySQL's types for it | Use `sha2`, which MySQL keeps |
 | Two tables, aliases or `WITH` queries whose names differ only in case, as `t A` beside `t a`, which MySQL tells apart on Linux and not on macOS or Windows: their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
 | A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |

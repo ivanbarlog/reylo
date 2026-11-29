@@ -234,9 +234,9 @@ fn failed(e: sqlx::Error) -> reylo_migrate::Error {
             if let Some(detail) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()) {
                 message = format!("{message} ({detail})");
             }
-            reylo_migrate::Error(message)
+            reylo_migrate::Error::new(message)
         }
-        other => reylo_migrate::Error(other.to_string()),
+        other => reylo_migrate::Error::new(other.to_string()),
     }
 }
 

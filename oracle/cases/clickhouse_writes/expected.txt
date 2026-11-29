@@ -8,6 +8,7 @@ delete_partition.sql: none (id: UInt64) -> {  }
 delete_where.sql: none (id: UInt64) -> {  }
 insert_after_star.sql: none (placed: Date) -> {  }
 insert_cast.sql: none (id: UInt64, x: UInt64) -> {  }
+insert_cast_nullable_off.sql: none (x: UInt8?, i: UInt8) -> {  }
 insert_computed.sql: none (id: UInt64, x: UInt8, n: UInt32) -> {  }
 insert_converted.sql: none (id: UInt64, d: UInt64) -> {  }
 insert_decimal_product.sql: none (id: UInt64, a: Decimal(12,2), b: Decimal(12,2)) -> {  }
@@ -22,6 +23,7 @@ insert_label_case.sql: none (id: UInt64, level: UInt8) -> {  }
 insert_label_filled_source.sql: none (admin: Bool) -> {  }
 insert_label_select.sql: none (id: UInt64, level: UInt8) -> {  }
 insert_null_named.sql: none (id: UInt64, name: String(UTF-8, ill-formed)?) -> {  }
+insert_own_materialize.sql: none (id: UInt64) -> {  }
 insert_select.sql: none (offset: UInt64, least: Decimal(18,2)) -> {  }
 insert_select_alone.sql: none (id: UInt64, user: UInt64, total: Decimal(18,2), note: String(UTF-8, ill-formed)?, placed: Date) -> {  }
 insert_select_parenthesized.sql: none (id: UInt64, user: UInt64) -> {  }

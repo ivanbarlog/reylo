@@ -2,7 +2,7 @@
 //! server's prepare, its column and parameter definitions as mysql2 reports them, and a catalog
 //! query with its values written into the text, as mysql2's `query()` writes them.
 
-use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, ReplayError};
+use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
 use ::mysql_async::{Conn, Value as My};
 use reylo_engine_core::database::Database;
@@ -37,23 +37,23 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                 Ok(statement) => {
                     let columns: Vec<Value> = statement.columns().iter().map(|c| json!({ "name": c.name_str(), "type": c.column_type() as u8, "flags": c.flags().bits(), "charset": c.character_set(), "length": c.column_length(), "decimals": c.decimals(), "schema": c.schema_str(), "org_table": c.org_table_str(), "org_name": c.org_name_str() })).collect();
                     let params: Vec<Value> = statement.params().iter().map(|p| json!({ "type": p.column_type() as u8, "flags": p.flags().bits(), "charset": p.character_set() })).collect();
-                    conn.close(statement).await.map_err(|e| HostError(e.to_string()))?;
-                    serde_json::from_value(json!({ "columns": columns, "params": params })).map(Ok).map_err(|e| HostError(e.to_string()))
+                    conn.close(statement).await.map_err(|e| failed(e, |m| m))?;
+                    serde_json::from_value(json!({ "columns": columns, "params": params })).map(Ok).map_err(|e| HostError::new(Kind::Host, e.to_string()))
                 }
                 // Another session's metadata lock on a table the statement names, waited for until
                 // `lock_wait_timeout` (ER_LOCK_WAIT_TIMEOUT): not the statement's answer, so nothing is
                 // kept as its error, and the next analysis asks again.
-                Err(::mysql_async::Error::Server(e)) if e.code == LOCK_WAIT_TIMEOUT => Err(HostError("A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_wait_timeout. Run it again once the lock is released: SHOW PROCESSLIST lists the session that holds it".to_string())),
+                Err(::mysql_async::Error::Server(e)) if e.code == LOCK_WAIT_TIMEOUT => Err(HostError::new(Kind::Locked, LOCKED).code(e.code.to_string())),
                 // A prepare interrupted (ER_QUERY_INTERRUPTED), as by `KILL QUERY` while it waited on
                 // such a lock: a prepare runs nothing, so the interruption says nothing of the
                 // statement either, and nothing is kept as its error.
-                Err(::mysql_async::Error::Server(e)) if e.code == QUERY_INTERRUPTED => Err(HostError(format!("The server interrupted the analysis of this statement: {} ({})", e.message, e.code))),
+                Err(::mysql_async::Error::Server(e)) if e.code == QUERY_INTERRUPTED => Err(HostError::new(Kind::Transient, format!("The server interrupted the analysis of this statement: {} ({})", e.message, e.code)).code(e.code.to_string())),
                 // Any other error that is not the statement's, as a deadlock, the server's memory, its
                 // limit on prepared statements or a Vitess tablet not serving: the next analysis asks again.
-                Err(::mysql_async::Error::Server(e)) if !server_errors::mysql(e.code, Some(&e.state), Some(&e.message)) => Err(HostError(format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message, e.code))),
+                Err(::mysql_async::Error::Server(e)) if !server_errors::mysql(e.code, Some(&e.state), Some(&e.message)) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message, e.code)).code(e.code.to_string())),
                 // The server's error number, which the engine names in its message.
                 Err(::mysql_async::Error::Server(e)) => Ok(Err(DbError { message: e.message, code: Some(e.code.to_string()), position: None })),
-                Err(e) => Err(HostError(format!("the prepare did not reach the server: {e}"))),
+                Err(e) => Err(HostError::new(Kind::Lost, format!("the prepare did not reach the server: {e}"))),
             }
         }
     }
@@ -61,15 +61,31 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     fn query(&mut self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
         let conn = &mut *self.0;
         async move {
-            let text = interpolate(sql, params).ok_or_else(|| HostError(format!("cannot write {params:?} into the catalog query\n    {sql}")))?;
-            let mut result = conn.query_iter(text).await.map_err(|e| HostError(format!("catalog query failed: {}\n    {sql}", message(&e))))?;
+            let text = interpolate(sql, params).ok_or_else(|| HostError::new(Kind::Host, format!("cannot write {params:?} into the catalog query\n    {sql}")))?;
+            let catalog = |e| failed(e, |m| format!("catalog query failed: {m}\n    {sql}"));
+            let mut result = conn.query_iter(text).await.map_err(catalog)?;
             let types: Vec<u8> = result.columns_ref().iter().map(|c| c.column_type() as u8).collect();
             let mut rows = Vec::new();
-            while let Some(row) = result.next().await.map_err(|e| HostError(format!("catalog query failed: {}\n    {sql}", message(&e))))? {
+            while let Some(row) = result.next().await.map_err(catalog)? {
                 rows.push(row.unwrap().into_iter().zip(&types).map(|(value, code)| decoded(value, *code)).collect());
             }
             Ok(Ok(rows))
         }
+    }
+}
+
+/// The message of a lock timeout: a prepare or a catalog query waited until `lock_wait_timeout` for
+/// another session's metadata lock on a table the statement names.
+const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_wait_timeout. Run it again once the lock is released: SHOW PROCESSLIST lists the session that holds it";
+
+/// A call that failed with `e` other than as a describe's answer, by what failed: the server's
+/// error, `worded` as the caller says it, with its number, a lock waited for as a lock, and anything
+/// else, as the connection, lost.
+fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) -> HostError {
+    match &e {
+        ::mysql_async::Error::Server(s) if s.code == LOCK_WAIT_TIMEOUT => HostError::new(Kind::Locked, LOCKED).code(s.code.to_string()),
+        ::mysql_async::Error::Server(s) => HostError::new(Kind::Catalog, worded(message(&e))).code(s.code.to_string()),
+        _ => HostError::new(Kind::Lost, worded(message(&e))),
     }
 }
 

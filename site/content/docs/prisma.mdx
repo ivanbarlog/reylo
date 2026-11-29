@@ -326,7 +326,7 @@ Each Prisma Client call, as SQL:
 | `updateMany` that fills columns still empty | `set c = coalesce(c, :new) where c is null` ([Recipes](/docs/postgres#recipes)) |
 | `deleteMany` with a relation filter | `delete … using` the related table |
 | A filter object kept in a constant, like `{ not: "draft" }` | the same condition in each query, or a view |
-| A catch of P2002 or P2034 | [`.try()`](/docs/typescript#try) and the error's `condition` |
+| A catch of P2002 or P2034 | [`.try()`](/docs/typescript#try) and the error's `code` |
 | `$transaction` | a transaction of your driver ([`.run()`](/docs/typescript#run)) |
 | `$transaction` with `timeout` or `maxWait` | no equivalent: `statement_timeout` bounds a statement, not a transaction waiting on your code, so move slow calls outside it |
 | `$Enums.X` and model types | each query's `Row` and `Params`; an enum alone is a query imported for its `Row` ([Recipes](/docs/postgres#recipes)) |

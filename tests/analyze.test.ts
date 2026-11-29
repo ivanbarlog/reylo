@@ -767,18 +767,18 @@ test("the module a build step emits carries the analysis and reads nothing at ru
     // file, the only one of the project's files that exists.
     assert.deepEqual(watched, [join(root, ".env")]);
     assert.equal(code, [
-      `import { ${["defineSqliteQuery", ...drivers].join(", ")} } from "reylo/module";`,
+      `import { ${["defineSqliteQuery", "nonFiniteCheck", ...drivers].join(", ")} } from "reylo/module";`,
       `export const sql = "select id, name from users where id = ?";`,
       `export const raw = ${JSON.stringify(SELECT)};`,
       `export const params = ["id"];`,
-      `export default defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
+      `export default defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
       ``,
     ].join("\n"));
     // Built for an app, as a bundler builds it from its root, the module passes the drivers the
     // app depends on, and the bundler watches the package.json that says which.
     writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@libsql/client": "*" } }));
     const forApp = await sqlModule(file, SELECT, root);
-    assert.match(forApp.code, /^import \{ defineSqliteQuery, durableObjectDriver, syncSqliteDriver, libsqlDriver, d1Driver \} from "reylo\/module";$/m);
+    assert.match(forApp.code, /^import \{ defineSqliteQuery, nonFiniteCheck, durableObjectDriver, syncSqliteDriver, libsqlDriver, d1Driver \} from "reylo\/module";$/m);
     assert.ok(forApp.code.includes(", drivers: [durableObjectDriver, syncSqliteDriver, libsqlDriver, d1Driver] });"));
     assert.deepEqual(forApp.watched, [join(root, ".env"), join(root, "package.json")]);
     // A statement in a directory carries its file written with `/`.

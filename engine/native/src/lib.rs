@@ -68,13 +68,57 @@ pub mod server_errors;
 /// Why a client could not answer the engine at all: a lost connection, a catalog query the
 /// database refused, a describe the server failed for a reason of its own rather than the
 /// statement's ([`server_errors`]). A describe refused for the statement's reason is not one: the
-/// engine reads it as an answer.
+/// engine reads it as an answer. Every reader decides by its `kind` and `code`, never by its
+/// `message`, which is for the person reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostError(pub String);
+pub struct HostError {
+    pub kind: HostErrorKind,
+    pub message: String,
+    /// The server's own code for the error, where it sent one: Postgres's SQLSTATE, MySQL's or
+    /// ClickHouse's error number.
+    pub code: Option<String>,
+}
+
+/// What a [`HostError`] says of the connection and of the next try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostErrorKind {
+    /// What was asked never reached the server, or its answer never came back.
+    Lost,
+    /// The server ended the session: a FATAL or PANIC error, or one of Postgres's connection
+    /// exceptions (class 08), as a restart or an administrator's `pg_terminate_backend` ends it.
+    Ended,
+    /// Another session's lock on a table the statement names, waited for until the session's
+    /// limit (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`). The connection may still have
+    /// describes queued behind the same lock.
+    Locked,
+    /// The server failed what it was asked for a reason of its own, as a cancel, a deadlock, its
+    /// memory or a replica not serving: the next try may not fail.
+    Transient,
+    /// The session is shared between clients, as a transaction pooler shares it, so the statements
+    /// the client prepares do not stay on it.
+    Shared,
+    /// A catalog query failed, or the session's role may not read part of the catalog.
+    Catalog,
+    /// The host could not do what the engine asked of it, as a describe asked of an engine that
+    /// prepares statements itself, or a catalog query's value it cannot bind.
+    Host,
+}
+
+impl HostError {
+    pub fn new(kind: HostErrorKind, message: impl Into<String>) -> HostError {
+        HostError { kind, message: message.into(), code: None }
+    }
+
+    /// The error with the server's code for it.
+    pub fn code(mut self, code: impl Into<String>) -> HostError {
+        self.code = Some(code.into());
+        self
+    }
+}
 
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -137,6 +181,13 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3))
 }
 
+/// A program's answer for an analysis given up on at another session's lock ([`HostErrorKind::Locked`]),
+/// which [`Failure::Locked`] reads.
+#[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
+fn locked(message: &str) -> Value {
+    json!({ "status": "locked", "message": message })
+}
+
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.
 pub mod project;
 #[cfg(feature = "clickhouse")]
@@ -163,6 +214,9 @@ pub enum Failure {
     Refused(String),
     /// A MySQL URL reached a server that is not MySQL: MariaDB, named as its `version()` names it.
     NotMysql(String),
+    /// The analysis waited for another session's lock on a table the statement names until the
+    /// session's limit, which says nothing of the statement: the next analysis asks again.
+    Locked(String),
     /// Anything else: a URL that cannot be read, TLS settings, an error from the server.
     Error(String),
 }
@@ -176,6 +230,7 @@ impl Failure {
             Some("unreachable") => Failure::Unreachable(message),
             Some("refused") => Failure::Refused(message),
             Some("notMysql") => Failure::NotMysql(answer["server"].as_str().unwrap_or_default().to_string()),
+            Some("locked") => Failure::Locked(message),
             _ => Failure::Error(message),
         }
     }
@@ -187,7 +242,7 @@ impl std::fmt::Display for Failure {
             Failure::Unreachable(m) => write!(f, "cannot reach the database: {m}"),
             Failure::Refused(m) => write!(f, "the database refused the login: {m}"),
             Failure::NotMysql(server) => write!(f, "the URL names a MySQL database, and the server is {server}, which Reylo does not read"),
-            Failure::Error(m) => f.write_str(m),
+            Failure::Locked(m) | Failure::Error(m) => f.write_str(m),
         }
     }
 }

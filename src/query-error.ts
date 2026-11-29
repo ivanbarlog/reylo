@@ -23,9 +23,9 @@
 // - ClickHouse: @clickhouse/client's ClickHouseError keeps the error's number as text in `code` and
 //   its name in `type`, both read from the server's message (`Code: 60. DB::Exception: … (UNKNOWN_TABLE)`).
 import type { Dialect } from "./execute.ts";
-import { POSTGRES_CODES } from "./error-codes-postgres.ts";
-import { MYSQL_CODES } from "./error-codes-mysql.ts";
-import { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
+import type { POSTGRES_CODES } from "./error-codes-postgres.ts";
+import type { MYSQL_ERRORS, MysqlErrno } from "./error-codes-mysql.ts";
+import type { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
 import { SQLITE_CODES } from "./error-codes-sqlite.ts";
 // `QueryError` reaches the dialects' types through an import of this file itself: TypeScript names a
 // type reached through an import as written, `PostgresQueryError`, and one declared in the same file
@@ -36,8 +36,8 @@ import type { ClickhouseQueryError as ClickhouseError, MysqlQueryError as MysqlE
 export type PostgresCode = keyof typeof POSTGRES_CODES;
 /** The condition name of a SQLSTATE Postgres defines, as `"unique_violation"`. */
 export type PostgresCondition = (typeof POSTGRES_CODES)[PostgresCode];
-/** The name of an error MySQL sends a client, as `"ER_DUP_ENTRY"`. */
-export type MysqlCode = (typeof MYSQL_CODES)[number][1][number];
+/** The name of an error a MySQL Reylo supports sends a client, as `"ER_DUP_ENTRY"`. */
+export type MysqlCode = (typeof MYSQL_ERRORS)[number][1][number];
 /** The name of an error ClickHouse raises, as `"UNKNOWN_TABLE"`. */
 export type ClickhouseCode = (typeof CLICKHOUSE_CODES)[number][1][number];
 /** The name of a SQLite result code of an error, primary or extended, as `"SQLITE_CONSTRAINT_UNIQUE"`. */
@@ -76,14 +76,12 @@ export type PostgresNarrowing = { readonly [C in PostgresCode]?: { readonly cons
  * lists none. While `L` is generic, as when TypeScript compares two narrowings of one type, it stays
  * one type, where `Exclude` would make one per code.
  */
-type Unlisted<All extends string, L extends All> = [L] extends [never] ? All : Exclude<All, L>;
+type Unlisted<All extends string | number, L extends All> = [L] extends [never] ? All : Exclude<All, L>;
 
 /** The code of an error of the code `C`, and the names `F` narrows its fields to. */
 type PostgresMember<C extends PostgresCode, F> = {
-  /** The SQLSTATE, as `"23505"`. */
+  /** The SQLSTATE, as `"23505"`: its condition name is `postgresErrors[code]`. */
   readonly code: C;
-  /** The code's condition name, as `"unique_violation"`. */
-  readonly condition: (typeof POSTGRES_CODES)[C];
 } & { readonly [K in keyof F]: F[K] | undefined };
 
 /** The code of an error of any code the narrowing `N` does not list: one Postgres defines where `N` narrows the type, any string where it does not. */
@@ -93,14 +91,11 @@ type PostgresOtherCode<N> = {
    * code, one a function raised itself (`raise ... using errcode`), which no list holds.
    */
   readonly code: [N] extends [PostgresNarrowing] ? Unlisted<PostgresCode, Extract<keyof N, PostgresCode>> : PostgresCode | (string & {});
-  /** The code's condition name, as `"unique_violation"`; undefined for a code Postgres does not define. */
-  readonly condition: [N] extends [PostgresNarrowing] ? (typeof POSTGRES_CODES)[Unlisted<PostgresCode, Extract<keyof N, PostgresCode>>] : PostgresCondition | undefined;
 };
 
 /**
  * An error Postgres raised. A statement that may run a user's code (a trigger, a function) may raise
- * any code: `code` is any string, and `condition` the strict union, undefined for a code Postgres
- * does not define. Where a statement runs only the server's own code, its module narrows the type
+ * any code: `code` is any string. Its condition name is `postgresErrors[error.code]`. Where a statement runs only the server's own code, its module narrows the type
  * with `N`: a code Postgres defines, and for each code `N` lists, the names its fields may hold.
  *
  * Each dialect's error is an intersection with no conditional type around it, so that an editor
@@ -136,28 +131,28 @@ export interface MysqlErrorFields extends Error {
   readonly cause: unknown;
 }
 
-/** The names each field of an error may hold, by the error's name: what a statement that runs no trigger and no stored function writes through. */
-export type MysqlNarrowing = { readonly [C in MysqlCode]?: { readonly key?: string; readonly constraint?: string; readonly table?: string; readonly column?: string } };
+/** The names each field of an error may hold, by the error's number: what a statement that runs no trigger and no stored function writes through. */
+export type MysqlNarrowing = { readonly [E in MysqlErrno]?: { readonly key?: string; readonly constraint?: string; readonly table?: string; readonly column?: string } };
 
-/** The name of an error of the name `C`, and the names `F` narrows its fields to. */
-type MysqlMember<C extends MysqlCode, F> = {
-  /** The error's name, as `"ER_DUP_ENTRY"`. */
-  readonly code: C;
+/** The number of an error of the number `E`, and the names `F` narrows its fields to. */
+type MysqlMember<E extends MysqlErrno, F> = {
+  /** The error's number, as `1062`: its name is `mysqlErrors[errno]`. */
+  readonly errno: E;
 } & { readonly [K in keyof F]: F[K] | undefined };
 
-/** The name of an error of any name the narrowing `N` does not list. */
+/** The number of an error of any number the narrowing `N` does not list: one MySQL defines where `N` narrows the type, any number where it does not. */
 type MysqlOtherCode<N> = {
-  /** The error's name, as `"ER_DUP_ENTRY"`; undefined for a number MySQL does not define. */
-  readonly code: ([N] extends [MysqlNarrowing] ? Unlisted<MysqlCode, Extract<keyof N, MysqlCode>> : MysqlCode) | undefined;
+  /** The error's number, as `1062`: one MySQL defines, or, where the statement may run a trigger or a stored function, one a `signal` statement sets. */
+  readonly errno: [N] extends [MysqlNarrowing] ? Unlisted<MysqlErrno, Extract<keyof N, MysqlErrno>> : number;
 };
 
 /**
- * An error MySQL raised: its name from MySQL's own list, undefined for a number the list lacks, as
- * one a `signal` statement sets. Where a statement runs no trigger and no stored function, its
- * module narrows the type with `N`: for each name `N` lists, the names its fields may hold.
+ * An error MySQL raised: its number, its name being `mysqlErrors[error.errno]`. Where a statement
+ * runs no trigger and no stored function, its module narrows the type with `N`: a number MySQL
+ * defines, and for each number `N` lists, the names its fields may hold.
  */
 export type MysqlQueryError<N extends MysqlNarrowing | undefined = undefined> = Readonly<MysqlErrorFields> &
-  ({ [C in Extract<keyof N, MysqlCode>]: MysqlMember<C, N[C]> }[Extract<keyof N, MysqlCode>] | MysqlOtherCode<N>);
+  ({ [E in Extract<keyof N, MysqlErrno>]: MysqlMember<E, N[E]> }[Extract<keyof N, MysqlErrno>] | MysqlOtherCode<N>);
 
 /** What an error SQLite raised holds beside its code. */
 export interface SqliteErrorFields extends Error {
@@ -216,9 +211,7 @@ export type SqliteQueryError<N extends SqliteNarrowing | undefined = undefined> 
 /** What an error ClickHouse raised holds beside its code. */
 export interface ClickhouseErrorFields extends Error {
   readonly name: "QueryError";
-  /** The error's name, as `"UNKNOWN_TABLE"`; undefined for a number the list does not define, as a newer server's may be. */
-  readonly code: ClickhouseCode | undefined;
-  /** The error's number, as `60`: ClickHouse's own, which its message opens with. */
+  /** The error's number, as `60`: ClickHouse's own, which its message opens with. Its name is `clickhouseErrors[number]`. */
   readonly number: number;
   /** The server's message, as `Unknown table expression identifier 'events' in scope SELECT * FROM events`. */
   readonly message: string;
@@ -254,16 +247,14 @@ export function readPostgresError(error: unknown): PostgresQueryError | undefine
   // keeping pg's as its cause.
   const read = postgresError(error) ?? postgresError(record(error)?.cause);
   if (!read) return undefined;
-  return new DatabaseError(read.message, error, { code: read.code, condition: (POSTGRES_CODES as Record<string, string>)[read.code], ...read.fields }) as PostgresQueryError;
+  return new DatabaseError(read.message, error, { code: read.code, ...read.fields }) as PostgresQueryError;
 }
 
 /** The error MySQL raised that `error` is, or undefined where it is another. */
 export function readMysqlError(error: unknown): MysqlQueryError | undefined {
   const read = mysqlError(error);
   if (!read) return undefined;
-  let code: string | undefined;
-  for (const [first, names] of MYSQL_CODES) if (read.errno >= first && read.errno < first + names.length) code = names[read.errno - first];
-  return new DatabaseError(read.message, error, { code, errno: read.errno, sqlState: read.sqlState, ...mysqlNames(read.errno, read.message) }) as MysqlQueryError;
+  return new DatabaseError(read.message, error, { errno: read.errno, sqlState: read.sqlState, ...mysqlNames(read.errno, read.message) }) as MysqlQueryError;
 }
 
 /** The error SQLite raised that `error` is, or undefined where it is another: at once, for the synchronous clients' `.trySync()`. */
@@ -276,17 +267,15 @@ export function readSqliteError(error: unknown): SqliteQueryError | undefined {
 /**
  * The error ClickHouse raised that `error` is, or undefined where it is another: the client's
  * ClickHouseError, or the error Reylo reads off the end of a result (src/decode-clickhouse.ts),
- * each with the server's number, which names the error from ClickHouse's own list. The message is
+ * each with the server's number. The message is
  * the server's without the code it opens with and the name and version it ends with.
  */
 export function readClickhouseError(error: unknown): ClickhouseQueryError | undefined {
   const e = record(error);
   if (!e || typeof e.message !== "string" || typeof e.code !== "string" || !/^\d+$/.test(e.code)) return undefined;
   const number = Number(e.code);
-  let code: ClickhouseCode | undefined;
-  for (const [first, names] of CLICKHOUSE_CODES) if (number >= first && number < first + names.length) code = names[number - first];
   const message = e.message.replace(/^Code: \d+\.\s*/, "").replace(/^DB::Exception:\s*/, "").replace(/\s*\(version .*\)\s*$/, "").replace(/\s*\([A-Z][A-Z0-9_]+\)\s*$/, "").trim();
-  return new DatabaseError(message, error, { code, number }) as ClickhouseQueryError;
+  return new DatabaseError(message, error, { number }) as ClickhouseQueryError;
 }
 
 function postgresError(error: unknown) {

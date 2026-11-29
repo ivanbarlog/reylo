@@ -29,17 +29,41 @@ pub fn holds_own_sql(path: &str) -> bool {
     if hosted(path).is_some() {
         return true;
     }
+    mvcc(path) || holds_own_index(path)
+}
+
+/// Whether the file at `path` is in Turso's MVCC journal: its header's read and write versions, 255,
+/// are no SQLite's, which refuses it before its schema.
+fn mvcc(path: &str) -> bool {
+    let mut header = [0u8; 20];
+    path != ":memory:" && std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok() && header.starts_with(b"SQLite format 3\0") && header[18] == 255 && header[19] == 255
+}
+
+/// Whether SQLite refuses the file at `path` for an index of Turso's own in its schema.
+fn holds_own_index(path: &str) -> bool {
     if path == ":memory:" || !Path::new(path).exists() {
         return false;
-    }
-    // A file in Turso's MVCC journal: its header's read and write versions, 255, are no SQLite's, which refuses it before its schema.
-    let mut header = [0u8; 20];
-    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok() && header.starts_with(b"SQLite format 3\0") && header[18] == 255 && header[19] == 255 {
-        return true;
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     let Ok(db) = rusqlite::Connection::open_with_flags(path, flags) else { return false };
     db.query_row("select count(*) from sqlite_schema", [], |r| r.get::<_, i64>(0)).err().is_some_and(|e| reylo_engine::sqlite::turso_schema(&e))
+}
+
+/// Why `path` needs Turso's engine: what its file holds, else the project's SQL, as for a shadow.
+fn needs_turso(path: &str) -> String {
+    if mvcc(path) {
+        format!("{path} needs Turso's own engine, since it's in Turso's MVCC journal")
+    } else if holds_own_index(path) {
+        format!("{path} needs Turso's own engine, since it holds a full-text or vector index")
+    } else {
+        "the project's SQL needs Turso's own engine, since it holds a full-text or vector index".into()
+    }
+}
+
+/// Whether `root` is in a JavaScript project, one with a `package.json` there or in a directory above,
+/// which decides only what a refusal advises: the package resolves from `root` with no manifest too.
+fn javascript_project(root: &Path) -> bool {
+    root.ancestors().any(|d| d.join("package.json").is_file())
 }
 
 /// Whether `sql` holds an index of one of Turso's access methods, which only Turso's engine runs. An
@@ -89,7 +113,7 @@ pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
         for key in keys.values_mut() {
             key.sort_by_key(|k| k.0);
             let parent = key[0].1.clone();
-            let mismatch = || Error(format!("foreign key mismatch - {} referencing {}", quoted(&name), quoted(&parent)));
+            let mismatch = || Error::new(format!("foreign key mismatch - {} referencing {}", quoted(&name), quoted(&parent)));
             let set = key.iter().map(|k| format!("c.{} is not null", quoted(&k.2))).collect::<Vec<_>>().join(" and ");
             let kind = db.rows(&format!("select type from sqlite_schema where type in ('table', 'view') and name = {} collate nocase", crate::db::literal(&parent))).await?;
             let mut unmatched = String::new();
@@ -253,7 +277,10 @@ impl Host {
             return Ok(Host { runtime, root: root.to_path_buf(), experimental });
         }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
-        let refused = |why: &str| Error(format!("{path} is reached through the project's @tursodatabase/database, since only Turso's engine reads and writes an index `using fts`, and {why}"));
+        let refused = |why: &str| Error::new(format!("{}. Reylo Migrate reaches that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
+        // Where the runtime or the package is missing outside a JavaScript project, the advice to
+        // install either fits nothing: the refusal states the limit instead.
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase/database, which Node resolves from the project. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)
@@ -264,14 +291,14 @@ impl Host {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| refused(&format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
+            .map_err(|e| missing(format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("a piped stdout"));
         let mut runtime = Runtime { experimental: vec![], input, output, child, next: 1 };
         match runtime.answer(0).await {
             Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
-            Err((e, true)) => return Err(refused(&format!("the project has none ({e}): install @tursodatabase/database in the project"))),
+            Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
             Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
         }
         let experimental = runtime.experimental.clone();
@@ -287,9 +314,9 @@ impl Host {
         request["id"] = id.into();
         let mut line = request.to_string();
         line.push('\n');
-        let input = runtime.input.as_mut().ok_or_else(|| Error("the JavaScript runtime that hosts Turso's engine stopped".into()))?;
-        input.write_all(line.as_bytes()).await.map_err(|e| Error(e.to_string()))?;
-        input.flush().await.map_err(|e| Error(e.to_string()))?;
+        let input = runtime.input.as_mut().ok_or_else(|| Error::new("the JavaScript runtime that hosts Turso's engine stopped".into()))?;
+        input.write_all(line.as_bytes()).await.map_err(|e| Error::new(e.to_string()))?;
+        input.flush().await.map_err(|e| Error::new(e.to_string()))?;
         runtime.answer(id).await.map_err(|(e, _)| e)
     }
 }
@@ -301,19 +328,19 @@ impl Runtime {
     async fn answer(&mut self, id: u64) -> Result<serde_json::Value, (Error, bool)> {
         loop {
             let mut line = String::new();
-            if self.output.read_line(&mut line).await.map_err(|e| (Error(e.to_string()), false))? == 0 {
-                return Err((Error("the JavaScript runtime that hosts Turso's engine stopped".into()), false));
+            if self.output.read_line(&mut line).await.map_err(|e| (Error::new(e.to_string()), false))? == 0 {
+                return Err((Error::new("the JavaScript runtime that hosts Turso's engine stopped".into()), false));
             }
             let Some(json) = line.strip_prefix(MARK) else {
                 eprint!("{line}");
                 continue;
             };
-            let answer: serde_json::Value = serde_json::from_str(json).map_err(|e| (Error(format!("an answer from the JavaScript runtime that hosts Turso's engine didn't read: {e}")), false))?;
+            let answer: serde_json::Value = serde_json::from_str(json).map_err(|e| (Error::new(format!("an answer from the JavaScript runtime that hosts Turso's engine didn't read: {e}")), false))?;
             if answer["id"].as_u64() != Some(id) {
-                return Err((Error(format!("the JavaScript runtime that hosts Turso's engine answered request {} where {id} was asked", answer["id"])), false));
+                return Err((Error::new(format!("the JavaScript runtime that hosts Turso's engine answered request {} where {id} was asked", answer["id"])), false));
             }
             return match answer.get("error").and_then(|e| e.as_str()) {
-                Some(e) => Err((Error(e.to_string()), answer.get("missing").is_some())),
+                Some(e) => Err((Error::new(e.to_string()), answer.get("missing").is_some())),
                 None => Ok(answer),
             };
         }
@@ -377,7 +404,7 @@ impl Session for Host {
                         continue;
                     }
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
-                        return Err(Error(format!("{} would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: {}: drop the index before the change, and create it again after", statement.text, e.0)));
+                        return Err(Error::new(format!("{} would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: {}: drop the index before the change, and create it again after", statement.text, e.message)));
                     }
                 }
             }
@@ -392,8 +419,8 @@ impl Session for Host {
     fn table<'a>(&'a mut self, sql: &'a str, keep: usize) -> Answer<'a, Option<Table>> {
         Box::pin(async move {
             let answer = self.call(serde_json::json!({ "op": "rows", "sql": sql })).await?;
-            let columns: Vec<String> = serde_json::from_value(answer["columns"].clone()).map_err(|e| Error(e.to_string()))?;
-            let mut rows: Vec<Vec<Option<String>>> = serde_json::from_value(answer["rows"].clone()).map_err(|e| Error(e.to_string()))?;
+            let columns: Vec<String> = serde_json::from_value(answer["columns"].clone()).map_err(|e| Error::new(e.to_string()))?;
+            let mut rows: Vec<Vec<Option<String>>> = serde_json::from_value(answer["rows"].clone()).map_err(|e| Error::new(e.to_string()))?;
             let total = rows.len();
             rows.truncate(keep);
             Ok(Some(Table { columns, rows, total }))
@@ -445,7 +472,7 @@ mod tests {
             let refused = conn.prepare("pragma foreign_key_check").and_then(|mut s| s.query([]).and_then(|mut r| r.next().map(|_| ())));
             assert!(refused.is_err_and(|e| e.to_string().contains("foreign key mismatch")), "{schema}");
             let mut db = crate::db::Db::Sqlite(conn);
-            assert!(broken_keys(&mut db).await.unwrap_err().0.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
+            assert!(broken_keys(&mut db).await.unwrap_err().message.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
         }
         // Turso's engine, unlike SQLite, refuses a key whose columns are the parent key's in another order.
         for schema in ["create table p (a int, b int, primary key (a, b)); create table c (x int, y int, foreign key (x, y) references p (b, a));", "create table p (a int, b int, unique (b, a)); create table c (x int, y int, foreign key (x, y) references p (a, b));"] {

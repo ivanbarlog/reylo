@@ -340,6 +340,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             notes: Vec::new(),
             tables: None,
             domains: Default::default(),
+            does: None,
         };
         return SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys: HashMap::new(), booleans: vec![false; t.columns.len()] };
     }
@@ -400,6 +401,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         notes: Vec::new(),
         tables: Some(tables(&t)),
         domains: Default::default(),
+        does: None,
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
     let unique_keys = t.tables.iter().map(|(name, info)| (name.clone(), info.unique_keys.clone())).collect();
@@ -421,13 +423,14 @@ fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
     host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
 }
 
-/// Whether the table an INSERT writes declares its PRIMARY KEY or a UNIQUE ON CONFLICT REPLACE, as
-/// the embedded SQLite parsed the schema ([`tree::TableInfo::replaces`]), however its DDL spells
-/// the clause: the INSERT, with no OR clause of its own, then deletes the row it conflicts with,
-/// and a foreign key's action follows the delete. The statement is prepared again on the replay
-/// the analysis made, from the same answers. True where it does not prepare, or writes no table
-/// the tree describes.
-pub(crate) fn declares_replace(analysis: &Analysis, host: &Host) -> Lazy<bool> {
+/// Whether a row an INSERT writes may change a key a foreign key refers to, as the embedded SQLite
+/// parsed the statement and the schema: as a REPLACE (`REPLACE INTO`, `INSERT OR REPLACE`), which
+/// deletes the row it conflicts with; with no OR clause of its own, into a table that declares its
+/// PRIMARY KEY or a UNIQUE ON CONFLICT REPLACE, however its DDL spells the clause
+/// ([`tree::TableInfo::replaces`]); or through an upsert's DO UPDATE. A foreign key's action follows
+/// the delete or the update. The statement is prepared again on the replay the analysis made, from
+/// the same answers. True where it does not prepare, or writes no table the tree describes.
+pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
     let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(true) };
@@ -436,7 +439,13 @@ pub(crate) fn declares_replace(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     let (_, replay) = replayed(&ddl);
     let sql = &analysis.rewritten.sql;
     let Ok(t) = tree::analyze(&replay, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
-    Some(t.dml.as_ref().and_then(|dml| t.tables.get(&dml.table)).is_none_or(|info| info.replaces))
+    let Some(dml) = t.dml.as_ref() else { return Some(true) };
+    let replaces = |info: &tree::TableInfo| match dml.on_error.as_str() {
+        "replace" => true,
+        "default" => info.replaces,
+        _ => false,
+    };
+    Some(t.tables.get(&dml.table).is_none_or(replaces) || dml.upserts.iter().any(|u| u.do_update))
 }
 
 /// Whether a WITH query reads itself: an arm of its statement has a FROM item SQLite marks as the

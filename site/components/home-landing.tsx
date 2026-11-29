@@ -397,7 +397,11 @@ function ReyloRows() {
     {
       title: 'No hand-written types',
       visual: <HowItWorksDiagram stacked />,
-      body: <p>Parameters, columns, nullability and cardinality come from the database's own analysis of each query.</p>,
+      body: (
+        <p>
+          Parameters (including <a href="/docs/typescript#nullable-parameters">nullable and optional parameters</a>), columns, nullability and cardinality come from the database's own analysis of each query.
+        </p>
+      ),
     },
     {
       title: 'Checked against your database',

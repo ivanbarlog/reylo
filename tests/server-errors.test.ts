@@ -25,6 +25,13 @@ test("the TypeScript lists of errors about the server's state and about privileg
   }
 });
 
+test("the engine's refusals of an online alter table are MySQL's, each name at its number", () => {
+  const numbers = new Map<string, number>(MYSQL_CODES.flatMap(([first, names]) => names.map((name, i) => [name, first + i] as const)));
+  const listed = named("MYSQL_ONLINE_REFUSED");
+  assert.ok(listed.length > 0);
+  for (const [n, s] of listed) assert.equal(numbers.get(s), n, s);
+});
+
 test("the engine's runs of known numbers are the run time's tables", () => {
   assert.deepEqual(runs("MYSQL_NUMBERS"), MYSQL_CODES.map(([first, names]) => [first, first + names.length - 1]));
   assert.deepEqual(runs("CLICKHOUSE_NUMBERS"), CLICKHOUSE_CODES.map(([first, names]) => [first, first + names.length - 1]));
@@ -40,7 +47,7 @@ test("an error is the statement's by its database's code, and one no list knows 
     [["postgres", "42P05"], false],
     [["postgres", "55000"], true],
     [["postgres", "55006"], false],
-    [["postgres", "26000"], true],
+    [["postgres", "26000"], false],
     [["postgres", undefined], false],
     [["mysql", "1064"], true],
     [["mysql", "1295"], true],
@@ -50,6 +57,11 @@ test("an error is the statement's by its database's code, and one no list knows 
     [["mysql", "1105", "HY000", "VT12001: unsupported: subquery in GROUP BY"], true],
     [["mysql", "1105", "HY000", "target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\"'"], false],
     [["mysql", "1105", "HY000", "operation not allowed in state NOT_SERVING"], false],
+    [["mysql", "1105", "HY000", "VT14001: connection error"], false],
+    [["mysql", "1105", "HY000", "VT13001: [BUG] unexpected"], false],
+    [["mysql", "1105", "HY000", "VT09015: schema tracking required"], true],
+    [["mysql", "1105", "HY000", "Unknown error"], false],
+    [["mysql", "1105", "HY000"], false],
     [["mysql", "6999", "42000"], true],
     [["mysql", "6999", "HY000"], false],
     [["mysql", "6999"], false],
@@ -73,4 +85,6 @@ test("an analysis refused for a privilege is not kept, nor one the server refuse
   // Vitess's outage under the unknown error, by the text the diagnostic keeps.
   assert.equal(keptError("mysql", "1105", "VT12001: unsupported: subquery in GROUP BY (ER_UNKNOWN_ERROR)"), true);
   assert.equal(keptError("mysql", "1105", "target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\"' (ER_UNKNOWN_ERROR)"), false);
+  assert.equal(keptError("mysql", "1105", "VT09015: schema tracking required (ER_UNKNOWN_ERROR)"), false);
+  assert.equal(keptError("mysql", "1105"), false);
 });

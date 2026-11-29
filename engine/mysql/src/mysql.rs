@@ -282,7 +282,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let names = crate::mysql_params::names(&rewritten);
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
-        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), &rewritten.sql, crate::mysql_params::reads_by_schema(statement), host);
+        let cascades = crate::does::read(&rewritten.sql, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
+        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
     let (raw, (misread, ignore_space), pipes, server, years) = (raw?, misread?, pipes?, server?, years?);
     let years = years.map_or(true, |rows| !rows.is_empty());
@@ -351,6 +352,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             })
             .collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
+        // What it does, by its first keywords and its tree.
+        let capabilities = crate::capabilities::command(&rewritten.sql, dialect.options());
         return Some(Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -370,11 +373,12 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             unresolved: Vec::new(),
             structured: Vec::new(),
             errors: None,
-            capabilities: None,
+            capabilities: Some(capabilities),
             read_only: false,
             notes: Vec::new(),
             tables: None,
             domains: Default::default(),
+            does: None,
         });
     }
     let parsed = if misread.is_some() { None } else { read.clone() };
@@ -626,6 +630,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => (Cardinality::Many, Some(misread.unwrap_or_else(|| "the engine could not parse the statement, so nothing bounds its rows".into()))),
     };
     let targets = read.as_ref().and_then(result_targets);
+    // What it does beside its rows, off the tree as the session reads it, where the engine reads
+    // the statement as the server does: its errors, whether it writes nothing and its capabilities
+    // read it.
+    let does = parsed.as_ref().and_then(|_| crate::does::read(&rewritten.sql, dialect.options())).map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -655,6 +663,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         // turn on that.
         tables: read.as_ref().map(crate::mysql_params::tables),
         domains: Default::default(),
+        does,
     };
     crate::analysis::names(sql, Dialect::Mysql, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)
@@ -2125,11 +2134,12 @@ fn through_recursive(q: &Query, count: Option<usize>, views: &HashSet<String>, h
 }
 
 /// The functions MySQL reads as built-ins only where the parenthesis follows the name at once
-/// (unless `sql_mode` has IGNORE_SPACE): after a space the name is a stored function's.
-const SPACE_SENSITIVE: &[&str] = &[
-    "adddate", "bit_and", "bit_or", "bit_xor", "cast", "count", "curdate", "curtime", "date_add", "date_sub", "extract", "group_concat", "max", "mid", "min", "now",
-    "position", "session_user", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr", "substring", "sum", "sysdate", "system_user", "trim", "variance",
-    "var_pop", "var_samp",
+/// (unless `sql_mode` has IGNORE_SPACE): after a space the name is a stored function's. MySQL 8.4's
+/// `SYM_FN` names (`sql/lex.h`).
+pub(crate) const SPACE_SENSITIVE: &[&str] = &[
+    "adddate", "bit_and", "bit_or", "bit_xor", "cast", "count", "curdate", "curtime", "date_add", "date_sub", "extract", "group_concat", "json_arrayagg", "json_objectagg",
+    "max", "mid", "min", "now", "position", "session_user", "st_collect", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr", "substring", "sum", "sysdate",
+    "system_user", "trim", "variance", "var_pop", "var_samp",
 ];
 
 /// Why the engine's parser does not read the statement as this server does, if it does not, and
@@ -4045,10 +4055,16 @@ pub(crate) fn builtin(f: &ast::Function) -> String {
     match f.name.0.as_slice() {
         [ast::ObjectNamePart::Identifier(only)] if only.quote_style.is_none() => {
             let name = only.value.to_ascii_lowercase();
-            if NOT_BUILTIN.with(|names| names.borrow().contains(&name)) { String::new() } else { name }
+            if moved_out(&name) { String::new() } else { name }
         }
         _ => String::new(),
     }
+}
+
+/// Whether a call of `name`, in lower case, written without a schema reaches no built-in in the
+/// session of the analysis running on this thread ([`not_builtin`]).
+pub(crate) fn moved_out(name: &str) -> bool {
+    NOT_BUILTIN.with(|names| names.borrow().contains(name))
 }
 
 /// Run `f` as an analysis whose session reaches no built-in of `names` ([`not_builtin`]).

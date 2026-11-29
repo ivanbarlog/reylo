@@ -1547,7 +1547,7 @@ export function installPostgresTypes(types: PostgresTypes): void {
 export function postgresTypesFor(kind: Kind, source?: string): PostgresTypes {
   if (installed) return installed;
   const base = kind.replace(/(?:\[\])+$/, "");
-  throw new TypeError(`${source ? `${source}: ` : ""}Reylo reads and writes a Postgres ${isRowKind(base) ? "row value" : isRangeKind(base) ? "range" : isMultirangeKind(base) ? "multirange" : base} with Reylo's postgresTypes, which a module a build step writes passes where its statement holds one: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand has them with defineQuery({ dialect: "postgres", … }).`);
+  throw stale(source, `postgresTypes, which reads and writes a Postgres ${isRowKind(base) ? "row value" : isRangeKind(base) ? "range" : isMultirangeKind(base) ? "multirange" : base}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1559,6 +1559,15 @@ export function postgresTypesFor(kind: Kind, source?: string): PostgresTypes {
 
 /** Why a value cannot be given its kind: Reylo's error, naming the column. */
 export class DecodeError extends TypeError {}
+
+/**
+ * The error of a query whose module doesn't pass a piece of the run time its statement needs,
+ * which every build step writes: a module an earlier reylo wrote, or a query defined by hand with
+ * a dialect's own define function rather than `defineQuery`, which passes every piece.
+ */
+export function stale(source: string | undefined, needs: string): TypeError {
+  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.`);
+}
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */
 export class ParameterError extends TypeError {}

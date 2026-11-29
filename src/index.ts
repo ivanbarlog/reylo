@@ -6,9 +6,10 @@ import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
 import type { Structured } from "./rows.ts";
-import type { RowBuilder } from "./row.ts";
+import { lastOfEach, type RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allValueChecks, type ValueChecks } from "./value-checks.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
@@ -31,6 +32,8 @@ export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
 export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError } from "./query-error.ts";
+export type { MysqlErrno } from "./error-codes-mysql.ts";
+export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";
 
 /**
  * One statement's types as plain data that serializes to JSON, in Reylo Type Defs: its parameters and
@@ -189,6 +192,10 @@ export type QueryDefinition = {
   jsonNumbers?: typeof numbersInJson;
   /** The writer of a JSON parameter's text: a build step passes it where a parameter is JSON. A query defined with `defineQuery` has it. */
   jsonWriter?: typeof writeJson;
+  /** The hold of a Postgres array column to its dimensions (`arrayDimensions`): a build step passes it where a column holds an array. A query defined with `defineQuery` has it. */
+  dimensions?: typeof withinDimensions;
+  /** The checks of a parameter's value by its kind (`timeCheck`, `binaryCheck`, `nonFiniteCheck`): a build step passes the ones its parameters need. A query defined with `defineQuery` has every one. */
+  valueChecks?: ValueChecks;
   /** The drivers the statement runs on, in the order they are tried: a build step passes the ones its project installs, so that an app bundles those drivers' code and no other. A query defined with `defineQuery` runs on every one. */
   drivers?: readonly DriverClient<any, any>[];
   /** Each structured parameter in a MySQL insert, with the lists of `text` the run time writes again for the keys a call carries (a Postgres or SQLite insert copies its defaults instead). */
@@ -219,7 +226,7 @@ function checkReaders(columns: Columns | undefined, readers: Readers | undefined
   if (readers) installReaders(readers);
   for (const [, kind] of columns ?? []) {
     for (const k of scalarKinds(kind)) {
-      if (READ_KINDS.test(k) && !readers?.[k]) throw new TypeError(`${source ? `${source}: ` : ""}This statement reads a Postgres ${k}, which Reylo reads with a reader a module a build step writes passes (readers): build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand passes every reader with defineQuery({ dialect: "postgres", … }).`);
+      if (READ_KINDS.test(k) && !readers?.[k]) throw stale(source, `the reader of a Postgres ${k}`);
     }
   }
 }
@@ -243,12 +250,15 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
   const postgres = def.dialect === "postgres" ? { postgresTypes: def.postgresTypes ?? postgresTypes, readers: def.readers ?? allReaders } : {};
   if (def.dialect === "postgres") installReaders(postgres.readers!);
   const inputs = withKinds(def.inputs, def.dialect);
-  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, ...(drivers ? { drivers } : {}), ...postgres });
+  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, dimensions: def.dimensions ?? withinDimensions, ...(drivers ? { drivers } : {}), ...postgres });
 }
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
 export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> {
   checkReaders(def.columns, def.readers, def.source);
+  // An array column is held to its dimensions after the statement answers, so a module without the
+  // hold is refused here, before a write it returns from could commit.
+  if (!def.dimensions && lastOfEach(def.columns ?? []).some(([, kind]) => (def.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)))) throw stale(def.source, "arrayDimensions, which holds each array column to its dimensions");
   return define(postgres, def);
 }
 
@@ -302,6 +312,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     drivers: def.drivers,
     jsonNumbers: def.jsonNumbers,
     jsonWriter: def.jsonWriter,
+    valueChecks: def.valueChecks,
+    dimensions: def.dimensions,
   };
   const query: Query<Params, Row, C, D> = {
     dialect,

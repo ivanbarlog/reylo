@@ -466,8 +466,7 @@ With [`.try()`](/docs/typescript#try), an error ClickHouse raised comes back as 
 
 | Field | What it holds |
 | --- | --- |
-| `code` | The error's name, as `"VIOLATED_CONSTRAINT"` |
-| `number` | The error's number, as `469` |
+| `number` | The error's number, as `469`: its name is `clickhouseErrors[number]`, imported from `reylo` |
 | `message` | The server's message |
 
 An insert a constraint refuses:
@@ -476,8 +475,9 @@ An insert a constraint refuses:
 import addOrder from "./ch_add_order.sql";
 
 const result = await addOrder.try(db, { id: 8, user: 1, total: "-1" });
-if (result.error?.code === "VIOLATED_CONSTRAINT") {
-  result.error.number;
+// VIOLATED_CONSTRAINT
+if (result.error?.number === 469) {
+  result.error.message;
   //           ^?
 }
 ```

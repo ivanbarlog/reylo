@@ -372,7 +372,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
             }
             lines.push("  Grant it the use of the table, as the table's owner:".to_string());
             lines.push(format!("    grant select, insert, update, delete on table {one} to {role}"));
-            Err(Error(lines.join("\n")))
+            Err(Error::new(lines.join("\n")))
         }
         [] => {
             let rows = db.rows(&format!("select coalesce(case when current_schema() is not null then format('%I.%I', current_schema(), '{HISTORY_TABLE}') end, '{HISTORY_TABLE}') as t")).await?;
@@ -402,7 +402,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
             lines.push("  Keep one table holding each migration's row from any of them, its run over its start, and drop the others".to_string());
             lines.push("  Then see what it ran:".to_string());
             lines.push("    reylo migrate status".to_string());
-            Err(Error(lines.join("\n")))
+            Err(Error::new(lines.join("\n")))
         }
     }
 }
@@ -652,7 +652,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error(format!("another run of reylo migrate held this database past this session's {name} of {shown}; try again once it finishes")));
+                        return Err(Error::new(format!("another run of reylo migrate held this database past this session's {name} of {shown}; try again once it finishes")));
                     }
                     wait = wait.min(left);
                 }
@@ -667,7 +667,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
         Dialect::Mysql => {
             let rows = db.rows("select get_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)), 600)").await?;
             if rows.first().and_then(|r| r.first()) != Some("1") {
-                return Err(Error("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
+                return Err(Error::new("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
             }
             Ok(None)
         }
@@ -684,13 +684,13 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             let mut digest = crate::cache::Sha256::new();
             digest.part(canonical.as_bytes());
             let dir = std::env::temp_dir().join(format!("reylo-migrate-locks{}", user_suffix()));
-            std::fs::create_dir_all(&dir).map_err(|e| Error(format!("cannot make {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(&dir).map_err(|e| Error::new(format!("cannot make {}: {e}", dir.display())))?;
             let path = dir.join(crate::cache::hex(&digest.finish()[..8]));
-            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| Error(format!("cannot open {}: {e}", path.display())))?;
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
             // Waited for on the runtime's blocking pool, not the run's own thread: an app's runs share
             // it with others, as two deploys on one runtime do, and the one holding the lock must go
             // on to release it.
-            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error(format!("waiting for the run's lock: {e}")))?;
+            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error::new(format!("waiting for the run's lock: {e}")))?;
             Ok(Some(held?))
         }
     }
@@ -901,7 +901,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) ->
                 tokio::time::sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await;
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
         }
     }
 }
@@ -955,7 +955,7 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
         // that ("unsupported: DEFAULT for @@lock_wait_timeout"), and takes a number.
         Db::Mysql(_) => {
             let rows = db.rows("select @@global.lock_wait_timeout").await?;
-            let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error("cannot read the server's lock_wait_timeout".into()))?;
+            let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::new("cannot read the server's lock_wait_timeout".into()))?;
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
         }
         _ => Ok(()),
@@ -1048,7 +1048,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
         if d == Dialect::Sqlite {
             let broken = db.broken_keys().await?;
             if broken > 0 {
-                return Err(Ran::Failed(Error(format!("{broken} rows break a foreign key after this migration"))));
+                return Err(Ran::Failed(Error::new(format!("{broken} rows break a foreign key after this migration"))));
             }
             crate::catalog::keep_turso_sequences(db).await?;
         }
@@ -1095,7 +1095,7 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
         // something else settled it, and the run says what it ran rather than record it twice.
         let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), crate::db::literal(&mark), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
         if marked.is_empty() {
-            return Err(Ran::Partly(Error(format!("{} ran, but its history row was settled by another run meanwhile", m.name))));
+            return Err(Ran::Partly(Error::new(format!("{} ran, but its history row was settled by another run meanwhile", m.name))));
         }
     }
     Ok(())
@@ -1104,7 +1104,7 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
 #[cfg(not(feature = "cli"))]
 async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
     let _ = (db, m, record);
-    Err(Ran::Failed(Error("Aurora DSQL is migrated by the reylo command".into())))
+    Err(Ran::Failed(Error::new("Aurora DSQL is migrated by the reylo command".into())))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2136,7 +2136,7 @@ async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Re
         let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()))::text as free from pg_index i where i.indexrelid = to_regclass({index})")).await?;
         let Some(row) = now.first() else { continue };
         if row.text("valid") == "true" || row.text("free") != "true" {
-            return Err(Error(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
+            return Err(Error::new(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
         }
         db.exec(&format!("drop index concurrently if exists {}", x.index)).await?;
         log(&note(format!("Dropped {}, which {} left invalid when it was cut off", x.index, x.migration)));
@@ -4079,7 +4079,7 @@ async fn new_database(db: &mut Db) -> Result<NewDatabase, Error> {
         return Ok(NewDatabase::default());
     }
     let rows = db.rows(&format!("select ({})::text as platform, (current_setting('server_version_num')::int < 150000)::text as public_create", crate::catalog::platform_names())).await?;
-    let r = rows.first().ok_or_else(|| Error("no answer".into()))?;
+    let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
     let platform = r.text("platform") == "true";
     let public_create = r.text("public_create") == "true";
     let api_changed = !Api::read(db, platform).await?.changes.is_empty();
@@ -4253,7 +4253,7 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             }
             Err(f) => {
                 rows.row(log, &paint("bold red", "✗"), &m.name, "failed");
-                applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.0 }));
+                applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.message }));
                 log("");
                 let started = started.contains(&m.name.as_str());
                 let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from))).collect();
@@ -4809,7 +4809,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
         (Some(column), Breaks::NotNull) => (format!("The migration {} failed on rows with nulls in {table}.{column}", m.name), format!("{table}.{column}")),
         _ => (format!("The migration {} failed on rows that break {name}", m.name), name.clone()),
     };
-    let mut problem = Problem::new("rows-break-constraint", title).note(&f.error.0);
+    let mut problem = Problem::new("rows-break-constraint", title).note(&f.error.message);
     let earlier = match before.as_slice() {
         [] => None,
         [one] => Some(format!("The migration before it, {one},")),
@@ -4851,7 +4851,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
 /// and to be fixed and run again; elsewhere, where its change or its row may be in place, the dry run
 /// says which.
 fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: bool) -> Problem {
-    let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.0);
+    let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.message);
     if started {
         return problem
             .note("A run before this one was cut off here, so its change may be in place.")
@@ -5136,7 +5136,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
             }
         }
         if shadows.server.dialect() == Dialect::Sqlite {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error(format!("cannot make {}: {e}", file.display())))?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("cannot make {}: {e}", file.display())))?;
             made_file = true;
         }
         shadows.url(lane, &file).await.map(Ok)
@@ -5167,7 +5167,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
                 .spawn();
             match child {
                 Ok(child) => Ok(wait_holding(shadows.server, child, own_group, signals).await),
-                Err(e) => Err(Error(format!("cannot run {}: {e}", command[0]))),
+                Err(e) => Err(Error::new(format!("cannot run {}: {e}", command[0]))),
             }
         }
         Ok(Err(why)) => {
@@ -6046,21 +6046,15 @@ async fn read_count(target: &mut Db, query: &str, limit: u64, timed: &mut bool) 
     match try_count(target, query, limit).await {
         Ok(n) => Some(n),
         Err(e) => {
-            *timed |= timed_out(&e);
+            *timed |= e.timed_out();
             None
         }
     }
 }
 
-/// Whether a read's error, lowercased, is its time running out: the statement's or the wait for a lock.
+/// [`read_count`], with the read's error where it fails.
 #[cfg(feature = "cli")]
-fn timed_out(e: &str) -> bool {
-    e.contains("statement timeout") || e.contains("execution time") || e.contains("lock timeout") || e.contains("lock wait timeout")
-}
-
-/// [`read_count`], with the read's error, lowercased, where it fails.
-#[cfg(feature = "cli")]
-async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, String> {
+async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, Error> {
     let query = query.trim().trim_end_matches(';');
     let sql = match target.dialect() {
         Dialect::Postgres => format!("select count(*)::text as n from ({query} limit {}) as s", limit + 1),
@@ -6074,14 +6068,11 @@ async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, Stri
         Dialect::Mysql => target.exec(&format!("set session lock_wait_timeout = {}", READ_MS.div_ceil(1000))).await.is_ok() && target.exec("start transaction read only").await.is_ok(),
         Dialect::Sqlite => true,
     };
-    let read = if opened { target.rows(&sql).await } else { Err(Error("no transaction to read in".to_string())) };
+    let read = if opened { target.rows(&sql).await } else { Err(Error::new("no transaction to read in".to_string())) };
     if target.dialect() != Dialect::Sqlite {
         let _ = target.exec("rollback").await;
     }
-    match read {
-        Ok(rows) => rows.first().and_then(|r| r.text("n").parse().ok()).ok_or_else(|| "no count".to_string()),
-        Err(e) => Err(e.0.to_ascii_lowercase()),
-    }
+    read?.first().and_then(|r| r.text("n").parse().ok()).ok_or_else(|| Error::new("no count".to_string()))
 }
 
 /// The line a table or column dropped is said with, with what the target held of it.
@@ -6345,8 +6336,9 @@ async fn read_rows(target: &mut Db, query: String, repeats: bool) -> RowRead {
     match try_count(target, &query, 1000).await {
         Ok(0) => RowRead::Clean,
         Ok(n) => RowRead::Broken { n, query, repeats },
-        Err(e) if timed_out(&e) => RowRead::Unread(format!("reading the rows ran past {} s", READ_MS / 1000)),
-        Err(e) if e.contains("read-only transaction") => RowRead::Unread("reading the rows would write to this database".to_string()),
+        Err(e) if e.timed_out() => RowRead::Unread(format!("reading the rows ran past {} s", READ_MS / 1000)),
+        // Postgres's `read_only_sql_transaction` and MySQL's `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`.
+        Err(e) if matches!(e.code.as_deref(), Some("25006" | "1792")) => RowRead::Unread("reading the rows would write to this database".to_string()),
         Err(_) => RowRead::Unread("the read failed on this database".to_string()),
     }
 }
@@ -7314,7 +7306,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         // was read, as a deploy marking a migration started changes it, nothing is written. A row
         // written after this transaction began is outside what it reads, and so what it deletes.
         if db.is_dsql() && read_history(db).await?.iter().map(|r| (&r.name, r.applied)).ne(before.iter().map(|r| (&r.name, r.applied))) {
-            return Err(Error("another run changed this database's history while history push read it: look again once it finishes".into()));
+            return Err(Error::new("another run changed this database's history while history push read it: look again once it finishes".into()));
         }
         let names: Vec<String> = recorded[..kept].iter().map(|f| crate::db::literal(&f.name)).collect();
         if names.is_empty() {
@@ -7472,7 +7464,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
 /// The same for a command that only reads: its error.
 fn there(opts: &Options) -> Result<(), Error> {
     match missing(opts)? {
-        Some(m) => Err(Error(m)),
+        Some(m) => Err(Error::new(m)),
         None => Ok(()),
     }
 }
@@ -7849,7 +7841,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let lane = shadows.lane();
     let empty = async {
         if let Err((_, e)) = shadows.open(lane).await? {
-            return Err(Error(format!("An empty shadow database can't be made: {e}")));
+            return Err(Error::new(format!("An empty shadow database can't be made: {e}")));
         }
         let lines = catalog(shadows.db(lane)).await?;
         let target = read_target(shadows.db(lane), None).await?;
@@ -7980,7 +7972,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     static VALID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_]+$").expect("a valid pattern"));
     if name.is_empty() {
-        return Err(Error("name the migration: reylo migrate new <name>".into()));
+        return Err(Error::new("name the migration: reylo migrate new <name>".into()));
     }
     if !VALID.is_match(name) {
         // The name it was likely meant to be: lowercase, with a _ for each run of anything else.
@@ -7993,7 +7985,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
             }
         }
         let like = like.trim_matches('_');
-        return Err(Error(if like.is_empty() { "a migration's name is a-z, 0-9 and _".to_string() } else { format!("a migration's name is a-z, 0-9 and _, as {like}") }));
+        return Err(Error::new(if like.is_empty() { "a migration's name is a-z, 0-9 and _".to_string() } else { format!("a migration's name is a-z, 0-9 and _, as {like}") }));
     }
     let (files, _) = opts.migrations()?;
     // The migrations replay in the lock's order, then its drafts; a lock that can't be read is
@@ -9482,32 +9474,39 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
         .await?;
     // Each view column of a renamed column's name, on a view that reads that column, with every name
     // the renames give it: two columns the view reads, of that name, renamed apart leave it
-    // ambiguous, and the view is made again as the plan writes it.
-    let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
-    for (old, new_id) in renamed {
-        let (old, new) = (bare(old), bare(new_id));
-        let source = new_id.strip_prefix("column ").unwrap_or(new_id);
-        let reads_it = |rel: &str| reads.iter().any(|r| r.text("rel") == rel && r.text("source") == source);
-        for v in views.iter().filter(|v| quote_ident(v.text("name")) == old && reads_it(v.text("rel"))) {
-            let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
-            let id = format!("{word} {rel}");
-            let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
-            if !differs || views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
-                continue;
-            }
-            match follow.iter_mut().find(|(r, _, o, _)| r.as_str() == rel && o.as_str() == old) {
-                Some((_, _, _, names)) => {
-                    if !names.iter().any(|n| *n == new) {
-                        names.push(new.to_string());
-                    }
+    // ambiguous, and the view is made again as the plan writes it. A view column renamed so is a
+    // renamed column in turn, for each view that reads it, until none follows.
+    // `(source, old, new)`: the column a view reads, by its name now, and the rename it follows.
+    let mut pending: Vec<(String, String, String)> = renamed.iter().map(|(old, new_id)| (new_id.strip_prefix("column ").unwrap_or(new_id).to_string(), bare(old), bare(new_id))).collect();
+    let mut done: Vec<(String, String)> = Vec::new();
+    while !pending.is_empty() {
+        let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
+        for (source, old, new) in pending.drain(..) {
+            let reads_it = |rel: &str| reads.iter().any(|r| r.text("rel") == rel && r.text("source") == source);
+            for v in views.iter().filter(|v| quote_ident(v.text("name")) == old && reads_it(v.text("rel"))) {
+                let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
+                let id = format!("{word} {rel}");
+                let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
+                if !differs || done.iter().any(|(r, o)| r == rel && *o == old) || views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
+                    continue;
                 }
-                None => follow.push((rel.to_string(), word, old.to_string(), vec![new.to_string()])),
+                match follow.iter_mut().find(|(r, _, o, _)| r.as_str() == rel && o.as_str() == old) {
+                    Some((_, _, _, names)) => {
+                        if !names.iter().any(|n| *n == new) {
+                            names.push(new.clone());
+                        }
+                    }
+                    None => follow.push((rel.to_string(), word, old.clone(), vec![new.clone()])),
+                }
             }
         }
-    }
-    for (rel, word, old, names) in &follow {
-        if let [new] = names.as_slice() {
-            out.push(format!("alter {word} {rel} rename column {old} to {new}"));
+        for (rel, word, old, names) in follow {
+            done.push((rel.clone(), old.clone()));
+            if let [new] = names.as_slice() {
+                out.push(format!("alter {word} {rel} rename column {old} to {new}"));
+                // The views that read this one's column read it by its name until the rename runs.
+                pending.push((format!("{rel}.{old}"), old.clone(), new.clone()));
+            }
         }
     }
     for (_, new) in renamed {
@@ -9740,7 +9739,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
                 match crate::locks::run_watched(db, &file).await {
                     Ok(found) => hazards.extend(found),
-                    Err(e) => return Ok((Some(e.0), hazards)),
+                    Err(e) => return Ok((Some(e.message), hazards)),
                 }
             }
             Ok((None, hazards))
@@ -9748,7 +9747,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let planned = plan.runnable().cloned().collect::<Vec<_>>().join(";\n");
         let pg_cron = shadows.before(c, &planned).await?;
         let (mut failed, mut hazards) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
-        failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error(e)))).await?.err().map(|e| e.0);
+        failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
         // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
         if d == Dialect::Mysql {
             let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
@@ -9783,7 +9782,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
                 let pg_cron = shadows.before(c2, &planned).await?;
                 (failed, hazards) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
-                failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error(e)))).await?.err().map(|e| e.0);
+                failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
                     (Some(_), _) => format!("  {} Drops each index it replaces before it builds the new one: built first, the new ones didn't reach {target_name}", paint("yellow", "!")),
@@ -9882,7 +9881,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     drafted.empty = false;
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(why)) | Err(Error(why)) => drafted.notes.push(format!("  {} It may leave out a grant {target_name} states to the Data API's roles: {why}", paint("yellow", "!"))),
+                Ok(Err(why)) | Err(Error { message: why, .. }) => drafted.notes.push(format!("  {} It may leave out a grant {target_name} states to the Data API's roles: {why}", paint("yellow", "!"))),
             }
             Ok(Ok(drafted))
         }
@@ -10322,7 +10321,7 @@ async fn checked_against_dump(db: &mut Db, opts: &Options, schemas: &[String], s
         match shadows.open(empty).await {
             Ok(Ok(())) => {}
             Err(e) => return Ok(Err(NotOwn::NoShadow(e))),
-            Ok(Err(_)) => return Ok(Err(NotOwn::NoShadow(Error("an empty shadow database can't be made".into())))),
+            Ok(Err(_)) => return Ok(Err(NotOwn::NoShadow(Error::new("an empty shadow database can't be made".into())))),
         }
         shadows.taint(empty);
         let Some(planned) = plan_text(shadows.db(empty), db, None).await else { return Ok(Err(NotOwn::Short(vec!["  Reylo can't write it as SQL of its own".to_string()]))) };
@@ -11207,7 +11206,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     let result = async {
         db.script(&statements.join("\n")).await?;
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
-            return Err(Error("rows would break a foreign key".into()));
+            return Err(Error::new("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
         let now = crate::catalog::without_comments(&crate::catalog::without_extra_children(&catalog(db).await?, expect));
@@ -11279,12 +11278,12 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
         let mut committed = false;
         for s in statements.iter().chain(then) {
             if let Err(e) = db.script(&format!("{};", s.trim_end().trim_end_matches(';'))).await {
-                return Err(if committed { Error(format!("{}\n{COMMITTED}", e.0)) } else { e });
+                return Err(if committed { Error::new(format!("{}\n{COMMITTED}", e.message)) } else { e });
             }
             committed |= s == crate::diff::COMMIT;
         }
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
-            return Err(Error("rows would break a foreign key".into()));
+            return Err(Error::new("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
         let now = crate::catalog::without_comments(&crate::catalog::without_extra_children(&catalog(db).await?, expect));
@@ -12110,7 +12109,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         let plan = match undone {
             Some(plan) => plan,
             None => match take_to(db, &k_target, &forget, &at_kept, None).await {
-                Err(e) => return fail("Rewinding this database failed", e.0, log),
+                Err(e) => return fail("Rewinding this database failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Rewinding this database wouldn't reach what its migrations make", describe_diff("this database", &now, "its migrations", &expect), log),
                 Ok(Ok((_, plan))) => {
@@ -12207,7 +12206,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             }
             let target = read_target(shadows.db(lane), None).await?;
             match take_to(db, &target, &[], &expect, None).await {
-                Err(e) => return fail("Undoing changes no migration made failed", e.0, log),
+                Err(e) => return fail("Undoing changes no migration made failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Undoing changes no migration made wouldn't reach what the migrations make", describe_diff("this database", &now, "the migrations", &expect), log),
                 Ok(Ok((_, plan))) => {
@@ -12435,7 +12434,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &wanted, Some((push, asked))).await {
-            Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.0, log),
+            Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
                 let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);

@@ -121,14 +121,16 @@ type Op = keyof Replies;
 
 /**
  * What a request answers where it fails: a server that cannot be reached or went away, a refused
- * login, a MySQL URL that reached a server that is no MySQL, and any other error, with the server's
- * code and the character its message points at where it gives them. A child that stopped answers
+ * login, a MySQL URL that reached a server that is no MySQL, an analysis given up on at another
+ * session's lock on a table the statement names, and any other error, with the server's code and
+ * the character its message points at where it gives them. A child that stopped answers
  * every request waiting on it as unreachable (`Channel`).
  */
 type Failure =
   | { status: "unreachable"; message: string; code?: string }
   | { status: "refused"; message: string; code?: string }
   | { status: "notMysql"; server: string }
+  | { status: "locked"; message: string }
   | { status: "error"; message: string; code?: string; position?: number };
 
 /** One line from the engine, read as JSON: an answer as some request answers, or one of no request's shape, with the `id` of the request it answers where the engine read one. */
@@ -342,8 +344,8 @@ export class Engine extends EngineCore {
  * A failure as the session reads it, thrown. A refused login and a database that cannot be reached
  * are an Unreachable, its cause carrying the server's code, so that `refusedLogin` reads it
  * (src/connection.ts); a MariaDB server, which the type check refuses, is a NotMysql; any other
- * failure is an Error, with the server's code and the character its message points at, where it
- * gives them.
+ * failure, a lock waited for included, is an Error, with the server's code and the character its
+ * message points at, where it gives them.
  */
 function settled(reply: Reply): void {
   const failure = reply as Partial<{ status: string; message: unknown; server: unknown; code: unknown; position: unknown }>;
@@ -351,7 +353,7 @@ function settled(reply: Reply): void {
   const code = typeof failure.code === "string" ? { code: failure.code } : {};
   if (failure.status === "notMysql") throw new NotMysql(String(failure.server ?? ""));
   if (failure.status === "unreachable" || failure.status === "refused") throw new Unreachable(Object.assign(new Error(message), code));
-  if (failure.status === "error") throw Object.assign(new Error(message), code, typeof failure.position === "number" && { position: failure.position });
+  if (failure.status === "error" || failure.status === "locked") throw Object.assign(new Error(message), code, typeof failure.position === "number" && { position: failure.position });
 }
 
 /** The variables that name a file the engine reads: Node's extra roots, and libpq's TLS files. */

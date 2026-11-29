@@ -262,17 +262,17 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
             if let Some(hint) = d.hint() {
                 message = format!("{message}. {hint}");
             }
-            Error(message)
+            Error { message, code: Some(d.code().code().to_string()) }
         }
-        None => Error(e.to_string()),
+        None => Error::new(e.to_string()),
     }
 }
 
 #[cfg(feature = "cli")]
 pub(crate) fn mysql_error(e: mysql_async::Error) -> Error {
     match e {
-        mysql_async::Error::Server(s) => Error(s.message),
-        other => Error(other.to_string()),
+        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()) },
+        other => Error::new(other.to_string()),
     }
 }
 
@@ -298,27 +298,28 @@ pub(crate) fn locale_spelled(name: &str, known: &[String]) -> Option<String> {
 /// can limit the databases made on it by name, as Tiger Cloud's does: only another server helps.
 pub(crate) fn cannot_create(e: Error, may_create: bool) -> Error {
     if may_create {
-        return Error(format!("{e}. The role may create databases, but this server refuses the shadow database each check makes beside yours: set shadow_url in .reylo.yaml to a server that takes it"));
+        return Error::new(format!("{e}. The role may create databases, but this server refuses the shadow database each check makes beside yours: set shadow_url in .reylo.yaml to a server that takes it"));
     }
-    Error(format!("{e}. Each shadow database is a new database on this server: give the role the right to create databases, or set shadow_url in .reylo.yaml to a server where it has it"))
+    Error::new(format!("{e}. Each shadow database is a new database on this server: give the role the right to create databases, or set shadow_url in .reylo.yaml to a server where it has it"))
 }
 
 /// Whether a MySQL server's error for `create database` is a refusal to make one, and if so
 /// whether the role may create databases elsewhere on it: ER_DBACCESS_DENIED_ERROR and
 /// ER_SPECIFIC_ACCESS_DENIED_ERROR are the role's missing CREATE; Vitess refuses every
-/// `create database` itself, as VT12001 under the generic error code 1105.
+/// `create database` itself, as VT12001, under ER_NOT_SUPPORTED_YET (1235), or under the generic
+/// error code 1105, as older releases send it.
 #[cfg(feature = "cli")]
 fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
     match code {
         1044 | 1227 => Some(false),
-        1105 if message.starts_with("VT12001") && message.contains("create database") => Some(true),
+        1105 | 1235 if reylo_engine::server_errors::vitess_code(message) == Some("VT12001") => Some(true),
         _ => None,
     }
 }
 
 #[cfg(feature = "cli")]
 pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
-    Error(e.to_string())
+    Error::new(e.to_string())
 }
 
 /// The statements of a SQLite script, each ended where SQLite's own reading ends it: at the first `;`
@@ -441,13 +442,13 @@ pub(crate) async fn pg_rows(client: &tokio_postgres::Client, sql: &str) -> Resul
 /// failure messages), without the server version it reports.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
-    reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error(failure.to_string()))
+    reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))
 }
 
 /// A connection to the MySQL database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_mysql(url: &str) -> Result<mysql_async::Conn, Error> {
-    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(|failure| Error(failure.to_string()))
+    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(|failure| Error::new(failure.to_string()))
 }
 
 impl Db {
@@ -1153,7 +1154,7 @@ pub(crate) fn find_pg_dump(major: i64) -> Result<std::path::PathBuf, NoPgDump> {
 /// pg_dump against `url`, with `args`, its password in its environment rather than on its command
 /// line, with the pg_dump [`find_pg_dump`] finds for the server's `major` version.
 pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, Error> {
-    let binary = find_pg_dump(major).map_err(|_| Error(format!("reading this schema needs pg_dump {major} or newer (the server is Postgres {major})")))?;
+    let binary = find_pg_dump(major).map_err(|_| Error::new(format!("reading this schema needs pg_dump {major} or newer (the server is Postgres {major})")))?;
     let (bare, password) = without_password(url);
     // An Aurora DSQL URL with no password signs in with a token, as the engine's own connection does.
     let password = match password {
@@ -1175,9 +1176,9 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
         // Its message, without the prefix it puts on every line.
         let said = said.trim().trim_start_matches("pg_dump: error: ").trim_start_matches("pg_dump: ");
         if said.starts_with("no matching schemas were found") {
-            return Err(Error("this database has no schema of the name --schema gives".into()));
+            return Err(Error::new("this database has no schema of the name --schema gives".into()));
         }
-        return Err(Error(format!("pg_dump couldn't read this schema: {said}")));
+        return Err(Error::new(format!("pg_dump couldn't read this schema: {said}")));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -1187,7 +1188,7 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
 #[cfg(feature = "cli")]
 fn dsql_token(url: &str) -> Result<Option<String>, Error> {
     let Some((host, region, user)) = reylo_engine::postgres::dsql_endpoint_of(url) else { return Ok(None) };
-    reylo_engine::dsql::token_now(&host, &region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error)
+    reylo_engine::dsql::token_now(&host, &region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error::new)
 }
 
 #[cfg(not(feature = "cli"))]
@@ -1228,7 +1229,7 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let (unread, plan) = read.await.map_err(|e| Error(format!("reading the platform's schemas {} for shadow databases: {e}", schemas.join(", "))))?;
+    let (unread, plan) = read.await.map_err(|e| Error::new(format!("reading the platform's schemas {} for shadow databases: {e}", schemas.join(", "))))?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;
@@ -1236,7 +1237,7 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
             Err(_) => format!("pg_dump {major} or newer, where it's installed, makes it"),
             Ok(_) => match platform_dump(url, major, schemas) {
                 Ok(dumped) => return Ok((dumped, None)),
-                Err(e) => e.0,
+                Err(e) => e.message,
             },
         };
         note = Some(format!("· {LEFT_OUT} {}, the platform's, which Reylo can't make, so a migration that uses it fails in them: {fix}", unread.join(", ")));
@@ -1656,7 +1657,7 @@ impl Server {
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
         if shadow_url.is_some() && target.is_dsql() {
-            return Err(Error("shadow_url names a server for this Aurora DSQL database's shadows, but a DSQL database's shadow is a cluster of its own, which Reylo makes in its region: unset shadow_url".into()));
+            return Err(Error::new("shadow_url names a server for this Aurora DSQL database's shadows, but a DSQL database's shadow is a cluster of its own, which Reylo makes in its region: unset shadow_url".into()));
         }
         if let Some(region) = target.is_dsql().then(|| reylo_engine::postgres::dsql_region_of(url)).flatten() {
             let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
@@ -1674,11 +1675,11 @@ impl Server {
                             admin = Some(client);
                             break;
                         }
-                        Err(e) => last = e.0,
+                        Err(e) => last = e.message,
                     }
                 }
                 let Some(admin) = admin else {
-                    return Err(Error(format!("cannot connect to the server's postgres or template1 database to create shadow databases: {last}")));
+                    return Err(Error::new(format!("cannot connect to the server's postgres or template1 database to create shadow databases: {last}")));
                 };
                 let version: i64 = target.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
                 // The locale provider is Postgres 15's, and the locale `datlocale` from 17 and
@@ -1894,7 +1895,7 @@ impl Server {
     /// it is held until it is dropped; a copy that fails releases it.
     pub(crate) async fn pg_shadow(&mut self, template: Option<&str>) -> Result<Shadow, Error> {
         let Server::Postgres { admin, url, create, locale, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, copy_schema_grants, platform_privileges, platform_schema_grants, publication, began_extensions, .. } = self else {
-            return Err(Error("not a Postgres server".into()));
+            return Err(Error::new("not a Postgres server".into()));
         };
         let name = random_name();
         admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 0))")).await.map_err(pg_error)?;
@@ -1906,7 +1907,7 @@ impl Server {
             if let Err(e) = made {
                 let refused = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_default();
                 if let (Some(why), true) = (locale.as_ref(), refused.contains("locale")) {
-                    return Err(Error(format!("{refused}. {why}")));
+                    return Err(Error::new(format!("{refused}. {why}")));
                 }
                 if e.code() != Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
                     return Err(pg_error(e));
@@ -2038,9 +2039,9 @@ impl Server {
                     // A shadow on Turso's engine is a file already: its log written into it, then copied.
                     Db::Host(session) if session.turso().is_some() => {
                         session.exec("pragma wal_checkpoint(truncate)").await?;
-                        std::fs::copy(&shadow.name, file).map_err(|e| Error(format!("can't copy {}: {e}", shadow.name)))?;
+                        std::fs::copy(&shadow.name, file).map_err(|e| Error::new(format!("can't copy {}: {e}", shadow.name)))?;
                     }
-                    _ => return Err(Error("a SQLite shadow that is not in this process".into())),
+                    _ => return Err(Error::new("a SQLite shadow that is not in this process".into())),
                 }
                 Ok(format!("sqlite:{}", file.display()))
             }
@@ -2561,11 +2562,11 @@ mod url_tests {
     #[test]
     fn a_refused_shadow_is_told_what_helps() {
         // A role that may create databases, refused by the server by name, keeps the server's words and is sent to shadow_url alone.
-        let e = cannot_create(Error("tsdb_admin: database reylo_shadow_1 is not an allowed database name. Contact your administrator".into()), true);
-        assert!(e.0.starts_with("tsdb_admin: database reylo_shadow_1 is not an allowed database name. Contact your administrator. "), "{}", e.0);
-        assert!(e.0.contains("shadow_url") && !e.0.contains("give the role the right"), "{}", e.0);
-        let e = cannot_create(Error("permission denied to create database".into()), false);
-        assert!(e.0.contains("give the role the right to create databases") && e.0.contains("shadow_url"), "{}", e.0);
+        let e = cannot_create(Error::new("tsdb_admin: database reylo_shadow_1 is not an allowed database name. Contact your administrator".into()), true);
+        assert!(e.message.starts_with("tsdb_admin: database reylo_shadow_1 is not an allowed database name. Contact your administrator. "), "{}", e.message);
+        assert!(e.message.contains("shadow_url") && !e.message.contains("give the role the right"), "{}", e.message);
+        let e = cannot_create(Error::new("permission denied to create database".into()), false);
+        assert!(e.message.contains("give the role the right to create databases") && e.message.contains("shadow_url"), "{}", e.message);
     }
 
     #[test]
@@ -2574,7 +2575,8 @@ mod url_tests {
         assert_eq!(mysql_create_refused(1044, "Access denied for user 'app'@'%' to database 'reylo_shadow_1'"), Some(false));
         assert_eq!(mysql_create_refused(1227, "Access denied; you need (at least one of) the CREATE privilege(s) for this operation"), Some(false));
         assert_eq!(mysql_create_refused(1105, "VT12001: unsupported: create database by failDBDDL"), Some(true));
-        assert_eq!(mysql_create_refused(1105, "VT12001: unsupported: something else"), None);
+        assert_eq!(mysql_create_refused(1235, "VT12001: unsupported: create database by failDBDDL"), Some(true));
+        assert_eq!(mysql_create_refused(1105, "VT14001: connection error"), None);
         assert_eq!(mysql_create_refused(1007, "Can't create database 'reylo_shadow_1'; database exists"), None);
     }
 

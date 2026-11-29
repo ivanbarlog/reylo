@@ -10,7 +10,7 @@ use crate::{Failure, Program};
 use mysql_async::prelude::Queryable;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 use crate::clients::mysql_async::{self as answers, Describe};
-use crate::{AnswerCache, ReplayError};
+use crate::{AnswerCache, HostErrorKind, ReplayError};
 use reylo_engine_core::api::Analysis;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -88,9 +88,11 @@ impl Connection {
         }
         match result {
             Ok(analysis) => Ok(analysis),
+            // Another session's lock: the database answers, and the next analysis asks again.
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
             // The connection went while the engine asked: the database cannot be reached.
-            Err(ReplayError::Host(e)) if e.0.starts_with("the prepare did not reach the server") || self.lost().await => {
-                Err(json!({ "status": "unreachable", "message": e.0.lines().next().unwrap_or_default() }))
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
+                Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
             }
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }

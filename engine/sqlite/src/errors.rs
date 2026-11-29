@@ -8,8 +8,7 @@
 use reylo_engine_core::types::StatementKind;
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
-use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::errors::{has_word, Errors};
+use reylo_engine_core::errors::Errors;
 use reylo_engine_core::host::Lazy;
 use serde_json::Value;
 
@@ -55,12 +54,11 @@ pub fn errors(analysis: &Analysis, host: &Host) -> Lazy<Option<Errors>> {
     if analysis.kind != Some(StatementKind::Select) && written.is_empty() {
         return Some(None);
     }
-    // An INSERT changes no key but as a REPLACE, which deletes, or through an upsert that updates.
-    // A REPLACE is the statement's own, or a key's the written table declares ON CONFLICT REPLACE,
-    // as SQLite parsed it.
+    // An INSERT changes no key but as a REPLACE, which deletes, or through an upsert that updates,
+    // as SQLite parsed it ([`crate::sqlite::may_cascade`]).
     let cascades = if written.is_empty() {
         "0"
-    } else if analysis.kind != Some(StatementKind::Insert) || has_word(&analysis.rewritten.sql, Dialect::Sqlite, &["update", "replace"]) || crate::sqlite::declares_replace(analysis, host)? {
+    } else if analysis.kind != Some(StatementKind::Insert) || crate::sqlite::may_cascade(analysis, host)? {
         "1"
     } else {
         "0"

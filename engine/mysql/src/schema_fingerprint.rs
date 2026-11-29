@@ -244,7 +244,7 @@ mod tests {
     /// migration check's shadow can't change an analysis without moving the fingerprint.
     #[test]
     fn the_engine_and_the_fingerprint_leave_out_the_same_shadows() {
-        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY), ("ERRORS_QUERY", crate::errors::ERRORS_QUERY)] {
+        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY)] {
             assert!(sql.contains(SHADOWS), "{name} reads Reylo Migrate's shadows");
         }
     }

@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod capabilities;
+pub mod does;
 pub mod errors;
 pub mod host;
 pub mod mysql;

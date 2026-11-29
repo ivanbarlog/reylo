@@ -331,7 +331,7 @@ where u.role = :role
 
 ## Nullable parameters
 
-To accept null, cast a parameter to `nullable(…)`. Leaving it out passes `null`:
+To accept null or make a parameter optional, cast it to `nullable(…)`. Leaving it out passes `null`:
 
 <InferenceCard>
 
@@ -343,7 +343,27 @@ where user_id = coalesce(:user_id::nullable(int), user_id)
 
 </InferenceCard>
 
-Like `:published_at`, a parameter written straight into a nullable column takes null and may be left out. Any other parameter takes no null, and `.run()` throws if one is null or missing. A JSON parameter there reads `null` as JSON's `null`. To pass SQL's `NULL` instead, cast it to `nullable(…)`.
+A parameter written directly into a nullable column without a cast is also nullable and optional:
+
+<InferenceCard>
+
+```sql file="create_user.sql" dialect="postgres,mysql,sqlite"
+insert into users (name, email) values (:name, :email)
+```
+
+```sql file="create_user.sql" dialect="clickhouse"
+INSERT INTO users (id, name, email)
+VALUES ({id:UInt32}, {name:String}, {email:Nullable(String)})
+```
+
+</InferenceCard>
+
+Both rules follow the same runtime and type-checking contract:
+
+- **Any type works inside `nullable(…)`.** Cast primitives (`:id::nullable(int)`), enums (`:role::nullable(user_role)`), arrays (`:tags::nullable(text[])`), or typed JSON (`:meta::nullable(jsonb('{…}'))`). On ClickHouse, declare `{name:Nullable(T)}`.
+- **Nullable parameters are optional in `.run()`.** TypeScript marks them optional (`user_id?: number | null`), and omitting the key or passing `undefined` binds `NULL`.
+- **Other parameters never accept `null`.** Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own, and any cast other than `nullable(…)` (such as `:email::text`) makes a column write required. Non-nullable parameters reject `null` and omission at compile time and throw in `.run()`.
+- **JSON `null` vs SQL `NULL`.** A non-nullable JSON parameter reads `null` as JSON's `null`. Cast it to `nullable(jsonb)` or `nullable(json)` to pass SQL `NULL` instead.
 
 ## Dynamic sorting
 

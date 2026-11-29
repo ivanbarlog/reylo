@@ -1,7 +1,7 @@
 //! The SQLite engine's catalog queries answered over a `rusqlite` connection to the database
 //! file. SQLite prepares inside the engine, so it never asks to describe.
 
-use crate::{AnswerCache, Analysis, Answerer, DbError, HostError, ReplayError};
+use crate::{AnswerCache, Analysis, Answerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::rusqlite::types::{Value as Sql, ValueRef};
 use ::rusqlite::Connection;
 use reylo_engine_core::database::Database;
@@ -55,11 +55,11 @@ impl Answerer<Describe> for Answers<'_> {
     type Error = HostError;
 
     fn describe(&mut self, sql: &str) -> Result<Result<Describe, DbError>, HostError> {
-        Err(HostError(format!("the SQLite engine asked to describe {sql}, which it prepares itself")))
+        Err(HostError::new(Kind::Host, format!("the SQLite engine asked to describe {sql}, which it prepares itself")))
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-        let mut stmt = self.0.prepare(sql).map_err(|e| HostError(format!("catalog query: {e}")))?;
+        let mut stmt = self.0.prepare(sql).map_err(|e| catalog(e))?;
         let width = stmt.column_count();
         let bound = params.iter().map(sql_value).collect::<Vec<_>>();
         let rows = stmt
@@ -76,11 +76,15 @@ impl Answerer<Describe> for Answers<'_> {
                     })
                     .collect::<Result<Vec<Value>, ::rusqlite::Error>>()
             })
-            .map_err(|e| HostError(format!("catalog query: {e}")))?
+            .map_err(|e| catalog(e))?
             .collect::<Result<Vec<Vec<Value>>, ::rusqlite::Error>>()
-            .map_err(|e| HostError(format!("catalog query: {e}")))?;
+            .map_err(|e| catalog(e))?;
         Ok(Ok(rows))
     }
+}
+
+fn catalog(e: ::rusqlite::Error) -> HostError {
+    HostError::new(Kind::Catalog, format!("catalog query: {e}"))
 }
 
 /// A catalog query's parameter as SQLite binds it.

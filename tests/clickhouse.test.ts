@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { defineQuery } from "../src/index.ts";
+import { clickhouseErrors, defineQuery } from "../src/index.ts";
 import { canonical, parseType, typeName } from "../src/clickhouse-types.ts";
 import { internals } from "../src/decode-clickhouse.ts";
 import { CLICKHOUSE, DRIVERS, INDEX, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
@@ -326,18 +326,18 @@ test("ClickHouse: an error is the server's, whether the statement fails at once 
   try {
     const atOnce = await byHand("SELECT nope FROM system.one").try(client, {});
     assert.equal(atOnce.error?.name, "QueryError");
-    assert.deepEqual([atOnce.error?.code, atOnce.error?.number], ["UNKNOWN_IDENTIFIER", 47]);
+    assert.deepEqual([atOnce.error?.number, clickhouseErrors[atOnce.error!.number]], [47, "UNKNOWN_IDENTIFIER"]);
     assert.match(atOnce.error!.message, /^Unknown expression identifier `nope`/);
     // The server has sent rows by the time the hundred-thousandth fails, and the error ends the result.
     // Its message is the server's text, byte for byte, whatever characters it holds.
     const late = await byHand("SELECT throwIf(number = 100000, 'boom – déjà vu €') AS x FROM numbers(200000) SETTINGS max_block_size = 1000").try(client, {});
-    assert.deepEqual([late.error?.code, late.error?.number], ["FUNCTION_THROW_IF_VALUE_IS_NON_ZERO", 395]);
+    assert.deepEqual([late.error?.number, clickhouseErrors[late.error!.number]], [395, "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"]);
     assert.match(late.error!.message, /^boom – déjà vu €/);
     // What `.run()` throws for it has the message, the number and the name the client's own error has for one that fails at once.
     await assert.rejects(byHand("SELECT throwIf(number = 100000, 'late') AS x FROM numbers(200000) SETTINGS max_block_size = 1000").run(client, {}), (e: Error & { code?: string; type?: string }) => /^late/.test(e.message) && !/Code: |\(version /.test(e.message) && e.code === "395" && e.type === "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO");
     // A parameter goes as a field of the request, and the server takes 128 KiB of one: its error names neither the parameter nor the limit.
     const long = await byHand("SELECT length({p:String}) AS n", ["p"]).try(client, { p: "x".repeat(140_000) });
-    assert.deepEqual([long.error?.code, long.error?.number], ["POCO_EXCEPTION", 1000]);
+    assert.deepEqual([long.error?.number, clickhouseErrors[long.error!.number]], [1000, "POCO_EXCEPTION"]);
     assert.match(long.error!.message, /Field value too long: the parameter "p" is 140000 bytes as ClickHouse's text, and the server takes 131072 of one unless its http_max_field_value_size is raised\./);
     // A format the statement names itself outranks the one Reylo asks for, on a server that takes one there: 26.8 and later.
     await assert.rejects(byHand("SELECT 1 AS x SETTINGS default_format = 'JSONEachRow'").run(client, {}), /^TypeError: The statement returned its result in the format JSONEachRow, and Reylo reads RowBinaryWithNamesAndTypes: take the format out|^Error: Setting default_format is neither a builtin setting|^Error: Unknown setting 'default_format'/);

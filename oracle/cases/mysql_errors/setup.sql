@@ -1,11 +1,14 @@
--- What `.try()`'s error type is narrowed to on MySQL: the keys, foreign keys, checks and
--- columns a statement writes through, and nothing where it may run a trigger or a stored function.
+-- What `.try()`'s error type is narrowed to on MySQL: the keys, foreign keys, checks and NOT NULL
+-- columns a statement writes through, never a value's column, and nothing where it may run a
+-- trigger or a function the engine does not list among MySQL's own.
 create table users (id int primary key, email varchar(20) not null unique, age int, constraint adult check (age >= 18));
 create table posts (id int primary key, user_id int not null, title varchar(20) not null, constraint posts_user foreign key (user_id) references users (id) on delete cascade);
 create table comments (id int primary key, post_id int, constraint comments_post foreign key (post_id) references posts (id) on delete restrict);
 create table audited (id int primary key);
 create trigger audited_audit before insert on audited for each row set new.id = new.id;
 create function tax(n int) returns int deterministic return n * 2;
+-- A name may start with a digit.
+create function 2fa_verify(n int) returns int deterministic return n;
 create view taxed as select id, tax(age) as taxed from users;
 create view user_emails as select id, email from users;
 create view email_echoes as with recursive r (x, k) as (select email, 1 from users union all select concat(x, x), k + 1 from r where k < 3) select x as echo from r;

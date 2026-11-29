@@ -834,14 +834,13 @@ With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }
 | Field | What it holds |
 | --- | --- |
 | `code` | The SQLSTATE, as `"23505"`: one of the 251 that Postgres defines, or one a function raises itself (`raise ... using errcode = 'U0001'`) |
-| `condition` | The code's name, as `"unique_violation"`, or `undefined` for a code Postgres doesn't define |
 | `severity` | `ERROR`, or `FATAL` when the session ended |
 | `message`, `detail`, `hint` | The server's texts |
 | `position` | Where in the statement the error is, as a character's place from 1 |
 | `where` | The functions the error was raised in |
 | `schema`, `table`, `column`, `dataType`, `constraint` | What the error is about: a unique violation's constraint and table, a not-null violation's column, a domain's type |
 
-Since a function may raise any code, TypeScript takes any string for `code`. Compare `condition` to have it catch a misspelled name.
+Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
 - An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, run the statement in a savepoint and roll back to it:

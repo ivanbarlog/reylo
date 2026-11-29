@@ -26,7 +26,7 @@
 // those oids are arrays, cached in a WeakMap keyed by the app's object. A row value the module knows
 // the fields of has the kind of its column whatever its oid: `record` is one oid for every shape of
 // row, and a built-in catalog table's row type is below 10000 too.
-import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
+import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
@@ -1230,12 +1230,13 @@ export const bunPostgresDriver: PostgresDriver = {
 };
 
 /** A Postgres column's text as its kind, with the non-finite numbers inside its JSON as numbers and an array held to its dimensions, as `.run()` gives them (`postgresRows`). */
-function postgresDecoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean): (v: string) => unknown {
+function postgresDecoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions): (v: string) => unknown {
   const decode = textDecoder(kind, delim);
   const numbers = inJson === undefined ? decode : (v: string) => inJson(decode(v));
   // A column a later one of its name replaces is never returned; an array of JSON has one dimension under allow_nested_arrays too.
   if (dropped || !(nestedArrays ? holdsJsonArray(kind) : holdsArray(kind))) return numbers;
-  return (v) => withinDimensions(numbers(v), kind, name, undefined, nestedArrays === true);
+  const hold = dimensions ?? missingDimensions();
+  return (v) => hold(numbers(v), kind, name, undefined, nestedArrays === true);
 }
 
 /** The statements that take a Postgres `money` parameter, anywhere in its value: the first such parameter's name, else null. */
@@ -1304,9 +1305,16 @@ function postgresRows(query: QueryModule<"postgres">, rows: unknown[]): unknown[
   // The last column of each name, whose value the row holds; under allow_nested_arrays an array of
   // JSON alone, whose value can't tell a level from a JSON array.
   const arrays = lastOfEach(query.columns ?? []).filter(([, kind]) => (query.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)));
-  for (const row of arrays.length ? (rows as Record<string, unknown>[]) : []) for (const [name, kind] of arrays) withinDimensions(row[name], kind, name, undefined, query.nestedArrays === true);
+  if (!arrays.length) return rows;
+  const hold = query.dimensions ?? missingDimensions(query.source);
+  for (const row of rows as Record<string, unknown>[]) for (const [name, kind] of arrays) hold(row[name], kind, name, undefined, query.nestedArrays === true);
   return rows;
 }
+
+/** The refusal of a module that holds an array column and doesn't pass `arrayDimensions` (src/values.ts, `withinDimensions`), which every build step passes where a column holds one. */
+const missingDimensions = (source?: string): never => {
+  throw stale(source, "arrayDimensions, which holds each array column to its dimensions");
+};
 
 /** Postgres's half of the run time (src/execute.ts, `Runtime`), which `definePostgresQuery` passes. */
 export const postgres: Runtime<"postgres"> = {

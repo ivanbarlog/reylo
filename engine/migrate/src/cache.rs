@@ -358,7 +358,7 @@ impl Cache {
             Dialect::Postgres => {
                 let name = Cache::pg_name(key);
                 let Shadow { db, name: shadow_name } = shadow;
-                let Server::Postgres { admin, url, settings, .. } = server else { return Err(Error("not a Postgres server".into())) };
+                let Server::Postgres { admin, url, settings, .. } = server else { return Err(Error::new("not a Postgres server".into())) };
                 if pg_rows(admin, &format!("select pg_try_advisory_lock(hashtextextended('{name}', 0)) as ok")).await?.first().is_some_and(|r| r.flag("ok")) {
                     pg_close(admin, db, &shadow_name).await;
                     let made = admin.batch_execute(&format!("create database \"{name}\" template \"{shadow_name}\"")).await;
@@ -472,7 +472,7 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
                   (select concat_ws(':', tup_inserted, tup_updated, tup_deleted, stats_reset) from pg_stat_database where datname = 'template1') as template",
             )
             .await?;
-            let r = rows.first().ok_or_else(|| Error("no answer".into()))?;
+            let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
             let mut out = ["version", "role", "settings", "roles", "members", "extensions", "template"].map(|k| r.text(k).to_string()).join("\n\x1f");
             out.push_str(&format!("\n\x1fcreate {create}\n\x1fsettings {}\n\x1fprivileges {copy_privileges} {}", settings.join("\n"), privileges.join("\n")));
             let copied: Vec<String> = extensions.iter().filter(|(e, _)| !leave.contains(&e.to_lowercase())).map(|(e, s)| format!("{e} {s}")).collect();
@@ -483,7 +483,7 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
         }
         Server::Mysql { admin, defaults, .. } => {
             use mysql_async::prelude::Queryable;
-            let map = |e: mysql_async::Error| Error(e.to_string());
+            let map = |e: mysql_async::Error| Error::new(e.to_string());
             let head: Option<(String, String, String)> = admin.query_first("select version(), @@server_uuid, current_user()").await.map_err(map)?;
             let globals: Vec<(String, String)> = admin.query("select variable_name, variable_value from performance_schema.global_variables order by variable_name").await.map_err(map)?;
             let users: Vec<(String, String)> = admin.query("select user, host from mysql.user order by user, host").await.map_err(map)?;
@@ -499,11 +499,11 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
         }
         // Each shadow is a new cluster, which no copy of another can start as, and whose catalog a
         // cached one may not stand for.
-        Server::Dsql { .. } => Err(Error("an Aurora DSQL shadow is never cached".into())),
+        Server::Dsql { .. } => Err(Error::new("an Aurora DSQL shadow is never cached".into())),
         Server::Sqlite { libsql: false, .. } => {
-            let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error(e.to_string()))?;
-            let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error(e.to_string()))?;
-            let options: Vec<String> = statement.query_map([], |r| r.get(0)).map_err(|e| Error(e.to_string()))?.filter_map(|r| r.ok()).collect();
+            let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error::new(e.to_string()))?;
+            let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error::new(e.to_string()))?;
+            let options: Vec<String> = statement.query_map([], |r| r.get(0)).map_err(|e| Error::new(e.to_string()))?.filter_map(|r| r.ok()).collect();
             Ok(format!("{}\n\x1f{}", rusqlite::version(), options.join("\n")))
         }
     }
@@ -594,12 +594,12 @@ pub(crate) fn sqlite_backup(from: &rusqlite::Connection, to: &rusqlite::Connecti
     unsafe {
         let backup = ffi::sqlite3_backup_init(to.handle(), c"main".as_ptr(), from.handle(), c"main".as_ptr());
         if backup.is_null() {
-            return Err(Error("the SQLite backup did not start".into()));
+            return Err(Error::new("the SQLite backup did not start".into()));
         }
         let step = ffi::sqlite3_backup_step(backup, -1);
         let finished = ffi::sqlite3_backup_finish(backup);
         if step != ffi::SQLITE_DONE || finished != ffi::SQLITE_OK {
-            return Err(Error(format!("the SQLite backup failed ({step}, {finished})")));
+            return Err(Error::new(format!("the SQLite backup failed ({step}, {finished})")));
         }
     }
     Ok(())

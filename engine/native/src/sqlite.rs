@@ -157,7 +157,7 @@ impl Program for Sqlite {
                         match Answers(&db).query(sql, &params) {
                             Ok(Ok(rows)) => json!({ "status": "rows", "rows": rows }),
                             Ok(Err(e)) => json!({ "status": "error", "message": e.message }),
-                            Err(e) => json!({ "status": "error", "message": e.0 }),
+                            Err(e) => json!({ "status": "error", "message": e.message }),
                         }
                     }
                 },

@@ -2022,6 +2022,7 @@ dependencies = [
  "cc",
  "reylo-engine-build",
  "reylo-engine-core",
+ "reylo-sql",
  "rusqlite",
  "serde",
  "serde_json",

@@ -312,7 +312,7 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
         let analysis = client.analyze(None, sql, &mut session.answers).await;
         // A lock timeout leaves the statement's other describes queued on the connection behind the same
         // lock: the next statement opens a new one rather than wait behind them.
-        if matches!(&analysis, Err(reylo_engine::ReplayError::Host(e)) if e.0.starts_with(reylo_engine::clients::tokio_postgres::LOCKED)) {
+        if matches!(&analysis, Err(reylo_engine::ReplayError::Host(e)) if e.kind == reylo_engine::HostErrorKind::Locked) {
             client.retire();
             session.conn = None;
             session.retired = true;

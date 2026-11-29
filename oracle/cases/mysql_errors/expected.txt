@@ -14,7 +14,10 @@ insert_json_table_nested.sql: none () -> {  }
 insert_json_table_nested_comment.sql: none () -> {  }
 insert_json_table_view.sql: none () -> {  }
 insert_post.sql: none (id: int, user_id: int, title: varchar(≤20)) -> {  }
+insert_slug.sql: none (id: int, user_id: int, title: varchar) -> {  }
 insert_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }
+replace_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }
+select_2fa.sql: one (n: int32) -> { ok: int | bigint | double | decimal? }
 select_group_concat_view.sql: one () -> { ids: text? }
 select_recursive.sql: many () -> { x: varchar? }
 select_recursive_view.sql: many () -> { echo: varchar? }

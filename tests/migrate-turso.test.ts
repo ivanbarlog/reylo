@@ -20,10 +20,10 @@ function reylo(root: string, args: string[]) {
   return { status: r.status, out: r.stdout + r.stderr };
 }
 
-function project(prefix: string, turso = true) {
+function project(prefix: string, turso = true, javascript = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   mkdirSync(join(root, "tmp"));
-  writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
+  if (javascript) writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.db\n");
   if (turso) {
     mkdirSync(join(root, "node_modules", "@tursodatabase"), { recursive: true });
@@ -140,8 +140,41 @@ test("reylo migrate refuses an index method no engine has, and says what it need
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /is reached through the project's @tursodatabase\/database, since only Turso's engine reads and writes an index `using fts`, and the project has none \(Cannot find module '@tursodatabase\/database'\): install @tursodatabase\/database in the project/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine through the project's @tursodatabase\/database, and the project has none \(Cannot find module '@tursodatabase\/database'\): install @tursodatabase\/database in the project/);
   const after = new DatabaseSync(join(root, "dev.db"));
   assert.deepEqual(after.prepare("select name from sqlite_schema where sql like '%using fts%'").all(), []);
   after.close();
+});
+
+test("reylo migrate says what reaches Turso's engine, and advises no install, in a project of another language", async () => {
+  const root = project("reylo-migrate-turso-other-", false, false);
+  const plain = new DatabaseSync(join(root, "dev.db"));
+  plain.exec("create table docs (id integer primary key, body text)");
+  plain.close();
+  ok(reylo(root, ["migrate", "init"]));
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
+  const dev = reylo(root, ["migrate", "new", "search"]);
+  assert.notEqual(dev.status, 0);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, which Node resolves from the project\. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine/);
+  assert.doesNotMatch(dev.out, /install/);
+
+  // A file Turso's engine made says what in it needs the engine.
+  rmSync(join(root, "dev.db"));
+  const made = await connect(join(root, "dev.db"));
+  await made.exec("pragma journal_mode = 'mvcc'");
+  await made.exec("create table docs (id integer primary key, body text)");
+  await made.close();
+  const status = reylo(root, ["migrate", "status"]);
+  assert.notEqual(status.status, 0);
+  assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate reaches that engine only through the JavaScript package/);
+
+});
+
+test("reylo migrate reaches Turso's engine through an installed package where the project has no package.json", async () => {
+  const root = project("reylo-migrate-turso-bare-", true, false);
+  const made = await connect(join(root, "dev.db"), { experimental: ["index_method"] });
+  await made.exec("create table docs (id integer primary key, body text); create index docs_fts on docs using fts (body)");
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  ok(reylo(root, ["migrate", "status"]));
 });

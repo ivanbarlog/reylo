@@ -246,7 +246,7 @@ fn settings(args: &Args) -> Result<Options, String> {
     if url.is_empty() {
         return Err("no database: set direct_url in .reylo.yaml, or DATABASE_URL".into());
     }
-    reylo_migrate::Dialect::of_url(&url).map_err(|e| e.0)?;
+    reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
     let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
@@ -488,10 +488,10 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             }),
             "db reset" => reylo_migrate::db_reset(&opts, in_ci, &mut log).await,
             "db wipe" => reylo_migrate::db_wipe(&opts, in_ci, &mut log).await,
-            other => Err(reylo_migrate::Error(format!("unknown command {other}"))),
+            other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
     });
-    result.map_err(|e| e.0)
+    result.map_err(|e| e.message)
 }
 
 /// Whether `CI` says this is CI: set, to anything but empty, `false` or `0`, which say it isn't.
@@ -585,7 +585,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     let mut log = print;
-    runtime().block_on(reylo_migrate::run_sql(&opts, &items, &mut log)).map_err(|e| e.0)
+    runtime().block_on(reylo_migrate::run_sql(&opts, &items, &mut log)).map_err(|e| e.message)
 }
 
 fn engine_command(args: &[String]) -> i32 {

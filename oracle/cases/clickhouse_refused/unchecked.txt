@@ -37,6 +37,7 @@ insert_dynamic_inferred.sql: the engine refuses it
 insert_dynamic_inferred_quoted.sql: the engine refuses it
 insert_enum_number.sql: the engine refuses it
 insert_finer_nanos.sql: the engine refuses it
+insert_folded_constant.sql: the engine refuses it
 insert_format.sql: the engine refuses it
 insert_function.sql: the engine refuses it
 insert_function_computed.sql: the engine refuses it
@@ -56,6 +57,8 @@ insert_parenthesized.sql: the engine refuses it
 insert_quotient.sql: the engine refuses it
 insert_select_wide.sql: the engine refuses it
 insert_settings_first.sql: the engine refuses it
+insert_settings_hidden.sql: the engine refuses it
+insert_settings_hidden_beside_copies.sql: the engine refuses it
 insert_star_list.sql: the engine refuses it
 insert_star_replace.sql: the engine refuses it
 insert_subquery_name.sql: the engine refuses it
@@ -83,6 +86,7 @@ parse_text.sql: the engine refuses it
 question_mark.sql: the engine refuses it
 same_names.sql: the engine refuses it
 settings_format.sql: the engine refuses it
+settings_hidden.sql: the engine refuses it
 settings_types.sql: the engine refuses it
 several.sql: the engine refuses it
 show.sql: the engine refuses it

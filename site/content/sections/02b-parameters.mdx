@@ -1,0 +1,58 @@
+---
+title: "Parameters"
+---
+
+## Parameters
+
+Reylo infers parameter types from your SQL and checks every value passed to `.run()`.
+
+### Named parameters [#named-parameters]
+
+Write parameters as `:name` and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a cast such as `:q::text` ([Inference](/docs/inference#casts)).
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import searchUsers from "./inferred_search_users.sql";
+
+const users = await searchUsers.run(db, { q: "ada" });
+```
+
+```sql tab="inferred_search_users.sql" dialect="postgres,mysql,sqlite"
+select id, name
+from users
+where name like concat('%', :q::text, '%')
+```
+
+### Nullable and optional parameters [#nullable-parameters]
+
+Parameters are required and non-null by default. To accept `null` or make a parameter optional, cast it to `nullable(…)` in your SQL:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import postsByUser from "./inferred_posts_by_user.sql";
+
+// user_id is inferred as optional: { user_id?: number | null }
+await postsByUser.run(db, { user_id: 1 });
+await postsByUser.run(db, { user_id: null });
+await postsByUser.run(db, {}); // omitting a nullable parameter passes NULL
+```
+
+```sql tab="inferred_posts_by_user.sql" dialect="postgres,mysql,sqlite"
+select id, title
+from posts
+where user_id = coalesce(:user_id::nullable(int), user_id)
+```
+
+A parameter written directly into a nullable column without a cast is also nullable and optional:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import createUser from "./create_user.sql";
+
+// email is nullable in the schema, so it can be omitted or set to null
+await createUser.run(db, { name: "Ada" });
+await createUser.run(db, { name: "Grace", email: null });
+```
+
+```sql tab="create_user.sql" dialect="postgres,mysql,sqlite"
+insert into users (name, email) values (:name, :email)
+```
+
+Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`. See [Nullable parameters](/docs/inference#nullable-parameters) for casts, JSON `null`, and ClickHouse.

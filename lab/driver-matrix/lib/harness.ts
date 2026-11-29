@@ -220,10 +220,10 @@ function expectDriverError(e: unknown, dialect: Dialect, which: "syntax" | "dup"
 function queryErrorFields(job: Job, which: "syntax" | "dup"): Record<string, unknown> {
   if (job.dialect === "postgres") {
     return which === "dup"
-      ? { code: "23505", condition: "unique_violation", schema: "driver_matrix", table: "uniq", constraint: "uniq_pkey", detail: "Key (k)=(taken) already exists." }
-      : { code: "42601", condition: "syntax_error", position: 1 };
+      ? { code: "23505", schema: "driver_matrix", table: "uniq", constraint: "uniq_pkey", detail: "Key (k)=(taken) already exists." }
+      : { code: "42601", position: 1 };
   }
-  if (job.dialect === "mysql") return which === "dup" ? { code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000", key: "uniq.PRIMARY" } : { code: "ER_PARSE_ERROR", errno: 1064, sqlState: "42000" };
+  if (job.dialect === "mysql") return which === "dup" ? { errno: 1062, sqlState: "23000", key: "uniq.PRIMARY" } : { errno: 1064, sqlState: "42000" };
   // sqlite3 and the sqlite package give only the primary code, and Turso's engine none, or the
   // primary one's number before 0.8.
   const turso = /tursodatabase/.test(job.pkg);

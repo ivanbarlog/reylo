@@ -711,12 +711,14 @@ impl<'a> From<'a> {
     }
 }
 
+/// MySQL's built-in functions whose every call may give another value ([`calls_nondeterministic`]).
+pub(crate) const VARYING: &[&str] = &["rand", "uuid", "uuid_short", "sysdate", "random_bytes", "last_insert_id", "row_count", "found_rows"];
+
 /// Whether a statement's text calls a built-in whose every call may give another value: `RAND()`,
 /// `UUID()`, `UUID_SHORT()`, `SYSDATE()`, `RANDOM_BYTES()`, and the counts of the statement's own
 /// writes, `LAST_INSERT_ID()`, `ROW_COUNT()` and `FOUND_ROWS()`. `NOW()` reads the statement's
 /// start, once.
 fn calls_nondeterministic(text: &str) -> bool {
-    const VARYING: &[&str] = &["rand", "uuid", "uuid_short", "sysdate", "random_bytes", "last_insert_id", "row_count", "found_rows"];
     let lower = text.to_ascii_lowercase();
     VARYING.iter().any(|name| {
         lower.match_indices(name).any(|(at, _)| {
@@ -747,7 +749,7 @@ fn query_varies(q: &Query, ctes: &[Cte], keys: &Keys, depth: usize) -> bool {
 /// one value, by name: its help tables' functions but its aggregates, window functions and those
 /// [`calls_nondeterministic`] names, and the locking ones. A newer release's are unknown, and
 /// [`calls_unvouched`] takes them to vary.
-const BUILTINS: &[&str] = &[
+pub(crate) const BUILTINS: &[&str] = &[
     "abs", "acos", "adddate", "addtime", "aes_decrypt", "aes_encrypt", "any_value", "ascii", "asin", "atan", "atan2", "bin", "bin_to_uuid", "bit_count",
     "bit_length", "cast", "ceil", "ceiling", "char", "char_length", "character_length", "charset", "coalesce", "coercibility", "collation", "compress",
     "concat", "concat_ws", "conv", "convert", "convert_tz", "cos", "cot", "crc32", "curdate", "current_date", "current_role", "current_time",

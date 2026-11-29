@@ -411,3 +411,63 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
     run(&admin, &format!("DROP DATABASE IF EXISTS {name}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `reylo run` of `sql` in `dir`, its output.
+fn run_in(dir: &Path, sql: &str) -> String {
+    let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", sql]).current_dir(dir).env_remove("DATABASE_URL").output().unwrap();
+    assert!(ran.status.success(), "{sql}: {}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr))
+}
+
+/// A statement whose describe waits on another session's lock until the editor's `lock_timeout`
+/// gets no error over it: the server's log says why, and the statement is analyzed once the lock is
+/// gone. On the server `REYLO_TEST_PG` names, skipped without one.
+#[test]
+fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
+    let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+    let dir = std::env::temp_dir().join(format!("reylo-lsp-locked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("reylo")).unwrap();
+    std::fs::write(dir.join("package.json"), "{}").unwrap();
+    std::fs::write(dir.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    let project = Project(dir);
+    let table = format!("lsp_locked_{}", std::process::id());
+    run_in(&project.0, &format!("drop table if exists {table}; create table {table} (id int primary key, name text not null)"));
+    // Another session holds the table's lock for longer than the editor waits for one.
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {table} in access exclusive mode; select pg_sleep(60)")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let held = format!("select 'held-' || count(*) as h from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !run_in(&project.0, &held).contains("held-1") {
+        assert!(Instant::now() < until, "the lock was never taken");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    let text = format!("select id, name from {table}\n");
+    client.open(&uri, &text);
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let message = client.receive(until).expect("no log of the lock");
+        if message["method"] == "window/logMessage" && message["params"]["message"].as_str().unwrap().contains("locked by another session") {
+            break;
+        }
+    }
+    assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
+
+    // The holding session ends, which a client stopped mid-`pg_sleep` would not end until it woke.
+    run_in(&project.0, &format!("select pg_terminate_backend(pid) from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'"));
+    let _ = holder.wait();
+    let until = Instant::now() + Duration::from_secs(40);
+    loop {
+        let hover = client.at("textDocument/hover", &uri, &text, "name", false);
+        if hover["contents"]["value"].as_str().unwrap_or("").contains("In this result") {
+            break;
+        }
+        assert!(Instant::now() < until, "never analyzed once the lock was gone: {hover}");
+        let _ = client.receive(Instant::now() + Duration::from_millis(200));
+    }
+    assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
+    client.finish();
+    run_in(&project.0, &format!("drop table {table}"));
+}
