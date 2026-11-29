@@ -9477,8 +9477,10 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
             let id = format!("{word} {rel}");
             let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
-            if differs && !views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
-                out.push(format!("alter {word} {rel} rename column {old} to {new}"));
+            // Once, where columns of one name in two tables are renamed alike.
+            let statement = format!("alter {word} {rel} rename column {old} to {new}");
+            if differs && !views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) && !out.contains(&statement) {
+                out.push(statement);
             }
         }
     }

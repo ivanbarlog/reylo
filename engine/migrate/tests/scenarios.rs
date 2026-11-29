@@ -4413,6 +4413,7 @@ on!(
     a_table_renamed_keeps_the_counter_its_column_draws_from,
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
+    a_view_column_two_renames_name_alike_is_renamed_once,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -5942,6 +5943,23 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select conname from pg_constraint where conrelid = 'users'::regclass and contype = 'n'").await.iter().filter(|r| r.text("conname") == "address_required").count(), 1);
         assert_eq!(p.rows("select address from users").await[0].text("address"), "a");
+    }
+
+    /// Columns of one name in two tables, both renamed alike, under a view of one of them: the view's
+    /// column is renamed with them, once, rather than the view made again.
+    pub async fn a_view_column_two_renames_name_alike_is_renamed_once(mut p: P) {
+        p.file("20261027100000_t.sql", "create table a (id integer primary key, score integer); create table b (id integer primary key, score integer); create view v as select score from a;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into a values (1, 5); insert into b values (1, 7)").await;
+        p.output();
+        p.schema("create table a (id integer primary key, rating integer); create table b (id integer primary key, rating integer); create view v as select rating from a;");
+        let choices = reylo_migrate::Choices { rename: vec![("a.score".into(), "rating".into()), ("b.score".into(), "rating".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "ratings", &choices, log).await).await, 0, "{}", p.peek());
+        let sql = written(&p, "ratings").join("\n");
+        assert_eq!(sql.matches("rename column score to rating").count(), 3, "{sql}");
+        assert!(!sql.contains("drop view"), "{sql}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select rating from v").await[0].text("rating"), "5");
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no
