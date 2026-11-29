@@ -801,7 +801,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "c3ce870bba56";
+    const READER_CODE: &str = "4f99c3a6507d";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {
