@@ -5526,14 +5526,18 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
 mod adversarial {
     use super::*;
 
-    /// A database with a `sys.jobs` table of its own, the name of Aurora DSQL's view of its jobs, is
-    /// migrated as any Postgres database is, which DSQL is known by its endpoint and not its catalog:
-    /// under the lock, a migration in one transaction, so one that fails leaves nothing.
+    /// A database whose application made a `sys` schema with a `jobs` table and a `wait_for_job`
+    /// procedure, as Aurora DSQL's catalog has, is migrated as any Postgres database is, since DSQL is
+    /// known by its endpoint and not its catalog: under the lock, a migration in one transaction, so
+    /// one that fails leaves nothing.
     pub async fn a_database_with_its_own_sys_jobs_migrates_as_postgres(mut p: P) {
-        let jobs = "create schema sys; create table sys.jobs (job_id text primary key, status text);";
+        let jobs = "create schema sys; create table sys.jobs (job_id text primary key, status text); create procedure sys.wait_for_job(job text) language sql as $$ select 1 $$;";
         p.schema(&format!("{jobs} create table a (id integer);"));
         p.file("20261027100000_a.sql", &format!("{jobs} create table a (id integer);"));
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let db = Db::open(&p.opts()).await.unwrap();
+        assert!(!db.is_dsql());
+        db.close().await;
         p.exec("insert into a values (null)").await;
         p.file("20261027110000_b.sql", "create table b (id integer); alter table a alter column id set not null;");
         p.schema(&format!("{jobs} create table a (id integer not null); create table b (id integer);"));
