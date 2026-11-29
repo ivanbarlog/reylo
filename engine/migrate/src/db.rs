@@ -1105,7 +1105,7 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     }
     // DSQL's one built-in role, which a URL with no user signs in as.
     if names_dsql(url) && !bare.split_once("://").is_some_and(|(_, rest)| host_start(rest) > 0) {
-        command.env("PGUSER", reylo_engine::dsql::ADMIN);
+        command.env("PGUSER", "admin");
     }
     let out = command.output()?;
     if !out.status.success() {
@@ -1132,6 +1132,11 @@ fn dsql_token(url: &str) -> Result<Option<String>, Error> {
     let user = if at == 0 { String::new() } else { crate::percent_decode(rest[..at - 1].split(':').next().unwrap_or("")) };
     let user = if user.is_empty() { reylo_engine::dsql::ADMIN.to_string() } else { user };
     reylo_engine::dsql::token_now(host, region, &user, &|key| std::env::var(key).ok()).map(Some).map_err(Error)
+}
+
+#[cfg(not(feature = "cli"))]
+fn dsql_token(_url: &str) -> Result<Option<String>, Error> {
+    Ok(None)
 }
 
 /// The URL without its password, and the password, decoded.
