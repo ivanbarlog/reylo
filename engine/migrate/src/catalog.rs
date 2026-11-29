@@ -13,6 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const HISTORY_TABLE: &str = "__reylo_migrations";
 
+/// The table, beside the history, that holds a run's lease on an Aurora DSQL database, which has no
+/// advisory lock (`crate::dsql::acquire`). Left out as the history is.
+pub const LOCK_TABLE: &str = "__reylo_migrate_lock";
+
 /// The history tables other migration tools keep, each left out as Reylo's own is: no catalog, diff,
 /// dump or wipe reads them. A project that moves to Reylo Migrate starts from its own schema, and a
 /// database that still holds its old tool's table, which that tool may go on reading until the move
@@ -62,7 +66,7 @@ pub const OTHER_HISTORY_TABLES: &[&str] = &[
 
 /// Every history table's name in lowercase as a SQL list: Reylo's own and other tools'.
 fn history_names() -> String {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
+    [HISTORY_TABLE, LOCK_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
 }
 
 /// A condition on a column of table names that holds for every name but a history table's,
@@ -74,7 +78,7 @@ pub(crate) fn not_history(column: &str) -> String {
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
 pub(crate) fn is_history(name: &str) -> bool {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
+    [HISTORY_TABLE, LOCK_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
 }
 
 /// Whether the `pg_class` row `c` is no history table and comes with none: a history table's

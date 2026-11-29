@@ -100,7 +100,7 @@ Reylo Migrate reads DSQL off the server, and works within its rules:
 - An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
 - A new table's foreign keys go in its `create table`. One added to a table that exists is `not valid`: DSQL validates none, but each holds for every row written after it.
 - A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
-- Two deploys at once are told apart by the history table, as DSQL has no advisory locks.
+- DSQL has no advisory locks, so a run holds a lease instead, a row in `__reylo_migrate_lock` beside the history table. A second deploy waits for it. A run that was stopped holds the lease for at most 10 minutes.
 
 Write an index this way in `schema.sql` too:
 

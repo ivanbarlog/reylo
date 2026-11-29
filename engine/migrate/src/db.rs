@@ -469,14 +469,16 @@ impl Db {
         false
     }
 
-    /// Whether the database is Amazon Aurora DSQL's: a Postgres 16 whose catalog carries the `sys.jobs` view
-    /// of its asynchronous jobs, which no other server has. It is read off the server, not the URL's host,
-    /// so that a proxy or a custom domain in front of a cluster is known for what it reaches.
+    /// Whether the database is Amazon Aurora DSQL's: a Postgres 16 whose built-in catalog has the schema
+    /// `sys`, with its `wait_for_job` procedure. Built in is an oid below 16384 (`FirstNormalObjectId`),
+    /// which nothing made on a server takes, so that a `sys` schema an application made on Postgres is
+    /// none. It is read off the server, not the URL's host, so that a proxy or a custom domain in front
+    /// of a cluster is known for what it reaches.
     pub async fn is_dsql(&mut self) -> bool {
         if self.dialect() != Dialect::Postgres {
             return false;
         }
-        match self.rows("select pg_catalog.to_regclass('sys.jobs') is not null as dsql").await {
+        match self.rows(DSQL_MARKER).await {
             Ok(rows) => rows.first().is_some_and(|row| row.text("dsql") == "t"),
             Err(_) => false,
         }
@@ -556,9 +558,10 @@ impl Db {
     /// Runs a script of statements: on MySQL one at a time, since a server that takes several in
     /// one query reads them as one batch; elsewhere as written.
     pub async fn script(&mut self, sql: &str) -> Result<(), Error> {
-        // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is.
+        // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is,
+        // and builds an index `async`, which is waited for: a script of one statement runs so too.
         #[cfg(feature = "cli")]
-        if matches!(self, Db::Postgres(_)) && crate::sql::split_statements(sql, Dialect::Postgres).len() > 1 && self.is_dsql().await {
+        if matches!(self, Db::Postgres(_)) && self.is_dsql().await {
             return crate::dsql::run_statements(self, sql).await.map_err(|ran| match ran {
                 Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
             });
@@ -784,6 +787,18 @@ impl Db {
     }
 
     /// Runs one statement with text parameters, `$1` on Postgres and `?` elsewhere.
+    /// Runs one statement with text parameters on Postgres, and gives how many rows it changed.
+    #[cfg(feature = "cli")]
+    pub(crate) async fn changed_with(&mut self, sql: &str, params: &[&str]) -> Result<u64, Error> {
+        match self {
+            Db::Postgres(client) => {
+                let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+                client.execute(sql, &params).await.map_err(pg_error)
+            }
+            _ => Err(Error("a count of changed rows is read on Postgres alone".into())),
+        }
+    }
+
     pub async fn exec_with(&mut self, sql: &str, params: &[&str]) -> Result<(), Error> {
         match self {
             Db::Host(session) => session.exec_with(sql, params).await,
@@ -806,7 +821,13 @@ impl Db {
         }
     }
 
-    pub async fn close(self) {
+    #[cfg_attr(not(feature = "cli"), allow(unused_mut))]
+    pub async fn close(mut self) {
+        // The lease a run took on an Aurora DSQL database ([`crate::dsql::acquire`]) is freed.
+        #[cfg(feature = "cli")]
+        if matches!(self, Db::Postgres(_)) {
+            crate::dsql::release(&mut self).await;
+        }
         #[cfg(feature = "cli")]
         match self {
             Db::Mysql(conn) => {
@@ -825,6 +846,10 @@ impl Db {
         }
     }
 }
+
+/// Whether a Postgres server is Aurora DSQL's ([`Db::is_dsql`]), as the column `dsql`.
+pub(crate) const DSQL_MARKER: &str = "select exists (select 1 from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+   where n.nspname = 'sys' and n.oid < 16384 and p.proname = 'wait_for_job' and p.oid < 16384) as dsql";
 
 pub const SHADOW_PREFIX: &str = "reylo_shadow_";
 

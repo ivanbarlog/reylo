@@ -153,6 +153,8 @@ tokio::task_local! {
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
     if db.is_dsql().await {
+        #[cfg(feature = "cli")]
+        crate::dsql::release(db).await;
         return Ok(());
     }
     match db.dialect() {
@@ -615,10 +617,10 @@ async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Err
 /// held apart by the server's own write lock and the history, whose row each migration writes in
 /// its own transaction: one of the two fails, changing nothing.
 async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Error> {
-    // Aurora DSQL has no advisory locks: two runs at once are held apart by the history, as a
-    // libSQL server's are, since each migration's row is written once and the second writer's
-    // commit conflicts.
+    // Aurora DSQL has no advisory locks: a run holds a lease on the database instead, a row it
+    // renews as it goes, which the run frees as it closes the database.
     if db.is_dsql().await {
+        dsql_lease(db).await?;
         return Ok(None);
     }
     match db.dialect() {
@@ -686,6 +688,30 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             Ok(Some(held?))
         }
     }
+}
+
+/// Takes the run's lease on an Aurora DSQL database, in a table beside the history.
+#[cfg(feature = "cli")]
+async fn dsql_lease(db: &mut Db) -> Result<(), Error> {
+    let history = history_table(db).await?;
+    let table = match history.rsplit_once('.') {
+        Some((schema, _)) => format!("{schema}.{}", crate::catalog::LOCK_TABLE),
+        None => crate::catalog::LOCK_TABLE.to_string(),
+    };
+    crate::dsql::acquire(db, &table).await
+}
+
+#[cfg(not(feature = "cli"))]
+async fn dsql_lease(db: &mut Db) -> Result<(), Error> {
+    let _ = db;
+    Ok(())
+}
+
+/// A condition a write of the history's holds to on Aurora DSQL, that the run still holds its lease
+/// ([`crate::dsql::while_held`]); "true" elsewhere.
+#[cfg(feature = "cli")]
+async fn while_held(db: &mut Db) -> Result<String, Error> {
+    Ok(crate::dsql::while_held(db).await?.unwrap_or_else(|| "true".to_string()))
 }
 
 /// What names a user's own directory of run locks in a temporary directory every user shares, as
@@ -1069,13 +1095,22 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
 async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
     let d = db.dialect();
     if record.is_some() {
-        insert_row(db, m, false, None).await?;
+        // The row marks it started only while this run holds the database's lease: a run that lost
+        // it runs nothing.
+        crate::dsql::renew(db).await?;
+        let history = history_table(db).await?;
+        let held = while_held(db).await?;
+        let sql = format!("insert into {history} (name, {}, applied_at, fingerprint) select {}, {}, null, null where {held}", sql_col(d), db.param(1), db.param(2));
+        if db.changed_with(&sql, &[&m.name, &m.sql]).await? == 0 {
+            return Err(Ran::Failed(crate::dsql::lost(&history)));
+        }
     }
     if let Err(e) = crate::dsql::run_statements(db, &m.sql).await {
         // Nothing of it is in place, so its row goes too, and the file can run again as written.
         if record.is_some() && !matches!(e, Ran::Partly(_)) {
             if let Ok(history) = history_table(db).await {
-                let _ = db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await;
+                let held = while_held(db).await.unwrap_or_else(|_| "false".to_string());
+                let _ = db.exec_with(&format!("delete from {history} where name = {} and applied_at is null and {held}", db.param(1)), &[&m.name]).await;
             }
         }
         return Err(e);
@@ -1083,7 +1118,11 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
     if let Some(stamp) = record {
         let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
         let history = history_table(db).await.map_err(Ran::Partly)?;
-        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {}", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, &m.name]).await.map_err(Ran::Partly)?;
+        let held = while_held(db).await.map_err(Ran::Partly)?;
+        let sql = format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null and {held}", now_sql(d, &history), db.param(1), db.param(2));
+        if db.changed_with(&sql, &[&mark, &m.name]).await.map_err(Ran::Partly)? == 0 {
+            return Err(Ran::Partly(crate::dsql::lost(&history)));
+        }
     }
     Ok(())
 }
@@ -4128,7 +4167,17 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
     // Rows marked started belong to pending migrations: they are written again below.
     let history_name = history_table(db).await?;
-    db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
+    if db.is_dsql().await {
+        // On Aurora DSQL only while this run holds its lease, which it renews first.
+        #[cfg(feature = "cli")]
+        {
+            crate::dsql::renew(db).await?;
+            let held = while_held(db).await?;
+            db.exec(&format!("delete from {history_name} where applied_at is null and {held}")).await?;
+        }
+    } else {
+        db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
+    }
     let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
     let mut code = 0;
@@ -7744,10 +7793,12 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         Err(Unreached::Refused(problems)) => return Ok(refuse(&problems, log)),
         Err(Unreached::Differs(now, expect)) => {
             let problem = Problem::new("reset-incomplete", "Reylo can't drop everything on this database").lines(describe_diff("this database", &now, "an empty database", &expect));
-            if d != Dialect::Mysql {
+            let dsql = db.is_dsql().await;
+            if d != Dialect::Mysql && !dsql {
                 return Ok(refuse(&[problem], log));
             }
-            print_problems(&[problem.note("MySQL commits each statement, so it is part of the way there, and its history is empty.").fix("Run every migration again", &["reylo migrate dev"])], log);
+            let note = if dsql { "Aurora DSQL commits each statement, so it may be part of the way there." } else { "MySQL commits each statement, so it is part of the way there, and its history is empty." };
+            print_problems(&[problem.note(note).fix("Run every migration again", &["reylo migrate dev"])], log);
             return Ok(1);
         }
         Ok((_, plan)) => {
@@ -9219,8 +9270,9 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         Ok(Ok((plan, assumed, dropped)))
     }
     .await;
-    // MySQL commits each rename on its own, so a refusal renames the tables back.
-    if d == Dialect::Mysql && !renamed_tables.is_empty() && !matches!(settled, Ok(Ok(_))) {
+    // MySQL and Aurora DSQL commit each rename on its own, so a refusal renames the tables back.
+    let dsql = d == Dialect::Postgres && db.is_dsql().await;
+    if (d == Dialect::Mysql || dsql) && !renamed_tables.is_empty() && !matches!(settled, Ok(Ok(_))) {
         let back: Vec<(String, String, bool)> = renamed_tables.iter().rev().map(|(old, new, _)| (new.clone(), old.clone(), true)).collect();
         for statement in table_rename_statements(d, &target.schema, &before, &back) {
             db.script(&format!("{statement};")).await?;
@@ -9248,7 +9300,6 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         other => other.map(|r| r.map(|(plan, assumed, _)| (plan, assumed))),
     };
     // On Aurora DSQL, each statement as DSQL runs it, and no validation it can't run.
-    let dsql = d == Dialect::Postgres && db.is_dsql().await;
     let settled = settled.map(|r| {
         r.map(|(mut plan, assumed)| {
             if dsql {
@@ -12230,10 +12281,10 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
                 let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
-                if d != Dialect::Mysql {
+                if d != Dialect::Mysql && !dsql {
                     return Ok(refuse(&[problem], log));
                 }
-                print_problems(&[problem.note("MySQL commits each statement, so part of the push may be in place.")], log);
+                print_problems(&[problem.note(if dsql { "Aurora DSQL commits each statement, so part of the push may be in place." } else { "MySQL commits each statement, so part of the push may be in place." })], log);
                 return Ok(1);
             }
             Ok(Ok(done)) => done,

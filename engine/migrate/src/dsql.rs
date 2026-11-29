@@ -16,11 +16,16 @@ const RETRIES: u32 = 5;
 /// Runs a migration's statements one at a time, each in a transaction of its own, as DSQL takes a
 /// DDL statement: a statement that lost a race to another transaction is run again, and an index
 /// built `async` is waited for, so that what follows it, the history's row among it, sees it built.
+/// The run's lease ([`acquire`]) is renewed before each statement, and a run that lost it stops.
 /// A failure after the first statement may leave the statements before it in place.
 pub(crate) async fn run_statements(db: &mut Db, sql: &str) -> Result<(), Ran> {
     let statements = split_statements(sql, Dialect::Postgres);
     for (at, statement) in statements.iter().enumerate() {
-        run_one(db, statement).await.map_err(|e| match e {
+        let ran = match renew(db).await {
+            Ok(()) => run_one(db, statement).await,
+            Err(e) => Err(Ran::Failed(e)),
+        };
+        ran.map_err(|e| match e {
             Ran::Failed(e) if at > 0 => Ran::Partly(e),
             Ran::Broke(e, _) if at > 0 => Ran::Partly(e),
             other => other,
@@ -46,28 +51,46 @@ async fn run_one(db: &mut Db, statement: &Statement) -> Result<(), Ran> {
     // `create index async` answers the job that builds the index, which fails on its own, as a
     // unique index does on a duplicate: the index it leaves is invalid, and dropped.
     let Some(job) = rows.first().and_then(|r| r.get("job_id")).map(String::from) else { return Ok(()) };
-    wait_for_job(db, &job).await.map_err(Ran::Failed)
+    wait_for_job(db, &job).await
 }
 
-/// Waits for an asynchronous job of DSQL's (`sys.wait_for_job`), and says why one failed.
-pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), Error> {
-    let job = crate::db::literal(job);
-    let done = db.rows(&format!("call sys.wait_for_job({job})")).await?;
-    if done.first().is_some_and(|r| r.flag("succeeded")) {
-        return Ok(());
+/// Waits for an asynchronous job of DSQL's, read from `sys.jobs` until it ends, the run's lease
+/// renewed meanwhile. A job that failed is `Ran::Failed` once the invalid index it left, found by
+/// its oid, is dropped or was never made; where that can't be confirmed, or the job can't be read,
+/// the index may be in place: `Ran::Partly`, so that its migration's row stays for a person to see.
+pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), Ran> {
+    let literal = crate::db::literal(job);
+    let read = format!(
+        "select j.status, coalesce(j.details, '') as details, coalesce(j.object_name, '') as object_name,
+           (select format('%I.%I', n.nspname, c.relname) from pg_catalog.pg_index i join pg_catalog.pg_class c on c.oid = i.indexrelid
+              join pg_catalog.pg_namespace n on n.oid = c.relnamespace where i.indexrelid = j.object_id and not i.indisvalid) as invalid
+         from sys.jobs j where j.job_id = {literal}"
+    );
+    let mut pause = std::time::Duration::from_millis(200);
+    let row = loop {
+        let rows = db.rows(&read).await.map_err(|e| Ran::Partly(Error(format!("the index build of job {job} could not be read, and may be in place: {}", e.0))))?;
+        let Some(row) = rows.into_iter().next() else {
+            return Err(Ran::Partly(Error(format!("Aurora DSQL lists no job {job}, so its index build may be in place"))));
+        };
+        match row.text("status") {
+            "completed" => return Ok(()),
+            "failed" => break row,
+            _ => {}
+        }
+        renew(db).await.map_err(Ran::Partly)?;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(std::time::Duration::from_secs(5));
+    };
+    let name = Some(row.text("object_name")).filter(|n| !n.is_empty()).map_or_else(|| format!("job {job}"), |n| format!("of {n}"));
+    let why = format!("the index build {name} failed: {}", Some(row.text("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given"));
+    let invalid = row.text("invalid").to_string();
+    if invalid.is_empty() {
+        return Err(Ran::Failed(Error(why)));
     }
-    let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await?;
-    let row = why.first();
-    let index = row.map(|r| r.text("object_name").to_string()).filter(|n| !n.is_empty());
-    if let Some(index) = &index {
-        let _ = db.exec(&format!("drop index if exists {}", quote(index))).await;
+    match db.exec(&format!("drop index if exists {invalid}")).await {
+        Ok(()) => Err(Ran::Failed(Error(why))),
+        Err(e) => Err(Ran::Partly(Error(format!("{why}; the invalid index it left, {invalid}, could not be dropped ({}): drop it by hand", e.0)))),
     }
-    Err(Error(format!(
-        "the index build {} {}: {}",
-        index.map(|i| format!("of {i}")).unwrap_or_else(|| format!("job {job}")),
-        row.map_or("did not finish", |r| r.text("status")),
-        row.map(|r| r.text("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given")
-    )))
 }
 
 /// Whether DSQL ended a transaction for a conflict with another (SQLSTATE 40001, `OC000` for rows,
@@ -85,6 +108,113 @@ pub(crate) fn builds_index_async(statement: &Statement) -> bool {
 
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// How long a run's lease on a database holds without being renewed: longer than the five minutes
+/// DSQL lets one transaction, and so one statement, run, since the lease is renewed between them.
+const LEASE: &str = "10 minutes";
+
+/// How long a run waits for another's lease before it gives up: the length of one, so that a lease
+/// a run that was stopped left behind has run out by then.
+const LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60 + 30);
+
+/// What names this process's runs as a lease's holder.
+static OWNER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("{}:{}", std::process::id(), crate::db::random_name().trim_start_matches(crate::db::SHADOW_PREFIX)));
+
+/// The lease table this process holds its lease in, where it holds one: renewed by [`renew`] and
+/// released by [`release`] on the database whose table it is (a shadow has none).
+static HELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Takes the run's lease on an Aurora DSQL database, which has no advisory lock: the one row of
+/// `table` ([`crate::catalog::LOCK_TABLE`], beside the history), claimed where it is free or has
+/// run out. Two claims at once are held apart by DSQL's optimistic concurrency, which fails the
+/// commit of one. Waits while another run holds it, up to [`LEASE_WAIT`].
+pub(crate) async fn acquire(db: &mut Db, table: &str) -> Result<(), Error> {
+    let exists = format!("select pg_catalog.to_regclass({}) is not null as ok", crate::db::literal(table));
+    if !db.rows(&exists).await?.first().is_some_and(|r| r.flag("ok")) {
+        retried(db, &format!("create table if not exists {table} (id int primary key, owner text not null, expires_at timestamptz not null)")).await?;
+    }
+    let owner = crate::db::literal(&OWNER);
+    let claim = format!(
+        "insert into {table} (id, owner, expires_at) values (1, {owner}, now() + interval '{LEASE}')
+         on conflict (id) do update set owner = excluded.owner, expires_at = excluded.expires_at
+         where {table}.expires_at < now() or {table}.owner = excluded.owner returning owner"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        match db.rows(&claim).await {
+            Ok(rows) if !rows.is_empty() => {
+                *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(table.to_string());
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) if conflicted(&e) => {}
+            Err(e) => return Err(e),
+        }
+        if started.elapsed() > LEASE_WAIT {
+            let until = db.rows(&format!("select expires_at::text as at from {table} where id = 1")).await?.first().map(|r| r.text("at").to_string()).unwrap_or_default();
+            return Err(Error(format!(
+                "another run of reylo migrate held this database for ten minutes; try again once it finishes. A run that was stopped holds it until its lease runs out, at {until}; delete the row of {table} to free it sooner, once no run is left"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Renews the run's lease, where this database holds it, and fails once another run took it over,
+/// so that no two runs go on at once.
+pub(crate) async fn renew(db: &mut Db) -> Result<(), Error> {
+    let Some(table) = held_here(db).await? else { return Ok(()) };
+    let renewed = retried_rows(db, &format!("update {table} set expires_at = now() + interval '{LEASE}' where id = 1 and owner = {} returning id", crate::db::literal(&OWNER))).await?;
+    if renewed.is_empty() {
+        return Err(lost(&table));
+    }
+    Ok(())
+}
+
+/// A condition that holds while this run holds the lease of `db`, for a write of the history's to
+/// make only then, in its own transaction: DSQL fails the commit of a write whose lease another run
+/// took meanwhile. `None` where this process holds no lease on it.
+pub(crate) async fn while_held(db: &mut Db) -> Result<Option<String>, Error> {
+    Ok(held_here(db).await?.map(|table| format!("exists (select 1 from {table} where id = 1 and owner = {} and expires_at > now())", crate::db::literal(&OWNER))))
+}
+
+/// Why a run stopped: another took its lease over, once it ran out.
+pub(crate) fn lost(table: &str) -> Error {
+    Error(format!("another run of reylo migrate took this database over (its lease in {table} ran out), so this one stopped"))
+}
+
+/// Frees the run's lease, where this database holds it.
+pub(crate) async fn release(db: &mut Db) {
+    let Ok(Some(table)) = held_here(db).await else { return };
+    if retried(db, &format!("delete from {table} where id = 1 and owner = {}", crate::db::literal(&OWNER))).await.is_ok() {
+        *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The lease table this process holds its lease in, where `db` has it.
+async fn held_here(db: &mut Db) -> Result<Option<String>, Error> {
+    let Some(table) = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Ok(None) };
+    let here = db.rows(&format!("select pg_catalog.to_regclass({}) is not null as ok", crate::db::literal(&table))).await?;
+    Ok(here.first().is_some_and(|r| r.flag("ok")).then_some(table))
+}
+
+async fn retried(db: &mut Db, sql: &str) -> Result<(), Error> {
+    retried_rows(db, sql).await.map(drop)
+}
+
+/// A statement run again where it lost a race to another transaction.
+async fn retried_rows(db: &mut Db, sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+    let mut tries = 0;
+    loop {
+        match db.rows(sql).await {
+            Err(e) if conflicted(&e) && tries < RETRIES => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50 << tries)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// The tag every shadow cluster carries, by which a person (or a cleanup) finds the ones a run
@@ -582,42 +712,52 @@ fn sequence_cache(options: &[syntax::postgres::protobuf::Node]) -> Vec<(String, 
 pub(crate) fn planned(statement: &str) -> String {
     let lower = statement.trim_start().to_ascii_lowercase();
     let tokens = lower.split_whitespace().collect::<Vec<_>>();
-    let index = matches!(tokens.as_slice(), ["create", "index", ..] | ["create", "unique", "index", ..]);
-    if index {
-        let words: Vec<&str> = statement.split_whitespace().collect();
-        let at = if tokens[1] == "unique" { 3 } else { 2 };
-        let mut out: Vec<&str> = words[..at].to_vec();
-        out.push("async");
-        let mut rest = &words[at..];
-        if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("concurrently") || w.eq_ignore_ascii_case("async")) {
-            rest = &rest[1..];
-        }
-        let mut k = 0;
-        while k < rest.len() {
-            // `using btree_index`, as DSQL's catalog renders its one kind of index.
-            if rest[k].eq_ignore_ascii_case("using") && rest.get(k + 1).is_some_and(|m| m.eq_ignore_ascii_case("btree_index") || m.eq_ignore_ascii_case("btree") || m.to_ascii_lowercase().starts_with("btree_index(") || m.to_ascii_lowercase().starts_with("btree(")) {
-                let method = rest[k + 1];
-                let paren = method.find('(').map(|p| &method[p..]);
-                k += 2;
-                if let Some(paren) = paren {
-                    out.push(paren);
-                }
-                continue;
-            }
-            if rest[k].eq_ignore_ascii_case("only") && k > 0 && rest[k - 1].eq_ignore_ascii_case("on") {
-                k += 1;
-                continue;
-            }
-            out.push(rest[k]);
-            k += 1;
-        }
-        return out.join(" ");
+    if let Some(rewritten) = index_async(statement) {
+        return rewritten;
     }
     let adds_constraint = tokens.first() == Some(&"alter") && tokens.get(1) == Some(&"table") && lower.contains(" add constraint ") && (lower.contains(" foreign key") || lower.contains(" check ") || lower.contains(" check("));
     if adds_constraint && !lower.trim_end().trim_end_matches(';').ends_with("not valid") {
         return format!("{} not valid", statement.trim_end().trim_end_matches(';'));
     }
     statement.to_string()
+}
+
+/// `create [unique] index …` built `async`, by the statement's tokens, so that what is written
+/// between them, a predicate's string among it, stays as written: `concurrently` becomes `async`
+/// (or `async` goes after `index`), `only` after `on` goes, and so does a `using btree` or
+/// `using btree_index` before the keys. `None` for any other statement.
+fn index_async(statement: &str) -> Option<String> {
+    let tokens = crate::sql::tokenize(statement, Dialect::Postgres);
+    let word = |at: usize| tokens.get(at).filter(|t| t.kind == crate::sql::TokenKind::Word).map(|t| t.text.to_ascii_lowercase());
+    let at = match (word(0).as_deref(), word(1).as_deref(), word(2).as_deref()) {
+        (Some("create"), Some("index"), _) => 1,
+        (Some("create"), Some("unique"), Some("index")) => 2,
+        _ => return None,
+    };
+    // Each edit a byte range of the statement and what it becomes, in the order they are found.
+    let mut edits: Vec<(usize, usize, &str)> = Vec::new();
+    match word(at + 1).as_deref() {
+        Some("async") => {}
+        Some("concurrently") => edits.push((tokens[at + 1].start, tokens[at + 1].end, "async")),
+        _ => edits.push((tokens[at].end, tokens[at].end, " async")),
+    }
+    // What is written before the keys' parenthesis: the index's name, `on`, the table, its method.
+    let keys = tokens.iter().position(|t| t.kind == crate::sql::TokenKind::Symbol && t.text == "(").unwrap_or(tokens.len());
+    for k in at + 1..keys {
+        let next = tokens.get(k + 1).map_or(statement.len(), |t| t.start);
+        if word(k).as_deref() == Some("only") && word(k - 1).as_deref() == Some("on") {
+            edits.push((tokens[k].start, next, ""));
+        }
+        if word(k).as_deref() == Some("using") && matches!(word(k + 1).as_deref(), Some("btree" | "btree_index")) {
+            let after = tokens.get(k + 2).map_or(statement.len(), |t| t.start);
+            edits.push((tokens[k].start, after, ""));
+        }
+    }
+    let mut out = statement.to_string();
+    for (from, to, with) in edits.into_iter().rev() {
+        out.replace_range(from..to, with);
+    }
+    Some(out)
 }
 
 /// A plan's statements as DSQL runs them ([`planned`]), with each foreign key the plan adds to a
@@ -799,6 +939,9 @@ mod tests {
         assert_eq!(planned("CREATE UNIQUE INDEX users_email_key ON public.users USING btree_index (email) INCLUDE (name)"), "CREATE UNIQUE INDEX async users_email_key ON public.users (email) INCLUDE (name)");
         assert_eq!(planned("create index i on only t using btree_index(a) where a > 0"), "create index async i on t (a) where a > 0");
         assert_eq!(planned("create index async i on t (a)"), "create index async i on t (a)");
+        // What lies past the index's header is kept as written: a predicate's string, its spacing.
+        assert_eq!(planned("create unique index i on t using btree (label) where label = 'a  b' and n  >  0"), "create unique index async i on t (label) where label = 'a  b' and n  >  0");
+        assert_eq!(planned("create index \"Using\" on t (\"only\") where k = 'using btree'"), "create index async \"Using\" on t (\"only\") where k = 'using btree'");
         assert_eq!(planned("alter table posts add constraint posts_author_fkey foreign key (author) references users(id)"), "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid");
         assert_eq!(planned("alter table t add constraint c check (n > 0) not valid"), "alter table t add constraint c check (n > 0) not valid");
         assert_eq!(planned("alter table t add column c int"), "alter table t add column c int");

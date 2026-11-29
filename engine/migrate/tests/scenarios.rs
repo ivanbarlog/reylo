@@ -538,6 +538,7 @@ for_each_dialect!(
     a_failure_the_file_caused_is_not_blamed_on_the_rows,
     a_change_split_across_tables_is_said_partway,
     rows_failures_on_postgres_say_only_what_they_know,
+    a_sys_schema_of_the_app_s_own_is_no_aurora_dsql,
     a_not_null_the_rows_break_is_named_by_its_column,
     a_publications_sequences_and_exceptions_are_its_own,
     files_that_cannot_run_atomically_are_refused,
@@ -2069,6 +2070,27 @@ async fn a_failure_the_file_caused_is_not_blamed_on_the_rows(mut p: P) {
 /// is said as any failure is; a unique constraint added in one transaction, whose index rolled back,
 /// leaves no query, and the refusal says to fix the rows that break it; and a unique index that
 /// compares by a nondeterministic collation lists the values it takes as equal.
+/// A Postgres database whose application made a `sys` schema with a `jobs` table and a
+/// `wait_for_job` procedure, as Aurora DSQL's catalog has, is still Postgres: its migrations run
+/// whole or not at all, under the advisory lock.
+async fn a_sys_schema_of_the_app_s_own_is_no_aurora_dsql(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    let sys = "create schema sys;\ncreate table sys.jobs (job_id text primary key, status text);\ncreate procedure sys.wait_for_job(job text) language sql as $$ select 1 $$;\n";
+    p.schema(&format!("{sys}create table a (id int);"));
+    p.file("20261027100000_sys.sql", sys);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let mut db = Db::open(&p.opts()).await.unwrap();
+    assert!(!db.is_dsql().await);
+    db.close().await;
+    // Its second statement fails, and the first goes with it.
+    p.file("20261027100001_a.sql", "create table a (id int);\ncreate table a (id int);\n");
+    assert_ne!(p.migrate().await, 0);
+    p.file("20261027100001_a.sql", "create table a (id int);\n");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+}
+
 async fn rows_failures_on_postgres_say_only_what_they_know(mut p: P) {
     if p.d != Dialect::Postgres {
         return;

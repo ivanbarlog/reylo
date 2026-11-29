@@ -805,13 +805,6 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     };
     // Channel binding needs TLS to bind to.
     let ssl = if binding.as_deref() == Some("require") { SslMode::Require } else { ssl };
-    // An Aurora DSQL endpoint takes TLS only, with a certificate of Amazon's public roots: the default
-    // is to check it, and a login token never goes over a connection that was not.
-    #[cfg(not(target_family = "wasm"))]
-    let dsql = !mode_given && file.is_none() && !system && hosts.first().is_some_and(|host| crate::dsql::region(host).is_some());
-    #[cfg(target_family = "wasm")]
-    let dsql = false;
-    let (ssl, check) = if dsql { (SslMode::Require, Check::Full) } else { (ssl, check) };
     let text = if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) };
     let mut config: Config = text.parse().map_err(|e: tokio_postgres::Error| format!("cannot read the URL: {e}"))?;
     if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
@@ -819,6 +812,14 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
             config.host(host);
         }
     }
+    // An Aurora DSQL endpoint takes TLS only, with a certificate of Amazon's public roots: the default
+    // is to check it, and a login token never goes over a connection that was not. The endpoint is
+    // the one the login token is signed for, the first host once `?host=` and `PGHOST` are read.
+    #[cfg(not(target_family = "wasm"))]
+    let dsql = !mode_given && file.is_none() && !system && matches!(config.get_hosts().first(), Some(tokio_postgres::config::Host::Tcp(host)) if crate::dsql::region(host).is_some());
+    #[cfg(target_family = "wasm")]
+    let dsql = false;
+    let (ssl, check) = if dsql { (SslMode::Require, Check::Full) } else { (ssl, check) };
     if config.get_ports().is_empty() {
         if let Some(port) = env("PGPORT") {
             config.port(port.parse().map_err(|_| format!("PGPORT={port} is not a port"))?);
@@ -1043,6 +1044,21 @@ mod tests {
         assert_eq!(check("postgres://h/d?sslrootcert=system"), (SslMode::Require, Check::Full));
         assert_eq!(check("postgres://h/d?channel_binding=require"), (SslMode::Require, Check::Nothing));
         assert!(parse("postgres://h/d?sslmode=sometimes", &no_env).is_err());
+    }
+
+    /// An Aurora DSQL endpoint is checked in full by default wherever the URL or the environment
+    /// names it, as the login token is signed for it: in the URL's authority, in `?host=`, or in
+    /// `PGHOST`; a mode the URL states is kept.
+    #[test]
+    fn a_dsql_endpoint_is_checked_in_full_wherever_it_is_named() {
+        let endpoint = "abc123.dsql.eu-central-1.on.aws";
+        let check = |url: &str, env: &dyn Fn(&str) -> Option<String>| parse(url, env).map(|p| (p.config.get_ssl_mode(), p.check)).unwrap();
+        assert_eq!(check(&format!("postgres://{endpoint}/postgres"), &no_env), (SslMode::Require, Check::Full));
+        assert_eq!(check(&format!("postgres:///postgres?host={endpoint}"), &no_env), (SslMode::Require, Check::Full));
+        assert_eq!(check(&format!("postgres://localhost/postgres?host={endpoint}"), &no_env), (SslMode::Require, Check::Full));
+        assert_eq!(check("postgres:///postgres", &|key| (key == "PGHOST").then(|| endpoint.to_string())), (SslMode::Require, Check::Full));
+        assert_eq!(check(&format!("postgres://{endpoint}/postgres?sslmode=require"), &no_env), (SslMode::Require, Check::Nothing));
+        assert_eq!(check(&format!("postgres://localhost/postgres?host=db.example.com"), &no_env), (SslMode::Prefer, Check::Nothing));
     }
 
     #[test]
