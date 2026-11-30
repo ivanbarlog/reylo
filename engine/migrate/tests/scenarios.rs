@@ -4414,6 +4414,7 @@ on!(
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
     a_view_column_two_renames_name_alike_is_renamed_once,
+    a_view_taking_one_name_from_two_columns_is_made_again,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -6005,6 +6006,21 @@ mod adversarial {
         assert!(!sql.contains("drop view"), "{sql}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select grade from w").await[0].text("grade"), "5");
+    }
+
+    /// A view column one rename reaches directly and another through a view, both to one name, is
+    /// made again, where each rename alone would leave the other's to fail.
+    pub async fn a_view_taking_one_name_from_two_columns_is_made_again(mut p: P) {
+        p.file("20261027100000_t.sql", "create table a (id integer primary key, x integer); create table b (id integer primary key, y integer); create view v as select x from a; create view w as select v.x, b.y from v cross join b;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into a values (1, 5); insert into b values (1, 7)").await;
+        p.output();
+        p.schema("create table a (id integer primary key, z integer); create table b (id integer primary key, z integer); create view v as select z from a; create view w as select v.z as x, b.z from v cross join b;");
+        let choices = reylo_migrate::Choices { rename: vec![("a.x".into(), "z".into()), ("b.y".into(), "z".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "z", &choices, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let row = &p.rows("select x, z from w").await[0];
+        assert_eq!((row.text("x"), row.text("z")), ("5", "7"));
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no

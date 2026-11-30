@@ -9479,6 +9479,9 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
     // `(source, old, new)`: the column a view reads, by its name now, and the rename it follows.
     let mut pending: Vec<(String, String, String)> = renamed.iter().map(|(old, new_id)| (new_id.strip_prefix("column ").unwrap_or(new_id).to_string(), bare(old), bare(new_id))).collect();
     let mut done: Vec<(String, String)> = Vec::new();
+    // A view's columns renamed to one name, as two it reads by different paths may be, leave it to be
+    // made again: the second rename would fail, with the first in place on a database that commits each.
+    let mut taken: Vec<(String, String)> = Vec::new();
     while !pending.is_empty() {
         let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
         for (source, old, new) in pending.drain(..) {
@@ -9500,9 +9503,15 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
                 }
             }
         }
+        let claimed: Vec<(String, String)> = follow.iter().filter_map(|(rel, _, _, names)| match names.as_slice() { [new] => Some((rel.clone(), new.clone())), _ => None }).collect();
         for (rel, word, old, names) in follow {
             done.push((rel.clone(), old.clone()));
             if let [new] = names.as_slice() {
+                let at = (rel.clone(), new.clone());
+                if claimed.iter().filter(|c| **c == at).count() > 1 || taken.contains(&at) {
+                    continue;
+                }
+                taken.push(at);
                 out.push(format!("alter {word} {rel} rename column {old} to {new}"));
                 // The views that read this one's column read it by its name until the rename runs.
                 pending.push((format!("{rel}.{old}"), old.clone(), new.clone()));
