@@ -246,7 +246,8 @@ fn settings(args: &Args) -> Result<Options, String> {
     if url.is_empty() {
         return Err("no database: set direct_url in .reylo.yaml, or DATABASE_URL".into());
     }
-    reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
+    let dialect = reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
+    reylo_migrate::exclude::check(&project.config.migrate.exclude, dialect)?;
     let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
@@ -259,6 +260,7 @@ fn settings(args: &Args) -> Result<Options, String> {
         cache: home.join(".cache"),
         root: project.root.clone(),
         embedded: None,
+        exclude: project.config.migrate.exclude.clone(),
     })
 }
 
@@ -456,7 +458,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(async {
+    let result = rt.block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
@@ -490,7 +492,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "db wipe" => reylo_migrate::db_wipe(&opts, in_ci, &mut log).await,
             other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
-    });
+    }));
     result.map_err(|e| e.message)
 }
 
@@ -585,7 +587,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     let mut log = print;
-    runtime().block_on(reylo_migrate::run_sql(&opts, &items, &mut log)).map_err(|e| e.message)
+    runtime().block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
 }
 
 fn engine_command(args: &[String]) -> i32 {

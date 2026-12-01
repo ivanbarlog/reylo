@@ -257,6 +257,13 @@ pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((project.root, home))
 }
 
+/// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
+/// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
+pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
+    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
+    Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
+}
+
 fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }

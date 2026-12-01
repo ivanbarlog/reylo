@@ -33,6 +33,8 @@ struct P {
     strict: bool,
     /// The libSQL server a Turso scenario's database is on, stopped with the scenario.
     server: Option<Sqld>,
+    /// What the project file's `migrate.exclude` leaves out.
+    exclude: reylo_engine_core::config::Exclude,
 }
 
 /// A libSQL server of one scenario's own, with an empty database, on a free port.
@@ -138,7 +140,7 @@ impl P {
             Dialect::Mysql => Types { id: "bigint auto_increment primary key", text: "varchar(200)", int: "bigint" },
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default() })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -192,7 +194,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone() }
     }
 
     fn opts(&self) -> Options {
@@ -205,6 +207,7 @@ impl P {
             cache: self.dir.join(".cache"),
             root: self.dir.clone(),
             embedded: None,
+            exclude: self.exclude.clone(),
         }
     }
 
@@ -220,7 +223,8 @@ impl P {
         // The command's future is boxed: unboxed, it would be part of every caller's, and a debug
         // build gives each await of it in a scenario a stack slot of its own, so a long scenario's
         // frame outgrew the test thread's 2 MiB.
-        let code = Box::pin(f(&opts, &mut |l: &str| lines.push(l.to_string()))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
+        let exclude = opts.exclude.clone();
+        let code = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut |l: &str| lines.push(l.to_string())))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
         self.lines = lines;
         code
     }
@@ -5597,6 +5601,199 @@ async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
     }
 }
 
+/// What a file does under `lock tables`, as its dry run says it: each `alter table` as MySQL answers for
+/// it, whatever algorithm, lock or new name it gives, and one that can't be tried is said to be one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let plain = |name: &str, columns: &str| format!("create table {name} (id int not null, {columns}, primary key (id));\n");
+    let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
+    let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, primary key (id)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
+    let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
+    p.schema(&base.concat());
+    for (n, table) in base.iter().enumerate() {
+        p.file(&format!("2026010100000{n}_base.sql"), table);
+    }
+    // Rows under a disabled index, which `enable keys` builds again from every row.
+    p.file("20260101000105_off.sql", "alter table counts disable keys;");
+    p.file("20260101000106_rows.sql", "insert into counts values (1, 1), (2, 2);");
+    p.file("20260101000107_rows.sql", "insert into calm values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let rewrites = "rewrites users, copying every row while it blocks reads and writes to it";
+    let reads = "blocks reads and writes to users while it reads every row";
+    let untried = "may block reads and writes to users while it reads every row: it couldn't be tried as written on an empty copy";
+    let cases = [
+        // A statement that renames its table.
+        ("rename to people", plain("people", "v int"), None),
+        ("rename as people", plain("people", "v int"), None),
+        ("rename people", plain("people", "v int"), None),
+        ("rename to people, modify column v bigint", plain("people", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, rename = people", plain("people", "v bigint"), Some(rewrites)),
+        ("rename column v to w", plain("users", "w int"), None),
+        // One that names its own algorithm or lock, which MySQL takes over the one it is tried with.
+        ("modify column v bigint, algorithm=copy", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, lock=shared", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, lock = exclusive", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint /*!50000 , algorithm copy */", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint /*!90000 , algorithm=instant */", plain("users", "v bigint"), Some(rewrites)),
+        ("algorithm=default, modify column v bigint, lock=default", plain("users", "v bigint"), Some(rewrites)),
+        ("add column n int, algorithm=copy", plain("users", "v int, n int"), Some(reads)),
+        ("add column n int, algorithm=copy, algorithm=instant", plain("users", "v int, n int"), None),
+        ("add index kv (v), algorithm=inplace", plain("users", "v int, key kv (v)"), Some(untried)),
+        ("add index kv (v)", plain("users", "v int, key kv (v)"), Some(reads)),
+        ("add column n int, algorithm=inplace", plain("users", "v int, n int"), Some(untried)),
+        // One the grammar doesn't read is tried as its text.
+        ("add column n int invisible", plain("users", "v int, n int invisible"), None),
+        ("modify column v bigint invisible", plain("users", "v bigint invisible"), Some(rewrites)),
+        ("add column n int invisible, algorithm=copy", plain("users", "v int, n int invisible"), Some(reads)),
+        ("add column n int invisible, algorithm=copy, algorithm=default", plain("users", "v int, n int invisible"), Some(untried)),
+        ("add column n int invisible, lock=shared", plain("users", "v int, n int invisible"), Some(untried)),
+        ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), Some(untried)),
+        ("add column n int, lock=default", plain("users", "v int, n int"), None),
+        ("add column n int", plain("users", "v int, n int"), None),
+        // One that needs what an earlier statement of the file made, which the copy lacks.
+        ("add column n int;\nalter table users modify column n bigint", plain("users", "v int, n bigint"), Some(untried)),
+        ("rename to people;\nalter table people modify column v bigint", plain("people", "v bigint"), Some("may block reads and writes to people while it reads every row: it couldn't be tried as written on an empty copy")),
+    ];
+    let mut tries: Vec<(String, String, String, Option<String>)> = cases.iter().map(|(change, users, says)| ("users".to_string(), change.to_string(), format!("{users}{}", base[1..].concat()), says.map(String::from))).collect();
+    // `enable keys` rebuilds the keys that are disabled as it runs, and has nothing to do for the rest.
+    for (table, change, says) in [("counts", "enable keys", true), ("counts", "disable keys", false), ("counts", "enable keys, disable keys", false), ("calm", "enable keys", false), ("calm", "disable keys", false), ("calm", "disable keys;\nalter table calm enable keys", true), ("counts", "enable keys;\nalter table counts enable keys", true)] {
+        tries.push((table.into(), change.into(), base.concat(), says.then(|| format!("blocks reads and writes to {table} while it reads every row"))));
+    }
+    // A check dropped, which another engine than InnoDB copies the table for; the copy it is tried on
+    // holds its checks under names of its own.
+    let (of_kept, of_copied) = (", constraint kept_v check (v < 100)", ", constraint copied_v check (v < 100)");
+    tries.push(("kept".into(), "drop check kept_v".into(), base.concat().replace(of_kept, ""), None));
+    tries.push(("kept".into(), "drop check kept_v, modify column v bigint".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
+    tries.push(("kept".into(), "drop check kept_v, add column n int".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), None));
+    tries.push(("copied".into(), "drop check copied_v".into(), base.concat().replace(of_copied, ""), Some(untried.replace("users", "copied"))));
+    let (key, of_child) = (", key child_p (p)", ", key child_p (p), constraint child_f foreign key (p) references posts (id)");
+    tries.push(("child".into(), "drop foreign key child_f, rename index child_p to child_p".into(), base.concat().replace(of_child, key), None));
+    // What the copy makes instantly, or not, the table made again may not, or may.
+    let innodb = |columns: &str| format!("create table counts (id int not null, {columns}, primary key (id), key (v));\n");
+    let counts_as = |now: String| [&base[..2], &[now], &base[3..]].concat().concat();
+    let blocks = |table: &str| format!("blocks reads and writes to {table} while it reads every row");
+    let mut made_again = Vec::new();
+    made_again.push(("users", "row_format=compressed;\nalter table users add column n int", plain("users", "v int, n int").replace("));", ")) row_format=compressed;") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
+    made_again.push(("counts", "engine=innodb;\nalter table counts add column n int, lock=none", counts_as(innodb("v int, n int")), [blocks("counts"), untried.replace("users", "counts")]));
+    made_again.push(("kept", "engine=myisam;\nalter table kept drop check kept_v", base.concat().replace("constraint kept_v check (v < 100)) engine=innodb", "key_) engine=myisam").replace(", key_)", ")"), [blocks("kept"), untried.replace("users", "kept")]));
+    made_again.push(("users", "add column n varchar(9), add fulltext index ft (n);\nalter table users add column m int", plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
+    tries.push(("users".into(), "lock tables users write;\nrename table users to people;\nalter table people modify column v bigint;\nunlock tables;".into(), plain("people", "v bigint") + &base[1..].concat(), Some(untried.replace("users", "people"))));
+    made_again.push(("counts", "add column n int;\nalter table counts add column m int", counts_as(keyed("counts").replace("v int,", "v int, n int, m int,")), [blocks("counts"), blocks("counts")]));
+    tries.push(("users".into(), "modify column v bigint;\nalter table users rename to people".into(), plain("people", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
+    tries.push(("users".into(), "lock tables calm write, users write;\nrename table calm to still;\nalter table users modify column v bigint;\nunlock tables;".into(), base.concat().replace("table calm", "table still").replace("table users (id int not null, v int", "table users (id int not null, v bigint"), Some(rewrites.into())));
+    // A trigger leaves its table as it was.
+    let trigger = "create trigger users_touch before insert on users for each row set new.v = 1;";
+    tries.push(("users".into(), format!("lock tables users write;\n{trigger}\nalter table users add column n int;\nunlock tables;"), format!("{}{}{trigger}\n", plain("users", "v int, n int"), base[1..].concat()), None));
+    // A column renamed as another, whose own change the copy tells wrongly, and an index of another kind.
+    tries.push(("pairs".into(), "rename column a to x, rename column b to a;\nalter table pairs modify column a bigint, lock=none".into(), base.concat().replace("a int, b bigint", "x int, a bigint"), Some(untried.replace("users", "pairs"))));
+    tries.push(("users".into(), "add column n varchar(9);\ncreate /*!90000 trigger */ fulltext index ft on users (n);\nalter table users add column m int".into(), plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), Some(untried.into())));
+    tries.push(("users".into(), "add column n int;\nalter table users add column m int".into(), plain("users", "v int, n int, m int") + &base[1..].concat(), None));
+    tries.push(("kept".into(), "drop check kept_v, add column n int, algorithm=inplace".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), Some(untried.replace("users", "kept"))));
+    // Its statements on a partition the grammar doesn't read, beside.
+    for own in ["check partition p0 extended", "analyze partition all"] {
+        tries.push(("parts".into(), own.into(), base.concat(), Some(untried.replace("users", "parts"))));
+    }
+    // A name another table takes.
+    let swapped = base.concat().replace("table users", "table old").replace("table kept (id int not null, v int", "table users (id int not null, v bigint");
+    tries.push(("users".into(), "lock tables users write, kept write;\nalter table users rename to old;\nalter table kept rename to users;\nalter table users modify column v bigint;\nunlock tables;".into(), swapped, Some(untried.into())));
+    let copied_names = base.concat().replace("table counts (id int not null, v int", "table old (id int not null, v int").replace("table kept (id int not null, v int", "table counts (id int not null, v int, n int");
+    tries.push(("counts".into(), "lock tables counts write, kept write;\nalter table counts rename to old, algorithm=copy;\nalter table kept rename to counts, algorithm=copy;\nalter table counts add column n int;\nunlock tables;".into(), copied_names, Some([blocks("counts"), blocks("kept"), untried.replace("users", "counts")].join(" / "))));
+    tries.push(("users".into(), "lock tables calm write, users write;\nalter table calm rename to still;\nalter table users modify column v bigint;\nunlock tables;".into(), base.concat().replace("table calm", "table still").replace("table users (id int not null, v int", "table users (id int not null, v bigint"), Some(rewrites.into())));
+    // Keys switched beside another change, and a check dropped before one the copy's check decides.
+    tries.push(("child".into(), "drop foreign key child_f, enable keys".into(), base.concat().replace(of_child, key), Some(untried.replace("users", "child"))));
+    tries.push(("kept".into(), "drop check kept_v, disable keys".into(), base.concat().replace(of_kept, ""), Some(untried.replace("users", "kept"))));
+    tries.push(("kept".into(), "drop check kept_v;\nalter table kept modify column v bigint, lock=shared".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
+    tries.push(("counts".into(), "add column n int, lock=shared".into(), counts_as(keyed("counts").replace("v int,", "v int, n int,")), Some(blocks("counts"))));
+    // An executable comment's name.
+    tries.push(("users".into(), "lock tables users write, posts write;\nalter table /*!90000 posts */ users modify column v bigint;\nunlock tables;".into(), plain("users", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
+    tries.push(("calm".into(), "lock tables calm write, counts write;\nalter table /*!90000 counts */ calm enable keys;\nunlock tables;".into(), base.concat(), None));
+    // A partition's own statement, which an empty copy says nothing of.
+    for own in ["check partition p0", "optimize partition p0", "analyze partition p0"] {
+        tries.push(("parts".into(), own.into(), base.concat(), Some(untried.replace("users", "parts"))));
+    }
+    tries.push(("child".into(), "drop foreign key child_f, add column n int".into(), base.concat().replace(of_child, ", n int, key child_p (p)").replace("p int, primary key (id), n int", "p int, n int, primary key (id)"), Some(untried.replace("users", "child"))));
+    // One whose grammar isn't read.
+    let parts = "reorganize partition p0 into (partition p1 values less than (5), partition p0 values less than (10))";
+    let split = base.concat().replace("(partition p0 values less than (10))", "(partition p1 values less than (5), partition p0 values less than (10))");
+    tries.push(("parts".into(), parts.into(), split.clone(), Some("reorganizes parts's partitions p0, copying their rows while it blocks reads and writes to it".into())));
+    tries.push(("parts".into(), format!("algorithm=inplace, {parts}"), split, Some(untried.replace("users", "parts"))));
+    tries.push(("counts".into(), "comment 'a partition by b', enable keys".into(), counts_as(keyed("counts").replace("engine=myisam", "engine=myisam comment='a partition by b'")), Some(blocks("counts"))));
+    tries.push(("counts".into(), "add column n int, enable keys".into(), base.concat().replace("counts (id int not null, v int,", "counts (id int not null, v int, n int,"), Some("blocks reads and writes to counts while it reads every row".into())));
+    tries.push(("counts".into(), "rename to tallies, enable keys".into(), base.concat().replace("table counts", "table tallies"), Some("blocks reads and writes to counts while it reads every row".into())));
+    tries.extend(made_again.into_iter().map(|(table, change, schema, says)| (table.to_string(), change.to_string(), schema, Some(says.join(" / ")))));
+    let mut wrong = Vec::new();
+    for (table, change, schema, says) in tries {
+        // The next file is a change of its own, which is warned of whatever came before it.
+        p.schema(&schema.replace(&base[1], &plain("posts", "v bigint")));
+        p.file("20991231000000_locked.sql", &if change.starts_with("lock tables") { change.clone() } else { format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;") });
+        p.file("20991231000001_next.sql", "alter table posts modify column v bigint;");
+        p.relock();
+        p.output();
+        let code = p.dry_run().await;
+        let said = p.output();
+        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! It ")).collect();
+        let next = said.contains("_next.sql\n      ! It rewrites posts, copying every row while it blocks writes to it");
+        if code != 0 || !next || locked != says.iter().flat_map(|s| s.split(" / ")).collect::<Vec<_>>() {
+            wrong.push(format!("{table} {change}: exit {code}, {locked:?} where {says:?}, and the next file {next}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A table a pending migration makes has no rows, in the dry run and in what `new` writes.
+    p.schema(&format!("{}{}", base.concat(), plain("fresh", "v bigint")));
+    p.file("20991231000000_locked.sql", &plain("fresh", "v int"));
+    p.file("20991231000001_next.sql", "alter table fresh modify column v bigint;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    assert!(said.contains("_next.sql") && !said.contains("! It "), "{said}");
+    // A name it makes that a table with rows then takes is that table's.
+    let taken = plain("people", "v int");
+    p.schema(&format!("{}{}", plain("people", "v bigint"), base[1..].concat()));
+    for (change, says) in [("alter table users rename to people;\nalter table people modify column v bigint", untried.replace("users", "people")), ("rename table users to people;\nalter table people modify column v bigint", untried.replace("users", "people"))] {
+        p.file("20991231000000_locked.sql", &taken);
+        p.file("20991231000001_next.sql", &format!("lock tables users write, people write;\ndrop table people;\n{change};\nunlock tables;"));
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&format!("! It {says}")), "{change}: {said}");
+    }
+    for f in ["20991231000000_locked.sql", "20991231000001_next.sql"] {
+        std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+    }
+    p.relock();
+    let pair = |a: &str, b: &str| plain(a, &format!("{b}_id int, constraint {a}_{b} foreign key ({b}_id) references {b} (id)"));
+    p.schema(&format!("set foreign_key_checks = 0;\n{}{}{}set foreign_key_checks = 1;\n", base.concat(), pair("hen", "egg"), pair("egg", "hen")));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let base = [base.concat(), format!("set foreign_key_checks = 0;\n{}{}set foreign_key_checks = 1;\n", pair("hen", "egg"), pair("egg", "hen"))];
+    // What `new` writes under the lock to make a trigger again says so too, and isn't refused for it.
+    let touches = |v: u8, hidden: &str| format!("{}create table hides (id int not null, v int, hid {hidden} not null invisible, primary key (id));\ncreate trigger hides_touch before update on hides for each row set new.v = {v};\n", base.concat());
+    p.schema(&touches(1, "int"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "hides", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.schema(&touches(2, "bigint"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert!(p.output().contains("✗ This migration rewrites hides, copying every row while it blocks reads and writes to it"));
+    p.schema(&touches(1, "int"));
+    let base = [touches(1, "int")];
+    let touch = |v: u8| format!("create trigger copied_touch before update on copied for each row set new.v = {v};\n");
+    p.file("20991231000000_touch.sql", &touch(1));
+    p.schema(&format!("{}{}", base.concat(), touch(1)));
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.schema(&format!("{}{}", base.concat().replace(of_copied, ""), touch(2)));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert!(p.output().contains(&format!("! It {}", untried.replace("users", "copied"))));
+}
+
 mod adversarial {
     use super::*;
 
@@ -10458,6 +10655,96 @@ async fn init_leaves_out_other_tools_objects_on_mysql() {
     assert!(has(&schema, "pt_osc_reports_orders_upd"), "{schema}");
 }
 
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// On Postgres: what the project file's `migrate.exclude` names, of each kind, is left out as
+/// another tool's objects are, its patterns matching whole names, so that a name only like one is
+/// the project's.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_postgres() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude {
+        schemas: names(&["tool_state"]),
+        tables: names(&["public.flow_*", "audit.tool_queue"]),
+        triggers: names(&["public.orders.track_*"]),
+        functions: names(&["public.track_*", "public.tool_ddl"]),
+        procedures: names(&["public.sync?"]),
+        publications: names(&["tool_pub"]),
+        event_triggers: names(&["tool_ddl"]),
+        ..Default::default()
+    };
+    let tools = "
+        create schema tool_state; create table tool_state.cursors (id integer primary key);
+        create table flow_state (slot text primary key, at text); insert into flow_state values ('a');
+        create function track_change() returns trigger language plpgsql as $$begin return new; end$$;
+        create trigger track_orders after insert on orders for each row execute function track_change();
+        create procedure sync1() language sql as $$select 1$$;
+        create function tool_ddl() returns event_trigger language plpgsql as $$begin end$$;
+        create event trigger tool_ddl on ddl_command_end execute function tool_ddl();
+        create publication tool_pub for table flow_state;
+        create view flow_report as select count(*) as n from orders; create statistics flow_stats on slot, at from flow_state;
+        create table flow_events (at integer) partition by range (at);
+        create table flow_events_a partition of flow_events for values from (0) to (10) partition by range (at);
+        create table events_a1 partition of flow_events_a for values from (0) to (5);
+        create schema audit; create table audit.tool_queue (id integer);
+    ";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create schema tool_states;
+        create function tracker() returns integer language sql as $$select 1$$; create procedure sync10() language sql as $$select 1$$;";
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|flow_report|flow_stats|flow_events|events_a1|tool_queue|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    // A schema whose only table is left out is still the project's.
+    for kept in ["tool_states", "tracker", "sync10", "create schema audit"] {
+        assert!(has(&schema, kept), "{kept}: {schema}");
+    }
+    forget(&url).await;
+}
+
+/// On MySQL: tables, triggers, functions, procedures and events, by name, each compared as the
+/// server compares its names: a routine's in any case, a table's in its own where the server keeps
+/// it (`lower_case_table_names` 0, Linux's default).
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_mysql() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.exclude = reylo_engine_core::config::Exclude {
+        tables: names(&["Flow_*"]),
+        triggers: names(&["track_*"]),
+        functions: names(&["TRACK_*"]),
+        procedures: names(&["track_*"]),
+        events: names(&["tool_*"]),
+        ..Default::default()
+    };
+    let tools = "
+        create table Flow_State (id integer primary key); insert into Flow_State values (1);
+        create trigger track_orders after insert on orders for each row set @tracked = new.id;
+        create function track_count() returns integer deterministic return 1;
+        create procedure track_sync() select 1;
+        create event tool_tick on schedule every 1 day do select 1;
+    ";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create function tracker() returns integer deterministic return 1;";
+    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state|track_|tool_tick", &["orders", "flowers"], "select * from Flow_State").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    assert!(has(&schema, "tracker"), "{schema}");
+}
+
+/// On SQLite: tables, by name, with what is on them, and a virtual table with the tables it keeps.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_sqlite() {
+    let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*", "tool_fts"]), ..Default::default() };
+    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;
+        create virtual table tool_fts using fts5(body);";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;
+        create virtual table tool_fts_archive using fts5(body);";
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)flow_state|tool_fts\b|tool_fts using", &["orders", "flowers"], "select * from flow_state").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    for kept in ["tracker", "tool_fts_archive"] {
+        assert!(has(&schema, kept), "{kept}: {schema}");
+    }
+}
+
 /// What of the project's uses a table every comparison leaves out (a view over another tool's table
 /// or over a history table, a foreign key to one, a publication that lists one) is refused by init, naming each, since init.sql
 /// couldn't make it; and init writes nothing. An extension's view is none of the project's, and is
@@ -10466,7 +10753,7 @@ async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &st
     p.exec(sql).await;
     assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, "This database's schema uses tables Reylo leaves out");
+    assert_has!(&out, "This database's schema uses objects Reylo leaves out");
     assert_has!(&out, named);
     assert!(unnamed == "^$" || !has(&out, unnamed), "{out}");
     assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
@@ -10486,6 +10773,97 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
          create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key); create publication hasura_pub for tables in schema hdb_catalog;",
         r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*publication hasura_pub uses schema hdb_catalog[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
         "diagnostic_summary",
+    )
+    .await;
+    forget(&url).await;
+}
+
+/// A partition goes with its partitioned table, which a wipe empties and a reset drops, so a list
+/// that leaves out one and not the other, by name or by schema, at any depth, a foreign table's
+/// included, is refused before anything reads the database. One that names the partitioned table takes
+/// its partitions along, a schema may leave out both, and an index's name leaves out nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exec(
+        "create schema part_state; create schema root_state;
+         create table orders (id integer) partition by range (id); create index orders_id_idx on orders (id); create table orders_a partition of orders for values from (0) to (10) partition by range (id); create table orders_a1 partition of orders_a for values from (0) to (5);
+         create table part_state.orders_b partition of orders for values from (10) to (20);
+         create table root_state.logs (id integer) partition by list (id); create table logs_a partition of root_state.logs for values in (1);
+         create table root_state.archive (id integer) partition by list (id); create table _prisma_migrations partition of root_state.archive for values in (1);
+         create schema hdb_catalog; create table hdb_catalog.events (id integer) partition by range (id); create table events_mid partition of hdb_catalog.events for values from (0) to (10) partition by range (id); create table events_leaf partition of events_mid for values from (0) to (5);
+         create extension if not exists file_fdw; create server files foreign data wrapper file_fdw; create foreign table orders_f partition of orders for values from (20) to (30) server files options (filename '/dev/null');",
+    )
+    .await;
+    let lists = |tables: &[&str], schemas: &[&str]| reylo_engine_core::config::Exclude { tables: names(tables), schemas: names(schemas), ..Default::default() };
+    for (exclude, out, kept) in [
+        (lists(&["public.orders_a1"], &[]), "public.orders_a1", "public.orders"),
+        (lists(&["public.orders_a"], &[]), "public.orders_a", "public.orders"),
+        (lists(&["public.events_leaf"], &[]), "public.events_leaf", "public.events_mid"),
+        (lists(&["public.orders_f"], &[]), "public.orders_f", "public.orders"),
+        (lists(&[], &["part_state"]), "part_state.orders_b", "public.orders"),
+        (lists(&[], &["root_state"]), "root_state.logs", "public.logs_a"),
+    ] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        let refused = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await.unwrap_err();
+        assert_eq!(refused.message, format!("migrate.exclude leaves out {out} and not {kept}, but a partition goes with its partitioned table: leave out both or neither"));
+        assert!(!p.dir.join("schema.sql").exists());
+    }
+    // An index named, a partitioned table named, and a table's schema beside its partition's own name
+    // (another's left out already, as a history table) split no table from its partitions. Nor does a
+    // list that names neither answer for a partition Reylo leaves out of itself.
+    for exclude in [lists(&["public.orders_a1_id_idx"], &[]), lists(&["public.orders"], &["part_state"]), lists(&["public.logs_a"], &["root_state"])] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        // Each opens: whatever comes of it after, no partition is refused.
+        if let Err(e) = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await {
+            assert!(!e.message.contains("goes with its partitioned table"), "{}", e.message);
+        }
+    }
+    forget(&url).await;
+}
+
+/// A reset drops every schema of the project's, so it refuses one that holds what the project file
+/// leaves out, which Postgres wouldn't drop, and changes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["audit.tool_queue"]), ..Default::default() };
+    p.exec("create table orders (id integer primary key); create schema audit; create table audit.tool_queue (id integer); insert into audit.tool_queue values (1);").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, "This database's schemas hold objects Reylo leaves out");
+    assert_has!(&out, "schema audit holds");
+    assert_eq!(p.rows("select * from audit.tool_queue").await.len(), 1);
+    assert_eq!(p.rows("select * from orders").await.len(), 0);
+    forget(&url).await;
+}
+
+/// What of the project's uses a table in a schema the project file excludes, a type there (an
+/// extension's, which goes with the schema, or an array of a left-out table's rows), or a function it
+/// excludes: a view, a column, a domain, a trigger, a default.
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_an_excluded_object_on_postgres() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { schemas: names(&["etl", "kv"]), functions: names(&["public.audit_row", "public.stamp"]), ..Default::default() };
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create schema etl; create table etl.runs (id integer primary key); create view run_count as select count(*) as n from etl.runs;
+         create function audit_row() returns trigger language plpgsql as $$begin return new; end$$;
+         create table orders (id integer primary key); create trigger orders_audit after insert on orders for each row execute function audit_row();
+         create function stamp() returns integer language sql as $$select 1$$; create table items (n integer default stamp());
+         create schema kv; create extension hstore schema kv; create table settings (v kv.hstore);
+         create domain positive as integer check (stamp() > 0); create table snapshots (runs etl.runs[]);",
+        r"constraint positive_check on type (public\.)?positive uses function (public\.)?stamp\(\)[\s\S]*default value for column n of table (public\.)?items uses function (public\.)?stamp\(\)[\s\S]*table (public\.)?settings uses type kv\.hstore[\s\S]*table (public\.)?snapshots uses type etl\.runs\[\][\s\S]*trigger orders_audit on table (public\.)?orders uses function (public\.)?audit_row\(\)[\s\S]*view (public\.)?run_count uses table etl\.runs",
+        "^$",
     )
     .await;
     forget(&url).await;

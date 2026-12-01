@@ -70,10 +70,12 @@ export const compareOrmRows: { id: string; label: string; asks?: string }[] = [
  * that keeps the longer subtitles from sitting side by side. Every mark
  * comes from lib/migrate-compare-results.json, written from real runs of each tool on Postgres 18,
  * MySQL 8.4 and SQLite, but Atlas's, which are Atlas Pro's documented behavior, since its free
- * builds leave out views, functions, triggers and policies.
+ * builds leave out views, functions, triggers and policies. Prisma has two columns, since Prisma 8
+ * replaces Prisma 7's migrations with its own and both are in use.
  */
 export const migrateTools = [
-  { id: 'prisma', name: 'Prisma', sub: 'TypeScript', href: 'https://www.prisma.io/orm' },
+  { id: 'prisma', name: 'Prisma 7', sub: 'TypeScript', href: 'https://www.prisma.io/orm' },
+  { id: 'prisma8', name: 'Prisma 8', sub: 'TypeScript', href: 'https://docs.prisma.io/docs/orm/v8' },
   { id: 'atlas', name: 'Atlas Pro', sub: 'Go', href: 'https://atlasgo.io' },
   { id: 'drizzle', name: 'Drizzle Kit', sub: 'TypeScript', href: 'https://orm.drizzle.team/docs/kit-overview' },
   { id: 'flyway', name: 'Flyway', sub: 'Java', href: 'https://github.com/flyway/flyway' },

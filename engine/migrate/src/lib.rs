@@ -24,6 +24,7 @@ pub mod cache;
 pub mod catalog;
 pub mod commands;
 pub mod db;
+pub mod exclude;
 #[cfg(feature = "cli")]
 pub mod diff;
 #[cfg(feature = "cli")]

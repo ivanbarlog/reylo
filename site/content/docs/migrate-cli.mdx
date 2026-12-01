@@ -111,6 +111,8 @@ It also leaves out what other tools keep in your database:
 | Litestream | `_litestream_seq` and `_litestream_lock` |
 | D1 and Durable Objects | Cloudflare's `_cf_` tables |
 
+Any other tool's objects go under [`migrate.exclude`](/docs/configuration#migrateexclude).
+
 On Supabase, it leaves out what every new Supabase database has, such as the `supabase_realtime` publication. It writes your changes to it, and each table's own grants:
 
 ```sql title="reylo/schema.sql"

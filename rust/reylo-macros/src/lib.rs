@@ -131,7 +131,14 @@ fn migrations() -> syn::Result<TokenStream2> {
     }
     let lock = included(home.join("reylo.lock"));
     let schema = included(home.join("schema.sql"));
-    Ok(quote!(::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema)))
+    // What the project file leaves out of every read, as the command line reads it. The file is
+    // included, so that cargo compiles the crate again when it changes.
+    let (exclude, file) = reylo_build::analysis::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
+    let file = file.filter(|f| f.is_file()).map(|f| f.to_string_lossy().into_owned()).into_iter();
+    Ok(quote!({
+        #(const _: &str = ::core::include_str!(#file);)*
+        ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
+    }))
 }
 
 /// The files a statement's types depend on beside it: the project's `schema.sql` and lock, and its

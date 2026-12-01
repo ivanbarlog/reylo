@@ -30,12 +30,14 @@ pub struct Migrator {
     files: &'static [(&'static str, &'static str)],
     lock: Option<&'static str>,
     schema: Option<&'static str>,
+    /// The project file's `migrate.exclude` as the build read it, JSON.
+    exclude: &'static str,
 }
 
 impl Migrator {
     #[doc(hidden)]
-    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>) -> Migrator {
-        Migrator { home, files, lock, schema }
+    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>, exclude: &'static str) -> Migrator {
+        Migrator { home, files, lock, schema, exclude }
     }
 
     /// Runs `reylo migrate deploy` on the pool's database: each locked migration it hasn't run, in
@@ -107,6 +109,7 @@ impl Migrator {
                 lock: self.lock.map(String::from),
                 schema: self.schema.map(String::from),
             })),
+            exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on
         // whichever session the pooler gave it, and stop the next run.

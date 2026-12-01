@@ -79,7 +79,8 @@ pub(crate) fn not_history(column: &str) -> String {
 /// application's name takes; and gh-ost's changelog, checkpoint and cut-over sentry, each by its name
 /// and its own definition. A copy of an application's table a tool leaves (gh-ost's `_<t>_del`,
 /// pt-online-schema-change's `_<t>_old`) is told by its name alone, which an application may take, so
-/// it is read as any other. They are read and matched here, outside the queries that leave them out:
+/// it is read as any other. The project's `migrate.exclude.tables` names more, in any case. They are
+/// read and matched here, outside the queries that leave them out:
 /// Vitess refuses a subquery correlated with an outer query on `information_schema`.
 pub(crate) async fn mysql_tool_tables(db: &mut Db) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Mysql {
@@ -95,12 +96,17 @@ pub(crate) async fn mysql_tool_tables(db: &mut Db) -> Result<Vec<String>, Error>
         .map(|r| r.text("n").to_string())
         .collect();
     let tables = db.rows("select table_name as n, table_comment as c from information_schema.tables where table_schema = database()").await?;
+    let exclude = crate::exclude::current();
+    // The project's list names a table as the server compares its names: in any case where it folds
+    // them (`lower_case_table_names` 1 or 2), else in its own.
+    let fold = exclude.tables.is_empty() || db.rows("select @@lower_case_table_names as l").await.ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
     Ok(tables
         .iter()
         .filter(|r| {
             let (name, comment) = (r.text("n"), r.text("c"));
             let ghost = |suffix: &str| name.len() > suffix.len() + 1 && name.starts_with('_') && name.ends_with(suffix);
             VITESS.is_match(name)
+                || exclude.tables.iter().any(|p| crate::exclude::matches(p, name, fold))
                 || (ghost("_ghc") && comment == "gh-ost changelog")
                 || (ghost("_del") && comment == "ghost-cut-over-sentry")
                 || (ghost("_ghk") && checkpoints.contains(name))
@@ -130,7 +136,7 @@ pub(crate) fn mysql_project(column: &str, tools: &[String]) -> String {
 /// Each tool cuts its copy's name to MySQL's 64 characters, and pt-online-schema-change puts up to ten
 /// underscores before it, so the body is held to the copy's name as far as every such cut keeps it.
 /// Each is told by its name and the copy its body names; one named so that writes elsewhere is the
-/// project's.
+/// project's. None the project's `migrate.exclude.triggers` names is either.
 pub(crate) fn mysql_project_trigger(tools: &[String]) -> String {
     format!(
         "{} and not ((trigger_name like 'pt!_osc!_%' escape '!' or trigger_name like 'rt!_pt!_osc!_%' escape '!')
@@ -138,9 +144,28 @@ pub(crate) fn mysql_project_trigger(tools: &[String]) -> String {
             and (upper(action_statement) like '%DELETE IGNORE FROM%' or upper(action_statement) like '%REPLACE INTO%')
             and (locate(left(concat('_', lower(event_object_table), '_new'), 55), lower(action_statement)) > 0 or locate(left(concat('_', lower(event_object_table), '_old'), 55), lower(action_statement)) > 0))
           and not ((trigger_name like 'lhmt!_ins!_%' escape '!' or trigger_name like 'lhmt!_upd!_%' escape '!' or trigger_name like 'lhmt!_del!_%' escape '!')
-            and locate(left(concat('lhmn_', lower(event_object_table)), 64), lower(action_statement)) > 0)",
-        mysql_project("event_object_table", tools)
+            and locate(left(concat('lhmn_', lower(event_object_table)), 64), lower(action_statement)) > 0)
+          and not {}",
+        mysql_project("event_object_table", tools),
+        crate::exclude::named("trigger_name", &crate::exclude::current().triggers)
     )
+}
+
+/// A condition on an `information_schema.routines` row that holds for every routine of the project's:
+/// none the project's `migrate.exclude.functions` or `.procedures` names.
+pub(crate) fn mysql_project_routine() -> String {
+    let exclude = crate::exclude::current();
+    format!(
+        "not (routine_type = 'FUNCTION' and {}) and not (routine_type = 'PROCEDURE' and {})",
+        crate::exclude::named("routine_name", &exclude.functions),
+        crate::exclude::named("routine_name", &exclude.procedures)
+    )
+}
+
+/// A condition on an `information_schema.events` row that holds for every event of the project's:
+/// none the project's `migrate.exclude.events` names.
+pub(crate) fn mysql_project_event() -> String {
+    format!("not {}", crate::exclude::named("event_name", &crate::exclude::current().events))
 }
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
@@ -166,26 +191,42 @@ pub const PG_TOOL_TABLES: &[&str] = &[
     "attrep_wal_heartbeat",
 ];
 
-/// Whether the `pg_class` row `c` is another tool's table: one of [`PG_TOOL_TABLES`], or one defined
-/// as its tool makes it ([`pg_tool_table`]). Each is told by its name or definition alone, never by
-/// what refers to it, so that whether a table is the project's never changes with a publication or a
-/// view that names it.
-fn pg_tool_relation(c: &str) -> String {
+/// Whether the `pg_class` row `c` is another tool's table: one of [`PG_TOOL_TABLES`], one defined as
+/// its tool makes it ([`pg_tool_table`]), or, where `listed`, one the project's
+/// `migrate.exclude.tables` names. Each is told by its name or definition alone, never by what refers
+/// to it, so that whether a table is the project's never changes with a publication or a view that
+/// names it.
+fn pg_tool_relation(c: &str, listed: bool) -> String {
     let tools = PG_TOOL_TABLES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
-    format!("(lower({c}.relname) in ({tools}) or {})", pg_tool_table(c))
+    if !listed {
+        return format!("(lower({c}.relname) in ({tools}) or {})", pg_tool_table(c));
+    }
+    // A relation's own name, or that of the partitioned table it is a partition of, at any depth. A
+    // partition whose own name is listed and whose table's isn't is refused as a session opens
+    // ([`crate::exclude::pg_partitions_left_out_alone`]), since a wipe empties a partitioned table and
+    // a reset drops it, with every partition. A composite type shares the relations' names, and is none.
+    let named = |oid: &str| crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = {oid})"));
+    let (own, root) = (named(&format!("{c}.oid")), named(&format!("coalesce(pg_partition_root({c}.oid), {c}.oid)")));
+    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and ({own} or {root}))", pg_tool_table(c))
 }
 
 /// Whether the `pg_class` row `c` is no history table, no table of another tool's
 /// ([`pg_tool_relation`]), and comes with none: such a table's indexes, its sequences (`serial` or
 /// identity) and its TOAST table go with it.
 pub(crate) fn pg_not_history(c: &str) -> String {
+    pg_not_history_of(c, true)
+}
+
+/// [`pg_not_history`], with the tables the project's `migrate.exclude` names counted as the
+/// project's where not `listed`.
+fn pg_not_history_of(c: &str, listed: bool) -> String {
     format!(
         "({} and not exists (select 1 from pg_depend hd join pg_class ht on ht.oid = hd.refobjid where hd.classid = 'pg_class'::regclass and hd.objid = {c}.oid and hd.refclassid = 'pg_class'::regclass and hd.deptype in ('a', 'i') and (lower(ht.relname) in ({}) or {}))
           and not {})",
         not_history(&format!("{c}.relname")),
         history_names(),
-        pg_tool_relation("ht"),
-        pg_tool_relation(c)
+        pg_tool_relation("ht", listed),
+        pg_tool_relation(c, listed)
     )
 }
 
@@ -205,11 +246,12 @@ fn pg_tool_table(c: &str) -> String {
 /// `hdb_views`, which Hasura 1 kept), Neon's `neon_migration` and the `neon` schema of its extension,
 /// Bucardo's `bucardo`, a Slony cluster's `_<cluster>`, and Zero's: its app's schema, each shard's
 /// `<app>_<n>`, and the shard's `/cdc` and `/cvr`. Each but Hasura's is told by what it holds, since
-/// a project may name a schema of its own so. The schemas are found once, in a subquery of their
+/// a project may name a schema of its own so. So is every schema the project's `migrate.exclude.schemas`
+/// names. The schemas are found once, in a subquery of their
 /// own, which a read hashes rather than run for each row it reads.
 macro_rules! pg_tool_schema {
     () => {
-        "n.nspname in (select tsch.nspname from pg_namespace tsch where tsch.nspname in ('hdb_catalog', 'hdb_views')
+        "(n.nspname in (select tsch.nspname from pg_namespace tsch where tsch.nspname in ('hdb_catalog', 'hdb_views')
           or tsch.nspname = 'neon_migration' and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'migration_id')
           or tsch.nspname = 'neon' and exists (select 1 from pg_extension tx where tx.extnamespace = tsch.oid and tx.extname = 'neon')
           or tsch.nspname = 'bucardo' and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'bucardo_delta_names')
@@ -217,12 +259,13 @@ macro_rules! pg_tool_schema {
           or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'replicas')
           or exists (select 1 from pg_namespace tz where tsch.nspname in (tz.nspname || '/cdc', tz.nspname || '/cvr')
             and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'replicas'))
-          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))"
+          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))
+          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n')))"
     };
 }
 
 /// Whether the schema named by `nspname`, an expression, is another tool's ([`pg_tool_schema`]).
-fn pg_tool_schema(nspname: &str) -> String {
+pub(crate) fn pg_tool_schema(nspname: &str) -> String {
     pg_tool_schema!().replace("n.nspname", nspname)
 }
 
@@ -240,12 +283,23 @@ pub(crate) fn pg_left_out_relation(c: &str, n: &str) -> String {
 
 /// Whether the trigger `tg` (a `pg_trigger` row), on a table of the project's, is another tool's: one
 /// that runs a function in another tool's schema (Hasura's `notify_hasura_…`, Bucardo's, a Slony
-/// cluster's), or Londiste's `_londiste_…`, which runs a function of PgQ's extension.
+/// cluster's), Londiste's `_londiste_…`, which runs a function of PgQ's extension, or one the
+/// project's `migrate.exclude.triggers` names.
 pub(crate) fn pg_tool_trigger(tg: &str) -> String {
     format!(
-        "exists (select 1 from pg_proc tp join pg_namespace tf on tf.oid = tp.pronamespace where tp.oid = {tg}.tgfoid and ({}
-           or {tg}.tgname like '\\_londiste\\_%' and exists (select 1 from pg_depend te join pg_extension tx on tx.oid = te.refobjid where te.classid = 'pg_proc'::regclass and te.objid = tp.oid and te.deptype = 'e' and tx.extname = 'pgq')))",
-        pg_tool_schema("tf.nspname")
+        "(exists (select 1 from pg_proc tp join pg_namespace tf on tf.oid = tp.pronamespace where tp.oid = {tg}.tgfoid and ({}
+           or {tg}.tgname like '\\_londiste\\_%' and exists (select 1 from pg_depend te join pg_extension tx on tx.oid = te.refobjid where te.classid = 'pg_proc'::regclass and te.objid = tp.oid and te.deptype = 'e' and tx.extname = 'pgq')))
+         or {})",
+        pg_tool_schema("tf.nspname"),
+        // A partition's copy of a trigger takes its name, and goes with the trigger it was copied
+        // from, on whichever table that was made.
+        crate::exclude::pg_named(
+            "triggers",
+            &format!(
+                "(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace
+                  where trc.oid = (with recursive up (parent, rel) as (select {tg}.tgparentid, {tg}.tgrelid union all select tu.tgparentid, tu.tgrelid from pg_trigger tu join up on tu.oid = up.parent) select rel from up where parent = 0)) || '.' || {tg}.tgname"
+            )
+        )
     )
 }
 
@@ -261,7 +315,7 @@ pub(crate) fn pg_published(c: &str, n: &str) -> String {
 /// declares stays its own whatever a tool adds to it; one that lists another tool's table or covers
 /// its schema is refused by init instead.
 pub(crate) fn pg_tool_publication(p: &str) -> String {
-    zero_publication(p)
+    format!("({} or {})", zero_publication(p), crate::exclude::pg_named("publications", &format!("{p}.pubname")))
 }
 
 /// Whether the publication `p` (a `pg_publication` row) is one of Zero's: `_<app>_metadata_<n>` or
@@ -278,9 +332,15 @@ fn zero_publication(p: &str) -> String {
 const PG_TOOL_DDL_FUNCTIONS: &str = "('awsdms_intercept_ddl', 'attrep_intercept_ddl')";
 
 /// Whether the routine `p` (a `pg_proc` row) is another tool's: one of [`PG_TOOL_DDL_FUNCTIONS`],
-/// returning `event_trigger`.
+/// returning `event_trigger`, or one the project's `migrate.exclude.functions` or `.procedures` names,
+/// every overload of it.
 pub(crate) fn pg_tool_function(p: &str) -> String {
-    format!("({p}.proname in {PG_TOOL_DDL_FUNCTIONS} and {p}.prorettype = 'event_trigger'::regtype)")
+    let name = format!("((select trn.nspname from pg_namespace trn where trn.oid = {p}.pronamespace) || '.' || {p}.proname)");
+    format!(
+        "({p}.proname in {PG_TOOL_DDL_FUNCTIONS} and {p}.prorettype = 'event_trigger'::regtype or {p}.prokind <> 'p' and {} or {p}.prokind = 'p' and {})",
+        crate::exclude::pg_named("functions", &name),
+        crate::exclude::pg_named("procedures", &name)
+    )
 }
 
 /// Whether the event trigger `et` (a `pg_event_trigger` row) is another tool's: one that runs a
@@ -288,9 +348,10 @@ pub(crate) fn pg_tool_function(p: &str) -> String {
 /// [`PG_TOOL_DDL_FUNCTIONS`] under its own name.
 pub(crate) fn pg_tool_event_trigger(et: &str) -> String {
     format!(
-        "exists (select 1 from pg_proc tp join pg_namespace tf on tf.oid = tp.pronamespace where tp.oid = {et}.evtfoid and ({} or {et}.evtname = tp.proname and {}))",
+        "(exists (select 1 from pg_proc tp join pg_namespace tf on tf.oid = tp.pronamespace where tp.oid = {et}.evtfoid and ({} or {et}.evtname = tp.proname and {})) or {})",
         pg_tool_schema("tf.nspname"),
-        pg_tool_function("tp")
+        pg_tool_function("tp"),
+        crate::exclude::pg_named("event_triggers", &format!("{et}.evtname"))
     )
 }
 
@@ -307,8 +368,35 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
             and not (hd.classid = 'pg_proc'::regclass and hd.objid in (select tp.oid from pg_proc tp where {})))
           and not exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind in ('r', 'p', 'v', 'm', 'f', 'S', 'c') and {kept}))",
         pg_tool_function("tp"),
-        kept = pg_not_history("hc")
+        // The tables the project's list names leave their schema the project's: it names a schema
+        // to leave out under `schemas`.
+        kept = pg_not_history_of("hc", false)
     )
+}
+
+/// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
+/// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
+/// them, and the migrations make it again, which it refuses while it stands.
+#[cfg(feature = "cli")]
+pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
+    if db.dialect() != Dialect::Postgres {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .rows(&format!(
+            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {} and {}
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
+                or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
+            order by 1",
+            not_extension("pg_namespace", "n"),
+            // As a reset plans its drops: a platform's schema is none of the project's.
+            not_platform_schema("n"),
+            pg_not_history_schema("n"),
+            pg_not_history("lc"),
+            pg_tool_function("lp")
+        ))
+        .await?;
+    Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
 /// A condition on a `sqlite_schema` or `pragma_table_list` row's `name` that holds for every object
@@ -361,21 +449,39 @@ fn wrangler_history() -> String {
 /// replicates the file.
 const SQLITE_TOOL_TABLES: &[&str] = &["_litestream_seq", "_litestream_lock"];
 
+/// Whether `tbl` names a table the project's list names, or a table SQLite keeps for one of those
+/// that is a virtual table (FTS5's `<table>_data`, `_idx` and the rest), which goes with it: SQLite
+/// reads a shadow table's own as the name up to its last `_`.
+fn sqlite_listed(tbl: &str, tables: &[String]) -> String {
+    if tables.is_empty() {
+        return "false".into();
+    }
+    format!(
+        "({} or {tbl} in (select st.name from pragma_table_list st where st.type = 'shadow' and exists (select 1 from sqlite_schema vt where vt.type = 'table' and vt.sql like 'create virtual table%' and {}
+           and substr(st.name, 1, length(vt.name) + 1) = vt.name || '_' and instr(substr(st.name, length(vt.name) + 2), '_') = 0)))",
+        crate::exclude::named(tbl, tables),
+        crate::exclude::named("vt.name", tables)
+    )
+}
+
 /// A condition on a `sqlite_schema` or `pragma_table_list` row, whose own name is in `name` and its
 /// table's in `tbl`, that holds for every object of the project's and for none that SQLite, a
 /// platform or another tool keeps for itself: SQLite's own (`sqlite_` and anything after it, in any
 /// case, which SQLite refuses to make), Cloudflare's in a file of its runtime (`_cf_`, in any case),
-/// Turso's engine's, a libSQL vector index's, Litestream's, and a history table and what comes with
-/// it, Wrangler's among them. Every catalog, diff, dump and wipe of a SQLite database reads its
-/// objects through this one condition. In a pattern `_` stands for any character, so each prefix is
-/// matched with it escaped: a table of the project's named `sqlites` is its own.
+/// Turso's engine's, a libSQL vector index's, Litestream's, a history table and what comes with it,
+/// Wrangler's among them, and the tables the project's `migrate.exclude` names, with all on them
+/// ([`sqlite_listed`]). Every catalog, diff, dump and wipe of a SQLite database reads its objects
+/// through this one condition. In a pattern `_` stands for any character, so each prefix is matched
+/// with it escaped: a table of the project's named `sqlites` is its own.
 pub(crate) fn sqlite_project(tbl: &str) -> String {
+    let exclude = crate::exclude::current();
     let tools = SQLITE_TOOL_TABLES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
     format!(
-        r"name not like 'sqlite\_%' escape '\' and {tbl} not like 'sqlite\_%' escape '\' and not (({tbl} like '\_cf\_%' escape '\' or name like '\_cf\_%' escape '\') and {}) and name {NOT_TURSO_OWN} and {tbl} {NOT_TURSO_OWN} and lower({tbl}) not in ({tools}) and {} and {tbl} not in ({}) and {NOT_LIBSQL_VECTOR_OWN}",
+        r"name not like 'sqlite\_%' escape '\' and {tbl} not like 'sqlite\_%' escape '\' and not (({tbl} like '\_cf\_%' escape '\' or name like '\_cf\_%' escape '\') and {}) and name {NOT_TURSO_OWN} and {tbl} {NOT_TURSO_OWN} and lower({tbl}) not in ({tools}) and {} and {tbl} not in ({}) and {NOT_LIBSQL_VECTOR_OWN} and not {}",
         cloudflare_file(),
         not_history(tbl),
-        wrangler_history()
+        wrangler_history(),
+        sqlite_listed(tbl, &exclude.tables)
     )
 }
 
@@ -666,7 +772,10 @@ pub async fn user_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
-pub(crate) const PG_USER_NS: &str = concat!(r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ", pg_tool_schema!());
+pub(crate) const PG_USER_NS: &str = concat!(
+    r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ",
+    pg_tool_schema!()
+);
 
 /// [`PG_USER_NS`] of the schema `nspname` names, an expression: a temporary schema's objects are its
 /// session's, and gone when it ends, so no fingerprint a run stores may hold them.
@@ -674,11 +783,12 @@ pub(crate) fn pg_user_ns(nspname: &str) -> String {
     PG_USER_NS.replace("n.nspname", nspname)
 }
 
-/// Whether the statistics object `x` (a `pg_statistic_ext` row) is on no temporary table: one is made
-/// in the schema its name gives, the first of the search path unless it names one, and goes with its
-/// table when the session ends.
-pub(crate) fn on_no_temporary_table(x: &str) -> String {
-    format!("not exists (select 1 from pg_class xt where xt.oid = {x}.stxrelid and xt.relpersistence = 't')")
+/// Whether the statistics object `x` (a `pg_statistic_ext` row) is on a table every read keeps: on no
+/// temporary table (one is made in the schema its name gives, the first of the search path unless it
+/// names one, and goes with its table when the session ends), and on no relation every comparison
+/// leaves out ([`pg_left_out_relation`]), which goes with all it carries, wherever that is.
+pub(crate) fn on_a_kept_table(x: &str) -> String {
+    format!("not exists (select 1 from pg_class xt join pg_namespace xn on xn.oid = xt.relnamespace where xt.oid = {x}.stxrelid and (xt.relpersistence = 't' or {}))", pg_left_out_relation("xt", "xn"))
 }
 
 /// The roles a hosting platform creates its own objects as: what they own is the platform's, never
@@ -896,7 +1006,8 @@ pub(crate) async fn platform_owners(db: &mut Db) -> Result<Vec<String>, Error> {
 /// platform's owner owns is the platform's only in a schema of the platform's or in `pg_catalog`
 /// (Azure's `pgaadauth`).
 pub(crate) fn project_extension(x: &str, n: &str) -> String {
-    format!("({} or {})", not_platform(&format!("{x}.extowner")), in_project_schema(n))
+    // One in a schema the project's `migrate.exclude` names goes with it.
+    format!("(({} or {}) and not {})", not_platform(&format!("{x}.extowner")), in_project_schema(n), crate::exclude::pg_named("schemas", &format!("{n}.nspname")))
 }
 
 /// Whether the schema `n` (a `pg_namespace` row) holds the project's extensions, by its owner alone:
@@ -1257,7 +1368,7 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
 async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
     let ns = PG_USER_NS;
-    let (kept_s, kept_sx, kept_x) = (on_no_temporary_table("s"), on_no_temporary_table("sx"), on_no_temporary_table("x"));
+    let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
@@ -1528,7 +1639,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     for r in db
         .rows(&format!(
             "select format('%I.%I', n.nspname, c.relname) as name, pg_get_viewdef(c.oid, false) as def
-            from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and {ns} and {} and {}",
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and {ns} and {} and {} and {}",
+            pg_not_history("c"),
             not_extension("pg_class", "c"),
             project_relation("c", "n")
         ))
@@ -2054,10 +2166,11 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
 /// the mode for it), and an index whose keys are disabled.
 async fn mysql_unmodeled(db: &mut Db) -> Result<Vec<String>, Error> {
     let tools = mysql_tool_tables(db).await?;
+    let (routines, events) = (mysql_project_routine(), mysql_project_event());
     let sql = format!(
-        "select lower(routine_type) as kind, routine_name as name, sql_mode as mode from information_schema.routines where routine_schema = database() and sql_mode <> @@global.sql_mode
+        "select lower(routine_type) as kind, routine_name as name, sql_mode as mode from information_schema.routines where routine_schema = database() and sql_mode <> @@global.sql_mode and {routines}
         union all select 'trigger', trigger_name, sql_mode from information_schema.triggers where trigger_schema = database() and sql_mode <> @@global.sql_mode and {}
-        union all select 'event', event_name, sql_mode from information_schema.events where event_schema = database() and sql_mode <> @@global.sql_mode
+        union all select 'event', event_name, sql_mode from information_schema.events where event_schema = database() and sql_mode <> @@global.sql_mode and {events}
         order by 1, 2",
         mysql_project_trigger(&tools)
     );
@@ -2080,7 +2193,7 @@ pub(crate) fn runner() -> String {
 /// extension or a platform owns, and no history table's or another tool's.
 pub(crate) fn owned_objects() -> String {
     let ns = PG_USER_NS;
-    let kept_x = on_no_temporary_table("x");
+    let kept_x = on_a_kept_table("x");
     [
         // A sequence a column owns (`serial`) has its table's owner, and moves with it; a partition
         // has an owner of its own.
@@ -2278,11 +2391,12 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         params.entry(p.text("routine").to_string()).or_default().push(text);
     }
     for r in db
-        .rows(
+        .rows(&format!(
             "select routine_name as n, specific_name as routine, routine_type as type, dtd_identifier as ret, character_set_name as charset, routine_definition as def, is_deterministic as det,
               sql_data_access as access, security_type as sec, routine_comment as comment
-            from information_schema.routines where routine_schema = database()",
-        )
+            from information_schema.routines where routine_schema = database() and {}",
+            mysql_project_routine()
+        ))
         .await?
     {
         if !r.text("comment").is_empty() {
@@ -2318,8 +2432,8 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // replays of one `at current_timestamp + interval 1 day`.
     for r in db
         .rows(
-            "select event_name as n, event_type as type, interval_value as every, interval_field as unit, ends as ends, on_completion as completion, status as status, event_definition as body, event_comment as comment
-            from information_schema.events where event_schema = database() and event_type <> 'ONE TIME'",
+            &format!("select event_name as n, event_type as type, interval_value as every, interval_field as unit, ends as ends, on_completion as completion, status as status, event_definition as body, event_comment as comment
+            from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", mysql_project_event()),
         )
         .await?
     {
@@ -2440,6 +2554,10 @@ pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>,
     }
     let me = db.rows("select current_user() as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let (my_user, my_host) = me.rsplit_once('@').unwrap_or((me.as_str(), ""));
+    // A left-out table's privileges, and a left-out routine's, go with it.
+    let tools = mysql_tool_tables(db).await?;
+    let fold = tools.is_empty() || db.rows("select @@lower_case_table_names as l").await.ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
+    let exclude = crate::exclude::current();
     let mut out = Vec::new();
     for r in &rows {
         let (user, host, name) = (r.text("u"), r.text("h"), r.text("n"));
@@ -2451,6 +2569,14 @@ pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>,
             "procedure" => "procedure",
             _ => "function",
         };
+        let left_out = match kind {
+            "table" => tools.iter().any(|t| if fold { t.eq_ignore_ascii_case(name) } else { t == name }),
+            "procedure" => exclude.procedures.iter().any(|p| crate::exclude::matches(p, name, true)),
+            _ => exclude.functions.iter().any(|p| crate::exclude::matches(p, name, true)),
+        };
+        if left_out {
+            continue;
+        }
         for p in r.text("p").split(',').filter(|p| !p.is_empty()) {
             let privilege = if p.eq_ignore_ascii_case("grant") { "grant option".to_string() } else { p.to_ascii_lowercase() };
             out.push(MysqlGrant { user: user.into(), host: host.into(), kind, name: name.into(), column: r.get("c").map(String::from), privilege });

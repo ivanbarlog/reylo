@@ -31,6 +31,10 @@ pub struct Options {
     pub root: PathBuf,
     /// The project's files as a build holds them, read in place of `dir`, `schema` and `lock`.
     pub embedded: Option<std::sync::Arc<Embedded>>,
+    /// What every read leaves out, the project file's `migrate.exclude`. A command reads it from
+    /// [`crate::exclude::scope`], which the binary and the host's runs open around it; a command called
+    /// on its own runs inside one.
+    pub exclude: reylo_engine_core::config::Exclude,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -113,6 +117,10 @@ pub struct HostRun {
 /// `reylo migrate deploy` on a database the host connects, with the files `opts` holds. The run's
 /// lock is released before it answers, since the host's connection outlives the run.
 pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, true).await
+}
+
+async fn deploy_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -128,6 +136,10 @@ pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
 
 /// `reylo migrate status` on a database the host connects, with the files `opts` holds.
 pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, false).await
+}
+
+async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -136,6 +148,50 @@ pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
         })
         .await;
     Ok(HostRun { code: code?, lines, problems: held.problems.iter().map(Problem::json).collect(), result: held.result })
+}
+
+/// Runs `run` with what the project leaves out ([`Options::exclude`]): every read takes it from the
+/// scope, and a Postgres session from its settings, which are taken off again once the run ends,
+/// since the host's connection outlives it.
+async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, Error> {
+    crate::exclude::check(&opts.exclude, db.dialect()).map_err(Error::new)?;
+    // Every list, so that one an earlier run left on the host's session, cut short, is replaced.
+    let pg = db.dialect() == Dialect::Postgres;
+    if pg {
+        if let Some(set) = crate::exclude::pg_settings(&opts.exclude, true) {
+            db.exec(&set).await?;
+        }
+    }
+    let result = match partitions_named_alone(db, opts).await {
+        Ok(()) => {
+            // Boxed, so that a host's own stack holds none of the run.
+            let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
+            crate::exclude::scope(opts.exclude.clone(), run).await
+        }
+        Err(e) => Err(e),
+    };
+    if pg && !opts.exclude.is_empty() {
+        if let Some(clear) = crate::exclude::pg_settings(&Default::default(), true) {
+            let cleared = db.exec(&clear).await;
+            if result.is_ok() {
+                cleared?;
+            }
+        }
+    }
+    result
+}
+
+/// The refusal of a partition the project's lists leave out without its partitioned table
+/// ([`crate::exclude::pg_partitions_left_out_alone`]), on a Postgres host's session.
+async fn partitions_named_alone(db: &mut Db, opts: &Options) -> Result<(), Error> {
+    if db.dialect() != Dialect::Postgres || !crate::exclude::may_leave_out_partitions(&opts.exclude) {
+        return Ok(());
+    }
+    let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_left_out_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
+    match crate::exclude::partition_refusal(&named) {
+        Some(refusal) => Err(Error::new(refusal)),
+        None => Ok(()),
+    }
 }
 
 /// The host's runs are `Send`, so an app can spawn one, or await it in a handler.
@@ -604,7 +660,11 @@ async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> 
     for line in fingerprinted(lines, db.dialect()) {
         digest.part(line.as_bytes());
     }
-    Ok(format!("{}:{version}:{}", crate::cache::reader_id(), crate::cache::hex(&digest.finish())))
+    // What the project leaves out is part of how the database was read: a fingerprint read with
+    // another list compares with none.
+    let left_out = crate::exclude::digest(&crate::exclude::current());
+    let reader = if left_out.is_empty() { crate::cache::reader_id() } else { format!("{}+{left_out}", crate::cache::reader_id()) };
+    Ok(format!("{reader}:{version}:{}", crate::cache::hex(&digest.finish())))
 }
 
 async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Error> {
@@ -3757,9 +3817,10 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
     }
 }
 
-/// The refusal of what the project has that uses a table every comparison leaves out, a history table
-/// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
-/// default that takes one's sequence, a publication that lists one or covers another tool's schema
+/// The refusal of what the project has that uses an object every comparison leaves out, a history
+/// table, another tool's or one the project's `migrate.exclude` names: a view that reads one, a
+/// foreign key to one, a routine whose body reads one, a default that takes one's sequence or calls
+/// one's function, a trigger that runs one, a publication that lists one or covers another tool's schema
 /// (whose next change would replace its list, and drop them from it), each as the catalog reads it (an extension's or a platform's own
 /// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
@@ -3780,31 +3841,71 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             } else {
                 String::new()
             };
+            // What of the project's depends on a left-out object, `hc` in `from`: a view's rule, a
+            // constraint, a default, a trigger, a policy, an index, a table (a column's type, a parent
+            // it inherits), a domain or a routine of the project's.
+            let users = |from: &str, class: &str, left_out: &str, apart: &str| {
+                format!(
+                    "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0)
+                        when co.contypid <> 0 then 'constraint ' || quote_ident(co.conname) || ' on type ' || format_type(co.contypid, null)
+                        else pg_describe_object(dd.classid, dd.objid, 0) end as what,
+                      pg_describe_object('{class}'::regclass, hc.oid, 0) as uses
+                    from {from}
+                      join pg_depend dd on dd.refclassid = '{class}'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
+                      left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
+                      left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
+                      left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
+                      left join pg_trigger tg on dd.classid = 'pg_trigger'::regclass and tg.oid = dd.objid
+                      left join pg_policy po on dd.classid = 'pg_policy'::regclass and po.oid = dd.objid
+                      left join pg_index ix on dd.classid = 'pg_class'::regclass and ix.indexrelid = dd.objid
+                      left join pg_class dr on dd.classid = 'pg_class'::regclass and dr.oid = dd.objid and ix.indexrelid is null
+                      left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
+                      left join pg_class dc on dc.oid = coalesce(rw.ev_class, nullif(co.conrelid, 0), ad.adrelid, tg.tgrelid, po.polrelid, ix.indrelid, dr.oid)
+                      left join pg_type dt on dc.oid is null and dt.oid = coalesce(case when dd.classid = 'pg_type'::regclass then dd.objid end, nullif(co.contypid, 0))
+                      join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace, dt.typnamespace)
+                    where {left_out} and {apart} and {}
+                      and (dc.oid is null or (not {} and {} and {})) and (tg.oid is null or (not tg.tgisinternal and not {}))
+                      and (pr.oid is null or (not {} and {} and {}))",
+                    crate::catalog::pg_user_ns("dn.nspname"),
+                    crate::catalog::pg_left_out_relation("dc", "dn"),
+                    crate::catalog::not_extension("pg_class", "dc"),
+                    crate::catalog::project_relation("dc", "dn"),
+                    crate::catalog::pg_tool_trigger("tg"),
+                    crate::catalog::pg_tool_function("pr"),
+                    crate::catalog::not_extension("pg_proc", "pr"),
+                    crate::catalog::not_platform("pr.proowner")
+                )
+            };
+            let relations = users("pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace", "pg_class", &crate::catalog::pg_left_out_relation("hc", "hn"), "dc.oid is distinct from hc.oid");
+            // A routine every comparison leaves out: another tool's, or in a schema another tool keeps,
+            // an extension's there among them.
+            let routines = users(
+                "pg_proc hc join pg_namespace hn on hn.oid = hc.pronamespace",
+                "pg_proc",
+                &format!("({} or {})", crate::catalog::pg_tool_function("hc"), crate::catalog::pg_tool_schema("hn.nspname")),
+                "pr.oid is distinct from hc.oid",
+            );
+            // A type every comparison leaves out: in a schema another tool keeps, or a left-out
+            // relation's row type, or an array of one.
+            let types = users(
+                "pg_type hc join pg_namespace hn on hn.oid = hc.typnamespace",
+                "pg_type",
+                &format!(
+                    "({} or exists (select 1 from pg_type te join pg_class tr on tr.oid = te.typrelid join pg_namespace trn on trn.oid = tr.relnamespace where te.oid in (hc.oid, hc.typelem) and {}))",
+                    crate::catalog::pg_tool_schema("hn.nspname"),
+                    crate::catalog::pg_left_out_relation("tr", "trn")
+                ),
+                "dc.oid is distinct from hc.typrelid",
+            );
             db.rows(&format!(
-                "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
-                  pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
-                from pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace
-                  join pg_depend dd on dd.refclassid = 'pg_class'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
-                  left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
-                  left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
-                  left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
-                  left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
-                  left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid)
-                  join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
-                where {} and dc.oid is distinct from hc.oid and {}
-                  and (dc.oid is null or (not {} and {} and {})) and (pr.oid is null or ({} and {}))
+                "{relations}
+                union all {routines}
+                union all {types}
                 union all select distinct pg_describe_object('pg_publication'::regclass, pb.oid, 0), pg_describe_object('pg_class'::regclass, pc.oid, 0)
                 from pg_publication_rel pbr join pg_publication pb on pb.oid = pbr.prpubid join pg_class pc on pc.oid = pbr.prrelid join pg_namespace pn on pn.oid = pc.relnamespace
                 where {} and coalesce((to_jsonb(pbr) ->> 'prexcept')::boolean, false) = false and not {} and {}
                 {covered}
                 order by 1, 2",
-                crate::catalog::pg_left_out_relation("hc", "hn"),
-                crate::catalog::pg_user_ns("dn.nspname"),
-                crate::catalog::pg_left_out_relation("dc", "dn"),
-                crate::catalog::not_extension("pg_class", "dc"),
-                crate::catalog::project_relation("dc", "dn"),
-                crate::catalog::not_extension("pg_proc", "pr"),
-                crate::catalog::not_platform("pr.proowner"),
                 crate::catalog::pg_left_out_relation("pc", "pn"),
                 crate::catalog::pg_tool_publication("pb"),
                 crate::catalog::not_platform("pb.pubowner")
@@ -3835,12 +3936,12 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     if uses.is_empty() {
         return Ok(vec![]);
     }
-    let mut problem = Problem::new("uses-left-out", "This database's schema uses tables Reylo leaves out");
+    let mut problem = Problem::new("uses-left-out", "This database's schema uses objects Reylo leaves out");
     for (what, used) in &uses {
         problem = problem.note(format!("{what} uses {used}"));
     }
     Ok(vec![problem
-        .note("Reylo leaves out migration tools' history tables and the tables other tools keep in a database, so init.sql can't make what uses them.")
+        .note("Reylo leaves out migration tools' history tables, what other tools keep in a database and what migrate.exclude in .reylo.yaml names, so init.sql can't make what uses them.")
         .fix("Drop or change each, then start again", &["reylo migrate init"])])
 }
 
@@ -5437,7 +5538,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
     // On MySQL, where a change is a migration per statement, a table a pending one made has no rows.
-    let made = if d == Dialect::Mysql { crate::locks::mysql_tables_made(pending.iter().map(|m| m.sql.as_str())) } else { Default::default() };
+    let mut made = BTreeSet::new();
     let alterer = crate::diff::alterer(shadows.db(lane)).await.ok();
     let mut before = crate::diff::read(shadows.db(lane)).await.ok();
     // The schema the target has, the one its migrations left: what is not in it has no rows there.
@@ -5468,14 +5569,18 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let watched = crate::locks::run_watched(shadows.db(lane), m).await;
         let watched = match watched {
             Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
-            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Vec::new()),
+            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
         };
-        let hazards = match watched {
+        let watched = match watched {
             Ok(found) => found,
             // The check already tried each pending migration: one that fails here says nothing more.
             Err(_) => break,
         };
-        out.extend(hazards.into_iter().filter(|h| !made.contains(&h.table.to_lowercase())).map(|h| (m.name.clone(), Finding::said(h.what))));
+        if d == Dialect::Mysql {
+            crate::locks::mysql_make_tables(&m.sql, &mut made);
+        }
+        let watched = watched.without(&made);
+        out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed) = losses(from, to, alterer.as_ref(), &m.sql, d);
@@ -7850,6 +7955,17 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     .await;
     shadows.finish().await;
     let (lines, target) = empty?;
+    let shared = crate::catalog::pg_schemas_holding_left_out(db).await?;
+    if !shared.is_empty() {
+        let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
+        for schema in &shared {
+            problem = problem.note(format!("schema {schema} holds another tool's objects, or what migrate.exclude in .reylo.yaml names"));
+        }
+        let problem = problem
+            .note("A reset drops every schema of the project's and the migrations make it again, which Postgres refuses while it holds them.")
+            .fix("Move them to a schema of their own that no migration makes, name it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
+        return Ok(refuse(&[problem], log));
+    }
     let counts = table_rows(db).await?;
     let d = db.dialect();
     // The extensions the project's files create go too: they create them again.
@@ -9709,25 +9825,28 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 None => vec![plan.runnable().map(|s| format!("{};", s.trim_end())).collect::<Vec<_>>().join("\n")],
             }
         };
-        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, Vec<crate::locks::Hazard>), Error> {
-            let mut hazards = Vec::new();
+        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
+            let mut watched = crate::locks::Watched::default();
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
                 match crate::locks::run_watched(db, &file).await {
-                    Ok(found) => hazards.extend(found),
-                    Err(e) => return Ok((Some(e.message), hazards)),
+                    Ok(found) => {
+                        watched.hazards.extend(found.hazards);
+                        watched.unknown.extend(found.unknown);
+                    }
+                    Err(e) => return Ok((Some(e.message), watched)),
                 }
             }
-            Ok((None, hazards))
+            Ok((None, watched))
         };
         let planned = plan.runnable().cloned().collect::<Vec<_>>().join(";\n");
         let pg_cron = shadows.before(c, &planned).await?;
-        let (mut failed, mut hazards) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
+        let (mut failed, mut watched) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
         failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
         // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
         if d == Dialect::Mysql {
             let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
-            hazards.retain(|h| !made.contains(&h.table.to_lowercase()));
+            watched = watched.without(&made);
         }
         let wanted = match shadows.lines(a).await? {
             Ok(lines) => lines,
@@ -9757,7 +9876,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     run(shadows.db(c2), &file).await?;
                 }
                 let pg_cron = shadows.before(c2, &planned).await?;
-                (failed, hazards) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
+                (failed, watched) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
                 failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
@@ -9773,10 +9892,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
             }
         }
-        if !hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
-            return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
+        if !watched.hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
+            return Ok(Err(vec![lock_problem(&watched.hazards, &asked, choices)]));
         }
-        for h in &hazards {
+        for h in watched.hazards.iter().chain(&watched.unknown) {
             notes.push(format!("  {} It {}", paint("yellow", "!"), h.what));
         }
         let split_files = split.as_ref().map(|files| files.len());
@@ -10571,7 +10690,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let history = db
                 .rows(&format!(
                     "select format('\"%s\".\"%s\"', replace(n.nspname, '\"', '\"\"'), replace(c.relname, '\"', '\"\"')) as p
-                    from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and {} and not {}",
+                    from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S', 'v', 'm', 'f') and {} and not {}",
                     crate::catalog::PG_USER_NS,
                     crate::catalog::pg_not_history("c")
                 ))
@@ -10602,8 +10721,9 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 .rows(&format!(
                     "select format('%s %s', c.relname, tg.tgname) as name, 'TRIGGER' as kind, n.nspname as schema, format('TRIGGER %s ON %s', quote_ident(tg.tgname), quote_ident(c.relname)) as labelled
                        from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and {}
-                     union all select format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)), 'FUNCTION', n.nspname, format('FUNCTION %s(%s)', quote_ident(p.proname), pg_get_function_identity_arguments(p.oid))
-                       from pg_proc p join pg_namespace n on n.oid = p.pronamespace where {}
+                     union all select format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)), k.kind, n.nspname, format('%s %s(%s)', k.kind, quote_ident(p.proname), pg_get_function_identity_arguments(p.oid))
+                       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                         cross join lateral (select case p.prokind when 'p' then 'PROCEDURE' when 'a' then 'AGGREGATE' else 'FUNCTION' end as kind) k where {}
                      union all select et.evtname, 'EVENT TRIGGER', '-', format('EVENT TRIGGER %s', quote_ident(et.evtname)) from pg_event_trigger et where {}",
                     crate::catalog::pg_tool_trigger("tg"),
                     crate::catalog::pg_tool_function("p"),
@@ -10883,7 +11003,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             }
             // Routines before the views, which may call a function: MySQL resolves what a routine's body
             // names only when it runs, so a routine may come before the views and tables it reads.
-            for r in db.rows("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database()").await? {
+            for r in db.rows(&format!("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database() and {}", crate::catalog::mysql_project_routine())).await? {
                 let kind = r.text("t");
                 let row = db.rows(&format!("show create {} `{}`", kind.to_lowercase(), r.text("n"))).await?;
                 let column = if kind == "PROCEDURE" { "Create Procedure" } else { "Create Function" };
@@ -10910,7 +11030,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("SQL Original Statement")).unwrap_or_default(), "")));
             }
             // Recurring events, as the catalog reads them: a one-time event is gone once it fires.
-            for r in db.rows("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME'").await? {
+            for r in db.rows(&format!("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", crate::catalog::mysql_project_event())).await? {
                 let row = db.rows(&format!("show create event `{}`", r.text("n"))).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("Create Event")).unwrap_or_default(), "")));
             }

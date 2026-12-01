@@ -1132,7 +1132,18 @@ export const SCENARIOS: Scenario[] = [
       const row = (await call(ctx, q.typed, client)) as Record<string, unknown>;
       const strict = (c: string) => (ROUND_TRIP_ARRAYS.has(c) && Array.isArray(row[c]) ? (row[c] as unknown[]).filter((x) => x !== null) : row[c]);
       const params = Object.fromEntries([...Object.keys(ROUND_TRIP[d]).map((c) => [c, strict(c)]), ["id", 1]]);
-      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null ? null : true])), "each column equal to the value it returned");
+      // libSQL binds no infinity, and refuses one with its own error: the REAL's infinity goes back in as null.
+      const noInfinity = d === "sqlite" && /^(@libsql\/|drizzle-orm \(libsql\))/.test(ctx.job.pkg);
+      if (noInfinity) {
+        try {
+          await call(ctx, q.roundTrip, client, params);
+          throw new Mismatch("libSQL took the REAL's infinity as a parameter");
+        } catch (e) {
+          if (!(e instanceof Error && /Only finite numbers/.test(e.message))) throw e instanceof Mismatch ? e : new Mismatch(`not libSQL's refusal of an infinity: ${describe(e)}`);
+        }
+        params.inf = null;
+      }
+      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : true])), "each column equal to the value it returned");
       const withNulls = Object.keys(ROUND_TRIP[d]).find((c) => ROUND_TRIP_ARRAYS.has(c) && Array.isArray(row[c]) && (row[c] as unknown[]).includes(null));
       if (withNulls) {
         try {
@@ -1175,7 +1186,9 @@ export const SCENARIOS: Scenario[] = [
       } else if (d === "sqlite") {
         const { doc } = (await call(ctx, q.infiniteJson, client)) as { doc: unknown };
         typedEq(doc, { n: -Infinity, r: Infinity }, "the document built");
-        typedEq(await call(ctx, q.infiniteBack, client, { doc, zx: -0 }), { doc: { n: -Infinity, r: Infinity }, zx: d1Json(ctx) ? 0 : -0 }, "the infinities passed back, and -0");
+        // sqlite3 (and the sqlite package over it), Turso's engine, sql.js and SQLite Wasm bind -0 as the INTEGER 0.
+        const zeroAsInteger = d1Json(ctx) || /^(sqlite3?|sql\.js|@sqlite\.org\/sqlite-wasm)$|^@tursodatabase\//.test(ctx.job.pkg);
+        typedEq(await call(ctx, q.infiniteBack, client, { doc, zx: -0 }), { doc: { n: -Infinity, r: Infinity }, zx: zeroAsInteger ? 0 : -0 }, "the infinities passed back, and -0");
       } else {
         typedEq(await call(ctx, q.zeroBack, client, { doc: { z: -0 } }), { doc: true }, "-0 inside the document");
       }

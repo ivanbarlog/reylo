@@ -1,5 +1,5 @@
 {
-  "at": "2026-11-23",
+  "at": "2026-11-30",
   "tools": {
     "reylo": {
       "name": "Reylo Migrate",
@@ -80,7 +80,7 @@
       }
     },
     "prisma": {
-      "name": "Prisma",
+      "name": "Prisma 7",
       "version": "7.10.1",
       "cells": {
         "sql-schema": {
@@ -171,6 +171,97 @@
         "lockfile": {
           "state": "n",
           "note": "Prisma's `migration_lock.toml` holds only the database provider, so two branches' migrations merged in git without a conflict."
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "prisma8": {
+      "name": "Prisma 8",
+      "version": "8.0.0-rc.36",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "The schema is Prisma's own contract language, and `prisma contract emit` refuses a `.sql` contract, rejecting each SQL line as an invalid declaration."
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "n",
+          "note": "Prisma 8's contract has no computed column: `prisma contract infer` reads it as a plain `Int?`, `prisma migration plan` adds a plain `int4` column, and `prisma contract emit` refuses `@generated`."
+        },
+        "domains": {
+          "state": "n",
+          "note": "Prisma 8's contract has no domain: `prisma contract infer` refuses the column's type, and a raw column typed `positive_int` plans an `add column` that `prisma db migrate` fails to run, since nothing creates the domain."
+        },
+        "views": {
+          "state": "n",
+          "note": "Prisma 8's contract has no view: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `view` block."
+        },
+        "functions": {
+          "state": "n",
+          "note": "Prisma 8's contract has no function: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `function` block."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "Prisma 8's contract has no trigger: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `trigger` block."
+        },
+        "rls": {
+          "state": "y"
+        },
+        "extensions": {
+          "state": "y"
+        },
+        "grants": {
+          "state": "n",
+          "note": "Prisma 8's contract has no grant: `prisma contract infer` leaves it out, and `prisma migration plan` writes no operation for it."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "y"
+        },
+        "data-loss": {
+          "state": "y"
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "For a column a view reads, `prisma migration plan` writes a bare `alter column … type`, which `prisma db migrate` cannot run."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Prisma 8 writes a plain `create index` inside the migration's transaction, and `@@index` takes no `concurrently` argument."
+        },
+        "shadow": {
+          "state": "n",
+          "note": "Prisma 8 plans each migration without a database, and `prisma db migrate` ran it straight on the target, creating no other database."
+        },
+        "drift": {
+          "state": "p",
+          "note": "A hand change to a column the contract declares fails the check `prisma db migrate` runs after the migration, which rolls it back, but on a database with a hand-added column it ran the pending migration without a word."
+        },
+        "edited": {
+          "state": "p",
+          "note": "Only an `ops.json` edited by hand fails its hash check. A migration edited after production ran it and emitted again with `node migration.ts`, as Prisma's docs say, went unnoticed: `prisma db migrate` said it was already up to date."
+        },
+        "out-of-order": {
+          "state": "y"
+        },
+        "branch-switch": {
+          "state": "p",
+          "note": "After a switch, `prisma db migrate` refused with `MIGRATION.MARKER_MISMATCH`, and `prisma db update`, which its error names, took the database to this branch's contract, asking before it dropped the other branch's table, but it rewinds no migrations."
+        },
+        "lockfile": {
+          "state": "y"
         },
         "open-source": {
           "state": "y"

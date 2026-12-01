@@ -39,7 +39,7 @@
 //   libSQL's BigInt or digits, is its BigInt.
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
-import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, literalsAtMarks, takesFloat, type AnyClient as Client, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
 
 type AnyClient = Record<string, any>;
@@ -390,14 +390,13 @@ function numberOrDigits(v: unknown, kind: Kind | undefined, driver: "sqlite3" | 
   throw new ParameterError(`sqlite3 binds a BigInt as NULL, and ${v} is past 2^53 - 1, where a number stops being exact: ${digits}, or run the statement on better-sqlite3, node:sqlite or libSQL, which bind a BigInt.`);
 }
 
-// sqlite3, Turso's engine, sql.js and SQLite Wasm bind a float's -0 as the INTEGER 0, and D1 sends
-// -0 as 0 and an infinity as null. The run time writes either in at its mark (src/execute.ts), so
-// one still among the values is one whose place it doesn't know, which these drivers refuse.
-function unplaced(query: QueryModule<"sqlite">, names: readonly string[], values: readonly unknown[], driver: string, infinities = false): void {
+// D1 sends a parameter as JSON, which has no number for an infinity, so it would store NULL in its
+// place. Each value goes to a driver as it is, so such a value is refused before it is sent. (A
+// float's -0 goes as it is too, and D1, sqlite3, Turso's engine, sql.js and SQLite Wasm store 0.)
+function refuseInfinities(names: readonly string[], values: readonly unknown[]): void {
   values.forEach((v, i) => {
-    const zero = Object.is(v, -0) && query.inputs?.[names[i]!] !== undefined && takesFloat(kindOf(query, names[i]!));
-    if (!zero && !(infinities && (v === Infinity || v === -Infinity))) return;
-    throw new ParameterError(`Parameter "${names[i]}" is ${zero ? "-0" : v}, which ${driver} ${zero ? "binds as 0" : "sends as null"}, and Reylo writes it into the statement only where it knows the placeholder's place, which this query doesn't carry: pass ${zero ? "0" : "null"}, or build the query again so that it does.`);
+    if (v !== Infinity && v !== -Infinity) return;
+    throw new ParameterError(`Parameter "${names[i]}" is ${v}, which D1 sends as null: pass a finite number, or run the statement on another SQLite driver.`);
   });
 }
 
@@ -432,7 +431,7 @@ export const effectSqliteDriver: SqliteDriver = {
     const effect = (c as Partial<EffectSql>)[EFFECT_SQL];
     if (effect?.dialect !== "sqlite") return undefined;
     const driver = effect.driver;
-    if (driver === "d1") unplaced(query, names, values, "D1", true);
+    if (driver === "d1") refuseInfinities(names, values);
     const type = typeAt(query, names);
     const bound = driver === "d1" || driver === "sqlite-do" ? values.map((v, i) => numberOrDigits(v, type(i), driver === "d1" ? "d1" : "durable-object")) : values;
     const options = { exact: effect.exact, d1: driver === "d1" };
@@ -465,8 +464,10 @@ export const tursoDriver: SqliteDriver = {
   label: "prepare(sql) as on Turso's @tursodatabase/database",
   run(c, { query, bound: { text, values, names } }) {
     if (!isTurso(c)) return undefined;
+    // Turso Cloud's HTTP client, @tursodatabase/serverless, has the same methods, but its statement's
+    // all() takes the values as one array, and spread into it binds the first alone.
+    if (typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function")) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, or a Drizzle connection over one.");
     tursoValues(names, values);
-    unplaced(query, names, values, "Turso's engine");
     return runTurso(c, text, values, query.columns);
   },
 };
@@ -476,7 +477,6 @@ export const sqlitePackageDriver: SqliteDriver = {
   label: "all(sql, params) as on the sqlite package",
   run(c, { query, bound: { text, values, names } }) {
     if (typeof c.getDatabaseInstance !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || isTurso(c)) return undefined;
-    unplaced(query, names, values, "sqlite3");
     const type = typeAt(query, names);
     return c.all(text, values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"))).then((rows: unknown[]) => normalize(rows, query.columns));
   },
@@ -487,7 +487,6 @@ export const sqlite3Driver: SqliteDriver = {
   label: "all(sql, params) as on sqlite3",
   run(c, { query, bound: { text, values, names } }) {
     if (typeof c.getDatabaseInstance === "function" || typeof c.all !== "function" || typeof c.exec !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || isTurso(c)) return undefined;
-    unplaced(query, names, values, "sqlite3");
     const type = typeAt(query, names);
     const bound = values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"));
     return new Promise<unknown[]>((resolve, reject) => c.all(text, bound, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows)))).then((rows) => normalize(rows, query.columns));
@@ -501,8 +500,9 @@ export const d1Driver: SqliteDriver = {
     // A database that answers at once is its own driver's, which this module may not have: never D1's.
     if (typeof c.prepare !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || (typeof c.all === "function" && typeof c.exec === "function") || typeof c.getDatabaseInstance === "function" || isTurso(c) || isSyncSqlite(c) || isDurableObjectSql(c)) return undefined;
     const prepared = c.prepare(text);
+    // A statement with bind() is D1's, or a wrapper's around it that may skip first().
+    if (typeof prepared.bind === "function") refuseInfinities(names, values);
     if (typeof prepared.first !== "function") return prepared.all(...values).then((rows: unknown[]) => normalize(rows, query.columns));
-    unplaced(query, names, values, "D1", true);
     const type = typeAt(query, names);
     return prepared.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1"))).all().then((r: { results: unknown[] }) => normalize(r.results, query.columns, { d1: true }));
   },
@@ -520,7 +520,6 @@ export const sqliteWasmDriver: SqliteDriver = {
   label: "prepare(sql) as on the oo1 Database of @sqlite.org/sqlite-wasm",
   atOnce: (c) => isSyncSqlite(c) && isSqliteWasm(c),
   runSync(c, { query, bound: { text, values, names } }) {
-    unplaced(query, names, values, "SQLite Wasm");
     return runSqliteWasm(c, text, sqliteWasmValues(names, values), query.columns);
   },
 };
@@ -534,7 +533,6 @@ export const sqlJsDriver: SqliteDriver = {
     return true;
   },
   runSync(c, { query, bound: { text, values, names } }) {
-    unplaced(query, names, values, "sql.js");
     return runSqlJs(c, text, values, query.columns);
   },
 };
@@ -551,7 +549,6 @@ export const syncSqliteDriver: SqliteDriver = {
   runSync(c, { query, bound: { text, values, names } }) {
     if (typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function") {
       tursoValues(names, values);
-      unplaced(query, names, values, "Turso's engine");
     }
     return runSyncSqlite(c, text, values, query.columns);
   },
@@ -654,26 +651,17 @@ function answersAtOnce(c: Client, query: QueryModule<"sqlite">): boolean {
 }
 
 /**
- * The bound statement as SQLite's drivers take it. SQLite holds an INTEGER in 64 bits, so a BigInt
- * outside them has no exact form there: better-sqlite3, node:sqlite, libSQL, Turso's engine and
- * SQLite Wasm refuse one, but bun:sqlite and Bun.sql keep its low 64 bits where the statement reads
- * numbers (2^63 was stored as -2^63, and 2^64 + 5 as 5), and sqlite3 binds any BigInt as NULL. A
- * number a SQLite driver binds as another value goes in at its mark as SQLite's literal for it, on
- * every driver: sqlite3, Turso's engine, sql.js and SQLite Wasm bind -0 as the INTEGER 0, D1 sends
- * -0 as 0 and an infinity as null, and libSQL refuses an infinity, which a REAL holds. -0 is written
- * so where the type takes a float, whose sign a REAL value keeps (a REAL column stores it as 0).
- * Those drivers refuse one whose place isn't known (`unplaced`). A Standard Query's values bind to the module's own
- * text (src/standard-query.ts), so they go as they are.
+ * The bound statement as SQLite's drivers take it, its text as written. SQLite holds an INTEGER in
+ * 64 bits, so a BigInt outside them has no exact form there: better-sqlite3, node:sqlite, libSQL,
+ * Turso's engine and SQLite Wasm refuse one, but bun:sqlite and Bun.sql keep its low 64 bits where
+ * the statement reads numbers (2^63 was stored as -2^63, and 2^64 + 5 as 5), and sqlite3 binds any
+ * BigInt as NULL.
  */
-function bindSqlite(query: QueryModule<"sqlite">, bound: Bound, run: boolean): Bound {
+function bindSqlite(_query: QueryModule<"sqlite">, bound: Bound, _run: boolean): Bound {
   bound.values.forEach((v, i) => {
     if (typeof v === "bigint" && (v >= 2n ** 63n || v < -(2n ** 63n))) throw new ParameterError(`Parameter "${bound.names[i]}" is ${v}, outside the 64-bit integers SQLite holds (-2^63 to 2^63 - 1), so no SQLite driver binds it exactly.`);
   });
-  if (!run) return bound;
-  return literalsAtMarks(bound, (v, i) => {
-    if (v === Infinity || v === -Infinity) return v > 0 ? "(9e999)" : "(-9e999)";
-    return Object.is(v, -0) && query.inputs?.[bound.names[i]!] !== undefined && takesFloat(kindOf(query, bound.names[i]!)) ? "(-0.0)" : undefined;
-  });
+  return bound;
 }
 
 /** SQLite's half of the run time (src/execute.ts, `Runtime`), which `defineSqliteQuery` passes. */

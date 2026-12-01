@@ -483,6 +483,69 @@ $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
   ! Drops the column invoices.note and its data
 ```
 
+### Indexes and constraints
+
+On Postgres, no new index or constraint blocks writes while it reads the table.
+
+An index is built concurrently:
+
+```sql title="schema.sql"
+create table orders (
+  id bigint generated always as identity primary key,
+  email text not null,
+  total numeric(10, 2) not null
+);
+
+create index orders_email on orders (email); -- [!code ++]
+```
+
+Write its migration:
+
+```terminal
+$ reylo migrate new index_order_email
+✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
+  + index orders_email on orders (email)
+```
+
+The migration builds it with `concurrently`:
+
+```sql title="20261201003835_index_order_email.sql"
+create index concurrently orders_email on orders (email);
+```
+
+A constraint is added unvalidated, then validated in a migration of its own:
+
+```sql title="schema.sql"
+create table orders (
+  id bigint generated always as identity primary key,
+  email text not null,
+  total numeric(10, 2) not null -- [!code --]
+  total numeric(10, 2) not null check (total >= 0) -- [!code ++]
+);
+```
+
+Write its migrations:
+
+```terminal
+$ reylo migrate new check_order_total
+✓ Wrote 2 migrations, so that none blocks writes to a table while it reads every row:
+    reylo/migrations/20261201003839_check_order_total.sql
+    reylo/migrations/20261201003840_check_order_total_2.sql
+  + constraint orders_total_check on orders: check ((total >= (0)::numeric))
+```
+
+The first adds the check without reading a row, and the second reads every row without blocking writes:
+
+```sql title="20261201003839_check_order_total.sql" tab="Add"
+alter table orders add constraint orders_total_check check (total >= 0) not valid;
+```
+
+```sql title="20261201003840_check_order_total_2.sql" tab="Validate"
+alter table orders validate constraint orders_total_check;
+```
+
+On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row.
+
 ### Table rewrites
 
 On Postgres and MySQL, a change that copies a table while it blocks writes is refused until you accept it with `--blocking`:
@@ -514,8 +577,6 @@ $ reylo migrate new widen_amount --blocking
 
   ! It rewrites payments, copying every row while it blocks reads and writes to it
 ```
-
-On Postgres, new constraints and indexes never prompt for `--blocking`. Reylo splits them across migrations so none blocks writes. On MySQL, a foreign key added to an existing table does, since MySQL blocks writes to the table while it reads every row.
 
 ### Type changes
 

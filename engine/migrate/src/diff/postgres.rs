@@ -1761,7 +1761,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select s.oid, format('%I.%I', n.nspname, s.stxname) as name, pg_get_statisticsobjdef(s.oid) as def, s.stxrelid as rel,
               nullif(coalesce(s.stxstattarget::int, -1), -1) as target
             from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace where {ns} and {} and {}",
-            crate::catalog::on_no_temporary_table("s"),
+            crate::catalog::on_a_kept_table("s"),
             format!("({} or {})", not_platform("s.stxowner"), not_platform_schema("n"))
         ))
         .await?

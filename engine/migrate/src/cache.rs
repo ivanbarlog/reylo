@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 20;
+const READER: u32 = 21;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -227,6 +227,8 @@ impl Cache {
         let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
+        // A replay read with another list of what the project leaves out reads another schema.
+        h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
@@ -877,7 +879,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "f94a7e2909ab";
+    const READER_CODE: &str = "57b59338036d";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

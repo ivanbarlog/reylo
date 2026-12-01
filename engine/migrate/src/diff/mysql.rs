@@ -629,7 +629,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     }
 
     // Routines: functions and procedures, each in a namespace of its own.
-    for r in db.rows("select routine_name as n, routine_type as type, routine_definition as body, definer as definer from information_schema.routines where routine_schema = database() order by routine_name").await? {
+    for r in db.rows(&format!("select routine_name as n, routine_type as type, routine_definition as body, definer as definer from information_schema.routines where routine_schema = database() and {} order by routine_name", crate::catalog::mysql_project_routine())).await? {
         let (name, word) = (r.text("n"), r.text("type").to_ascii_lowercase());
         let q = ctx.ident(name);
         let column = if word == "function" { "Create Function" } else { "Create Procedure" };
@@ -680,10 +680,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     // where the schema named a time of its own, not the moment the event was made. Nor is when a
     // one-time event runs, for the same reason.
     for r in db
-        .rows(
+        .rows(&format!(
             "select event_name as n, definer as definer, event_definition as body, event_type as type, interval_value as iv, interval_field as field, ends as ends, status as status, on_completion as oc, event_comment as comment,
               starts = created as now
-            from information_schema.events where event_schema = database() order by event_name",
+            from information_schema.events where event_schema = database() and {} order by event_name", crate::catalog::mysql_project_event()),
         )
         .await?
     {

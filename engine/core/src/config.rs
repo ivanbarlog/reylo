@@ -59,6 +59,9 @@ pub struct Project {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// Reylo Migrate's settings.
+    #[serde(default, skip_serializing_if = "Migrate::is_empty")]
+    pub migrate: Migrate,
     #[serde(default, skip_serializing)]
     pub rest: Option<serde_yaml::Value>,
     /// The settings of a host that serves the queries, which that host parses.
@@ -77,6 +80,73 @@ pub struct Js {
 impl Js {
     fn is_empty(&self) -> bool {
         self.codecs.is_empty()
+    }
+}
+
+/// Reylo Migrate's settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Migrate {
+    #[serde(default, skip_serializing_if = "Exclude::is_empty")]
+    pub exclude: Exclude,
+}
+
+impl Migrate {
+    fn is_empty(&self) -> bool {
+        self.exclude.is_empty()
+    }
+}
+
+/// The objects Reylo Migrate leaves out of every read, as it leaves out a migration tool's history:
+/// a list of names for each type of object, since objects of two types may share a name (a table and
+/// a function, a schema and a publication). Each name is written as the database stores it, a
+/// Postgres one with its schema (`public.orders`, a trigger `public.orders.notify`), and `*` in it
+/// stands for any run of characters, `?` for any one. What comes with a table (its indexes, its
+/// sequences, its triggers) goes with it, and so does all a schema holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exclude {
+    /// Postgres's schemas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<String>,
+    /// Tables, and views and sequences, which share their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    /// Functions, each name every overload of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedures: Vec<String>,
+    /// Postgres's publications.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publications: Vec<String>,
+    /// Postgres's event triggers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_triggers: Vec<String>,
+    /// MySQL's events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+}
+
+impl Exclude {
+    pub fn is_empty(&self) -> bool {
+        self.lists().iter().all(|(_, list)| list.is_empty())
+    }
+
+    /// Each list, by its key.
+    pub fn lists(&self) -> [(&'static str, &[String]); 8] {
+        [
+            ("schemas", &self.schemas),
+            ("tables", &self.tables),
+            ("triggers", &self.triggers),
+            ("functions", &self.functions),
+            ("procedures", &self.procedures),
+            ("publications", &self.publications),
+            ("event_triggers", &self.event_triggers),
+            ("events", &self.events),
+        ]
     }
 }
 
@@ -339,6 +409,18 @@ mod tests {
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "dir": "db", "shadow_url": "${SHADOW_URL}" }));
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
+    }
+
+    #[test]
+    fn reads_what_the_migrations_leave_out() {
+        let p = parse("migrate:\n  exclude:\n    schemas: [hdb_catalog]\n    tables: [public.flow_*]\n    triggers: [public.orders.notify_*]\n").unwrap();
+        assert_eq!(p.migrate.exclude.schemas, ["hdb_catalog"]);
+        assert_eq!(p.migrate.exclude.tables, ["public.flow_*"]);
+        assert_eq!(p.migrate.exclude.triggers, ["public.orders.notify_*"]);
+        assert!(p.migrate.exclude.functions.is_empty());
+        // A type of object with no list of its own is an error, so a typo does not pass for one.
+        assert!(parse("migrate:\n  exclude:\n    views: [v]\n").is_err());
+        assert!(parse("migrate:\n  exclude: [public.x]\n").is_err(), "a list per type, never one list");
     }
 
     #[test]

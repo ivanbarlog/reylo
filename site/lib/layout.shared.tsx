@@ -30,18 +30,9 @@ export const markdownPath = (slug: string) => `${docsUrl(slug ? `/${slug}` : '/'
  */
 export const siteTitle = 'Reylo — Import .sql files into TypeScript, fully typed';
 
-/**
- * A dialect's reference page (content/docs/<dialect>.mdx) in search results and link previews:
- * the name, the database and what the page holds, under 60 characters. The page's h1 stays the
- * database's name.
- */
-export const pageTitle = (database: string) => `Reylo on ${database}: types, nulls, row counts, drivers`;
-
-/** The comparison's title in search results and link previews. */
-export const compareTitle = 'Reylo compared with Prisma, Drizzle, sqlc and others';
-
-/** A page's title in search results and link previews, where the title is not a database's. */
-export const docsTitle = (title: string) => `${title} — Reylo`;
+/** A page's title in search results and link previews: `Title — Brand`, or `Title` when it already opens with the brand. */
+export const docsTitle = (title: string, brand = 'Reylo') =>
+  title === brand || title.startsWith(`${brand} `) ? title : `${title} — ${brand}`;
 
 /**
  * The list of pages in the left column, by group, and the links away from the docs at its foot:

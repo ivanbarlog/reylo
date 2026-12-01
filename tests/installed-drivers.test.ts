@@ -40,6 +40,8 @@ test("a module passes the drivers its app depends on, in the order they are trie
   assert.deepEqual(installedDrivers("sqlite", pkg({ dependencies: { sqlite3: "npm:@vscode/sqlite3@^5" } }))!.drivers, ["durableObjectDriver", "syncSqliteDriver", "sqlite3Driver", "d1Driver"]);
   // A package that hands out a driver's client brings that driver.
   assert.deepEqual(of("sqlite", ["@astrojs/db"]), ["durableObjectDriver", "syncSqliteDriver", "libsqlDriver", "d1Driver"]);
+  // Turso Cloud's HTTP client: its compat client runs as libSQL's, and Turso's driver refuses the client itself by name.
+  assert.deepEqual(of("sqlite", ["@tursodatabase/serverless"]), ["durableObjectDriver", "syncSqliteDriver", "libsqlDriver", "tursoDriver", "d1Driver"]);
   assert.deepEqual(of("postgres", ["@prisma/adapter-pg"]), ["pgDriver"]);
 });
 

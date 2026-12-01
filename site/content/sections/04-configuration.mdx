@@ -172,3 +172,28 @@ shadow_url: ${SHADOW_URL}
 ```
 
 On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+
+## `migrate.exclude`
+
+The objects [migrations](/docs/migrate) leave out of your database, as they leave out [other tools' objects](/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
+
+```yaml title=".reylo.yaml"
+migrate:
+  exclude:
+    tables: [public.sync_state, public.etl_*]
+    # postgres names a trigger with its table
+    triggers: [public.orders.audit_*]
+```
+
+On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
+
+| Key | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| `schemas` | ✓ | | |
+| `tables`, with views and sequences | ✓ | ✓ | ✓ |
+| `triggers` | ✓ | ✓ | |
+| `functions`, each overload | ✓ | ✓ | |
+| `procedures` | ✓ | ✓ | |
+| `publications` | ✓ | | |
+| `event_triggers` | ✓ | | |
+| `events` | | ✓ | |

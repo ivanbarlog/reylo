@@ -112,7 +112,7 @@ impl Project {
         names.sort();
         let files: Vec<(&'static str, &'static str)> = names.into_iter().map(|name| (leak(name.clone()), leak(std::fs::read_to_string(self.dir.join("reylo/migrations").join(&name)).unwrap()))).collect();
         let lock = std::fs::read_to_string(self.dir.join("reylo").join(reylo_migrate::lock::LOCK)).ok().map(leak);
-        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None)
+        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None, "{}")
     }
 
     fn options(&self) -> reylo_migrate::Options {
@@ -126,6 +126,7 @@ impl Project {
             cache: home.join(".cache"),
             root: self.dir.clone(),
             embedded: None,
+            exclude: Default::default(),
         }
     }
 

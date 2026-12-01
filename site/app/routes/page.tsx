@@ -13,7 +13,7 @@ import { migratePage } from '@/components/og-logo';
 import { loadPage } from '@/lib/content';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { migrateMovedAnchorsScript } from '@/lib/moved-anchors';
-import { compareTitle, docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageGroups, pageLinks, pageTitle, siteUrl } from '@/lib/layout.shared';
+import { docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageGroups, pageLinks, siteUrl } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
 import { unlistedPage } from '@/lib/rust-content';
 import { source } from '@/lib/source';
@@ -24,8 +24,6 @@ import { fetchStars } from '@/lib/stars';
  * table shows its h3s and scrolls where it is taller than the window.
  */
 const FOLD: Record<string, readonly string[]> = {};
-
-const DIALECT_PAGES = new Set(['postgres', 'mysql', 'sqlite', 'clickhouse']);
 
 /** The pages with no table of contents, by slug, each with the width of its column, which takes the right column's room: a page whose whole point is one wide table. */
 const CENTERED: Record<string, string> = {
@@ -85,7 +83,8 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   if (!loaderData) return [];
   const main = loaderData.slug === '';
   // The intro is named for the docs it opens; the site's own title is the homepage's (app/routes/home.tsx).
-  const title = main ? docsTitle('Docs') : loaderData.slug === 'compare' ? compareTitle : DIALECT_PAGES.has(loaderData.slug) ? pageTitle(loaderData.title) : docsTitle(loaderData.title);
+  const brand = migratePage(loaderData.slug) ? 'Reylo Migrate' : 'Reylo';
+  const title = main ? docsTitle('Docs') : docsTitle(loaderData.title, brand);
   const { description } = loaderData;
   const url = `${siteUrl}${loaderData.url}`;
   const image = loaderData.image ?? `${siteUrl}/opengraph-image.png`;

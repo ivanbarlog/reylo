@@ -127,11 +127,15 @@ export type TursoClient = {
   prepare(sql: string): TursoStatement | PromiseLike<TursoStatement>;
   /** postgres.js's transaction has a prepare(name) of any type too; exec() tells Turso's apart. */
   exec(sql: string): Promise<unknown>;
+  /** Turso Cloud's HTTP client, @tursodatabase/serverless, has reconnect(), and its statement's all() takes one array: run refuses it. */
+  reconnect?: never;
 };
 type TursoStatement = { all(...params: any[]): Promise<unknown[]> };
 /** The sqlite3 package's callback Database: all(sql, params, callback). */
 export type Sqlite3Client = {
   all(sql: string, params: any[], callback: (error: Error | null, rows: any[]) => void): unknown;
+  /** Turso Cloud's HTTP client has an all(sql, ...values) that this type would take, and reconnect(), which sqlite3's Database lacks. */
+  reconnect?: never;
 };
 /** The sqlite package's promise Database: all(sql, params) → rows. */
 export type SqlitePromiseClient = {
@@ -166,24 +170,30 @@ export type KnexClient = {
   raw(...args: any[]): unknown;
   transaction(...args: any[]): unknown;
 };
+// Each dialect's drivers' own clients, once: a Drizzle database takes any of them as its `$client`,
+// so a driver added to the list is taken under Drizzle too.
+type PostgresDriverClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient;
+type MysqlDriverClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient;
+type SyncSqliteDriverClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql;
+type SqliteDriverClient = SyncSqliteDriverClient | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient;
 /** Every Postgres client `run` takes, or a transaction, savepoint or connection taken from one. */
-export type PostgresClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient | DrizzleDatabase<PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient> | DrizzlePgTransaction | KnexClient;
+export type PostgresClient = PostgresDriverClient | DrizzleDatabase<PostgresDriverClient> | DrizzlePgTransaction | KnexClient;
 /** Every MySQL client `run` takes, or a transaction or connection taken from one. */
-export type MysqlClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient | DrizzleDatabase<MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | BunSqlClient> | DrizzleMysqlTransaction | KnexClient;
+export type MysqlClient = MysqlDriverClient | DrizzleDatabase<MysqlDriverClient> | DrizzleMysqlTransaction | KnexClient;
 /**
  * `@clickhouse/client`'s and `@clickhouse/client-web`'s client: exec() runs a statement and hands
  * back the response's bytes, which Reylo reads itself.
  */
 export type ClickhouseClient = { exec(params: any): PromiseLike<unknown>; query(params: any): PromiseLike<unknown>; insert(params: any): PromiseLike<unknown>; command(params: any): PromiseLike<unknown> };
 /** Every SQLite client `run` takes, or a transaction taken from one. */
-export type SqliteClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage | D1Client | LibsqlClient | BunSqlClient> | DrizzleSqliteTransaction | KnexClient;
+export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
 // Each dialect's clients are one named union, so a hover over `run` reads
 // `run(client: PostgresClient, …)` rather than listing every client's shape.
 export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : D extends "clickhouse" ? ClickhouseClient : SqliteClient;
 
 /** The clients `runSync` takes: the synchronous SQLite drivers, and none for Postgres or MySQL. */
-export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
+export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteDriverClient | DrizzleDatabase<SyncSqliteDriverClient | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
 
 export type QueryModule<D extends Dialect = Dialect> = {
   readonly dialect: D;
@@ -195,7 +205,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly text?: string | undefined;
   /** The binding order for `text`: one name per placeholder of the rewritten statement. */
   readonly order?: readonly string[] | undefined;
-  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A ClickHouse placeholder carries its parameter's type, which Reylo reads at its mark to write the value (src/decode-clickhouse.ts). On MySQL and SQLite, Reylo writes a number a driver would bind as another value at its mark (`literalsAtMarks`). A build step writes them for every dialect; those two drivers, a ClickHouse statement with parameters, and such a number, refuse a query without them. */
+  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A ClickHouse placeholder carries its parameter's type, which Reylo reads at its mark to write the value (src/decode-clickhouse.ts). A build step writes them for every dialect; those two drivers and a ClickHouse statement with parameters refuse a query without them. */
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, where another `sql_mode` would read the statement otherwise: Reylo writes values into its text only on a session that reads it the same way (src/decode-mysql.ts). */
   readonly sqlMode?: SqlMode | undefined;
@@ -671,32 +681,6 @@ export function kindOf(query: QueryModule, name: string): Kind {
   const kind = query.inputs?.[name]?.kind;
   if (kind !== undefined) return kind;
   throw stale(query.source, `the kind of parameter "${name}"`);
-}
-
-/**
- * The statement with each value `literal` gives a text for written at its placeholder's mark as
- * that text, and left out of the values, each mark after it moved by what the text gained. A value
- * whose mark is not the placeholder `?` is bound as it is, and so is every value of a statement
- * without a mark for each.
- */
-export function literalsAtMarks({ text, values, names, marks }: Bound, literal: (v: unknown, i: number) => string | undefined): Bound {
-  if (marks?.length !== values.length) return { text, values, names, marks };
-  let written = "";
-  let at = 0;
-  const kept: Bound = { text: "", values: [], names: [], marks: [] };
-  values.forEach((v, i) => {
-    const [start, end] = marks[i]!;
-    const lit = text.slice(start, end) === "?" ? literal(v, i) : undefined;
-    if (lit === undefined) {
-      kept.values.push(v);
-      (kept.names as string[]).push(names[i]!);
-      (kept.marks as (readonly [number, number])[]).push([start - at + written.length, end - at + written.length]);
-      return;
-    }
-    written += text.slice(at, start) + lit;
-    at = end;
-  });
-  return { ...kept, text: written + text.slice(at) };
 }
 
 /** `text` as Reylo sends it: with the comment naming the query's file, where the module asks for one (src/sqlcommenter.ts). */

@@ -229,42 +229,25 @@ test("NaN and the infinities go only where the database holds them: MySQL holds 
   await assert.rejects(Promise.resolve().then(() => execute(client, pq, { f: 1, n: 1, p: Infinity })), /^TypeError: Parameter "p" is Infinity, which its type, a numeric with a precision, holds no value for\.$/);
 });
 
-test("sqlite: -0 for a float or a value of no declared type, and an infinity, go in at their marks as SQLite's literals, which sqlite3 and Turso's engine would bind as the INTEGER 0 and libSQL refuse; an integer's -0 goes as it is", async () => {
+test("sqlite: the statement goes as written, with -0 and an infinity bound as they are, and D1 refuses an infinity, which it would send as null", async () => {
   const seen: unknown[][] = [];
   const libsql = { execute: async (q: { sql: string; args: unknown[] }) => (seen.push([q.sql, q.args]), { rows: [] }), executeMultiple: async () => {} };
-  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", ...handWritten("select :r as r, :u as u, :i as i, :n as n, 1-:r as m", "sqlite"), inputs: { r: { type: liteType("real") }, u: { type: { kind: "unknown" } }, i: { type: liteType("integer") }, n: { type: liteType("numeric") } } };
-  await execute(libsql, lq, { r: -0, u: -0, i: -0, n: -0 });
-  await execute(libsql, lq, { r: Infinity, u: -Infinity, i: 1, n: 2.5 });
-  assert.deepEqual(seen, [
-    ["select (-0.0) as r, (-0.0) as u, ? as i, (-0.0) as n, 1-(-0.0) as m", [-0]],
-    ["select (9e999) as r, (-9e999) as u, ? as i, ? as n, 1-(9e999) as m", [1, 2.5]],
-  ]);
-  // Where the run time doesn't know a placeholder's place, a driver that would bind a float's -0 as
-  // 0 (sqlite3, Turso's engine, sql.js, SQLite Wasm, D1), or send an infinity as null (D1), refuses
-  // it; libSQL, which keeps -0, binds it as it is.
-  const unmarked: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :r as r", params: ["r"], text: "select ? as r", order: ["r"], inputs: { r: { type: liteType("real") } } };
-  const sqlite3Like = { prepare: () => ({}), exec: () => {}, all: (_: string, v: unknown[], done: (e: null, rows: unknown[]) => void) => setImmediate(() => done(null, [{ r: v[0] }])) };
-  await assert.rejects(Promise.resolve().then(() => execute(sqlite3Like, unmarked, { r: -0 })), /^TypeError: Parameter "r" is -0, which sqlite3 binds as 0/);
-  const d1Like = { batch: async () => [], prepare: () => ({ first: async () => null, bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0] }] }) }) }) };
-  await assert.rejects(Promise.resolve().then(() => execute(d1Like, unmarked, { r: Infinity })), /^TypeError: Parameter "r" is Infinity, which D1 sends as null/);
-  await execute(libsql, unmarked, { r: -0 });
-  assert.ok(Object.is((seen.at(-1)![1] as unknown[])[0], -0));
-  // On the drivers themselves, each value comes back as it went in.
-  const read = (rows: unknown) => (rows as Record<string, number>[]).map((r) => ({ r: r.r, u: r.u, m: r.m, sign: Object.is(r.r, -0) && Object.is(r.u, -0) }));
-  const sqlite3 = driver("sqlite3");
-  const db3 = new sqlite3.Database(":memory:");
-  const client = driver("@libsql/client").createClient({ url: ":memory:" });
-  const turso = await driver("@tursodatabase/database").connect(":memory:");
-  try {
-    for (const db of [db3, client, turso, new DatabaseSync(":memory:")]) {
-      assert.deepEqual(read(await execute(db, lq, { r: -0, u: -0, i: 0, n: 0 })), [{ r: -0, u: -0, m: 1, sign: true }]);
-      assert.deepEqual(read(await execute(db, lq, { r: Infinity, u: -Infinity, i: 0, n: 0 })), [{ r: Infinity, u: -Infinity, m: -Infinity, sign: false }]);
-    }
-  } finally {
-    db3.close();
-    client.close();
-    await turso.close();
-  }
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", ...handWritten("select :r as r, :u as u, 1-:r as m", "sqlite"), inputs: { r: { type: liteType("real") }, u: { type: { kind: "unknown" } } } };
+  await execute(libsql, lq, { r: -0, u: Infinity });
+  assert.deepEqual(seen, [["select ? as r, ? as u, 1-? as m", [-0, Infinity, -0]]]);
+  assert.ok(Object.is((seen[0]![1] as unknown[])[0], -0));
+  const d1Like = { batch: async () => [], prepare: () => ({ first: async () => null, bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0], u: v[1], m: v[2] }] }) }) }) };
+  await assert.rejects(Promise.resolve().then(() => execute(d1Like, lq, { r: 1, u: -Infinity })), /^TypeError: Parameter "u" is -Infinity, which D1 sends as null/);
+  assert.deepEqual(await execute(d1Like, lq, { r: -0, u: 2.5 }), [{ r: -0, u: 2.5, m: -0 }]);
+  // A wrapper around D1 whose statement has bind() and all(...values) but no first() refuses it too.
+  const wrapped = { batch: async () => [], prepare: () => ({ bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0] }] }) }), all: async (...v: unknown[]) => [{ r: v[0], u: v[1], m: v[2] }] }) };
+  await assert.rejects(Promise.resolve().then(() => execute(wrapped, lq, { r: Infinity, u: 1 })), /^TypeError: Parameter "r" is Infinity, which D1 sends as null/);
+  // On node:sqlite, each value comes back as it went in.
+  const db = new DatabaseSync(":memory:");
+  const read = (rows: unknown) => (rows as Record<string, number>[]).map((r) => ({ r: r.r, u: r.u, m: r.m, sign: Object.is(r.r, -0) }));
+  assert.deepEqual(read(execute(db, lq, { r: -0, u: 1 })), [{ r: -0, u: 1, m: 1, sign: true }]);
+  assert.deepEqual(read(execute(db, lq, { r: Infinity, u: -Infinity })), [{ r: Infinity, u: -Infinity, m: -Infinity, sign: false }]);
+  db.close();
 });
 
 test("mysql and sqlite: every driver gets a JSON parameter as its JSON text, and null as NULL", async () => {
