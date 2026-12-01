@@ -1,2 +1,5 @@
 odd.sql: many () -> { j: json } !! reylo15: json_object takes keys and values in pairs, and this call has 3 arguments, which the database refuses when it runs.
 pairs.sql: many () -> { j: json { id: int64, name: text(UTF-8, ill-formed) } }
+update_from.sql: none () -> {  } !! reylo15: json_object takes keys and values in pairs, and this call has 3 arguments, which the database refuses when it runs.
+view.sql: many () -> { j: json } !! reylo15: json_object takes keys and values in pairs, and its call in the view v has 3 arguments, which the database refuses when it runs.
+view_unread.sql: one () -> { n: int64 }

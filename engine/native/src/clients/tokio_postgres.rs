@@ -390,8 +390,92 @@ fn pg_message(e: &::tokio_postgres::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The URL of a stand-in for a server that answers with one error, `fields` by their letters: the
+    /// connection's start, or with `late`, the first statement asked of it. A real one sends a message
+    /// in another language only where its system has the locale.
+    pub(crate) fn refusing(late: bool, fields: &'static [(u8, &'static str)]) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgres://app@{}/app?sslmode=disable", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut body: Vec<u8> = fields.iter().flat_map(|(letter, text)| [&[*letter], text.as_bytes(), &[0]].concat()).collect();
+            body.push(0);
+            let error = [b"E".as_slice(), &(body.len() as u32 + 4).to_be_bytes(), &body].concat();
+            let ready = b"Z\x00\x00\x00\x05I";
+            let mut asked = [0; 8192];
+            let _ = socket.read(&mut asked);
+            if late {
+                socket.write_all(&[b"R\x00\x00\x00\x08\x00\x00\x00\x00".as_slice(), ready].concat()).unwrap();
+                let _ = socket.read(&mut asked);
+                socket.write_all(&[error.as_slice(), ready].concat()).unwrap();
+                let _ = socket.read(&mut asked);
+            } else {
+                socket.write_all(&error).unwrap();
+            }
+        });
+        url
+    }
+
+    /// A describe's error from [`refusing`], and a catalog query's.
+    fn refused(fields: &'static [(u8, &'static str)]) -> [HostError; 2] {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        [false, true].map(|query| {
+            runtime.block_on(async {
+                let (client, connection) = ::tokio_postgres::connect(&refusing(true, fields), ::tokio_postgres::NoTls).await.expect("the stand-in");
+                tokio::spawn(connection);
+                if query { ConcurrentAnswerer::query(&Answers(&client), "select 1", &[]).await.expect_err("a host error") } else { ConcurrentAnswerer::describe(&Answers(&client), "select 1").await.expect_err("a host error") }
+            })
+        })
+    }
+
+    /// What a server in German or Russian says is read by its code and its severity, never its words.
+    #[test]
+    fn an_error_is_read_the_same_in_every_language() {
+        for e in refused(&[(b'S', "FEHLER"), (b'V', "ERROR"), (b'C', "26000"), (b'M', "Prepared Statement »s0« existiert nicht")]) {
+            assert_eq!((e.kind, e.code.as_deref()), (Kind::Shared, Some("26000")), "{e}");
+        }
+        for e in refused(&[(b'S', "FEHLER"), (b'V', "ERROR"), (b'C', "42P05"), (b'M', "Prepared Statement »s0« existiert bereits")]) {
+            assert_eq!((e.kind, e.code.as_deref()), (Kind::Shared, Some("42P05")), "{e}");
+        }
+        for e in refused(&[(b'S', "ВАЖНО"), (b'V', "FATAL"), (b'C', "57P01"), (b'M', "закрытие подключения по команде администратора")]) {
+            assert_eq!((e.kind, e.code.as_deref()), (Kind::Ended, Some("57P01")), "{e}");
+        }
+        for fields in [&[(b'S', "ПАНИКА"), (b'V', "PANIC"), (b'C', "57P02"), (b'M', "x")], &[(b'S', "ОШИБКА"), (b'V', "ERROR"), (b'C', "08006"), (b'M', "x")]] {
+            for e in refused(fields) {
+                assert_eq!(e.kind, Kind::Ended, "{e}");
+            }
+        }
+        for e in refused(&[(b'S', "ОШИБКА"), (b'V', "ERROR"), (b'C', "55P03"), (b'M', "выполнение оператора отменено из-за тайм-аута блокировки")]) {
+            assert_eq!((e.kind, e.code.as_deref()), (Kind::Locked, Some("55P03")), "{e}");
+        }
+    }
+
+    /// Run against the server `REYLO_TEST_PG` names, skipped where it is not set: a statement gone from
+    /// the session is the session's, and the describe of an `EXECUTE` of no statement is no error.
+    #[test]
+    fn a_statement_gone_from_the_session_is_the_sessions() {
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else {
+            eprintln!("skipped: REYLO_TEST_PG is not set");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        runtime.block_on(async {
+            let (client, connection) = ::tokio_postgres::connect(&url, ::tokio_postgres::NoTls).await.expect("the test server");
+            tokio::spawn(connection);
+            let prepared = Prepared::default();
+            let answers = PreparedAnswers(&client, &prepared);
+            let sql = "select 1::pg_catalog.int4";
+            assert_eq!(ConcurrentAnswerer::query(&answers, sql, &[]).await.unwrap().unwrap(), [[json!(1)]]);
+            client.batch_execute("deallocate all").await.unwrap();
+            let gone = ConcurrentAnswerer::query(&answers, sql, &[]).await.unwrap_err();
+            assert_eq!((gone.kind, gone.code.as_deref()), (Kind::Shared, Some("26000")), "{gone}");
+            assert!(ConcurrentAnswerer::describe(&answers, "execute missing").await.unwrap().is_ok());
+        });
+    }
 
     /// A name's schema, as the server reads the name: quoted parts as written, others folded.
     #[test]

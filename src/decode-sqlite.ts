@@ -662,8 +662,7 @@ function answersAtOnce(c: Client, query: QueryModule<"sqlite">): boolean {
  * every driver: sqlite3, Turso's engine, sql.js and SQLite Wasm bind -0 as the INTEGER 0, D1 sends
  * -0 as 0 and an infinity as null, and libSQL refuses an infinity, which a REAL holds. -0 is written
  * so where the type takes a float, whose sign a REAL value keeps (a REAL column stores it as 0).
- * Those drivers refuse one whose place isn't known (`unplaced`), as mariadb and PlanetScale do on
- * MySQL (src/decode-mysql.ts, `signedZeros`). A Standard Query's values bind to the module's own
+ * Those drivers refuse one whose place isn't known (`unplaced`). A Standard Query's values bind to the module's own
  * text (src/standard-query.ts), so they go as they are.
  */
 function bindSqlite(query: QueryModule<"sqlite">, bound: Bound, run: boolean): Bound {

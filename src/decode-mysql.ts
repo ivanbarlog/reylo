@@ -7,10 +7,11 @@
 //   then Reylo writes the values into the text itself and runs `query` (below, `mysql2Query`). Its
 //   per-query options make a BIGINT and a date the server's text, and Reylo's per-query `typeCast`
 //   reads a DECIMAL and a JSON value as their text, which the app's `decimalNumbers` and
-//   `jsonStrings` (read from the app's config only) would otherwise decide; it runs only where a
-//   statement or the app's settings need it, since mysql2 calls it for every value. A BIGINT's
-//   exact text becomes a BigInt, by the result's own column type, and a date's dropped zero
-//   fraction comes back from the result's fields. `decimalNumbers` is never passed per query:
+//   `jsonStrings` would otherwise decide; it runs only where a statement or the app's settings
+//   need it, since mysql2 calls it for every value. A BIGINT's exact text becomes a BigInt, by the
+//   result's own column type, and a date's dropped zero fraction comes back from the result's
+//   fields. mysql2 takes `decimalNumbers` and `jsonStrings` per query, and keeps a fraction's
+//   zeros, from 3.25 (`readsPerQuery`). Before it, `decimalNumbers` is never passed per query:
 //   mysql2 keys its row-parser cache, shared by every pool in the process, by the per-query value
 //   and builds the parser from the app's, so one query would poison another pool's parser.
 // - mariadb takes every option per query, both ways: a BIGINT is its own BigInt (mariadb 2's too), and
@@ -24,10 +25,10 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, ParameterError, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { driversOf, kindOf, knexDriver, literalsAtMarks, takesFloat, vectorParameter, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, knexDriver, vectorParameter, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -84,30 +85,43 @@ type Mysql2Column = { name: string; columnType: number; decimals: number };
 const DATETIME = 12, TIMESTAMP = 7, TIME = 11;
 
 /**
- * A DATETIME or TIMESTAMP with `T`, and the fraction digits the binary protocol drops when they are
- * all zero (mysql2 writes `09:31:00` for a DATETIME(3) of .000, and TIME's trailing zeros never),
- * from the column's own count.
+ * A DATETIME or TIMESTAMP with `T`, and the fraction digits mysql2 before 3.25 drops from the binary
+ * protocol when they are all zero (it writes `09:31:00` for a DATETIME(3) of .000, and TIME's
+ * trailing zeros never), from the column's own count.
  */
 function wallClock(s: string, decimals: number, type: number): string {
   const text = withFraction(s, decimals);
   return type === TIME ? text : text.replace(" ", "T");
 }
 
-/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. */
-type Mysql2Config = { typeCast?: unknown; decimalNumbers?: boolean; jsonStrings?: boolean; queryFormat?: unknown; charsetNumber?: number };
+/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. It keeps an option as the app gave it, the 1 of `?decimalNumbers=1` too, and goes by whether it is truthy. */
+type Mysql2Config = { typeCast?: unknown; decimalNumbers?: unknown; jsonStrings?: unknown; queryFormat?: unknown; charsetNumber?: number; noBackslashEscapes?: unknown };
 const configOf = (m: AnyClient): Mysql2Config | undefined => m.pool?.config?.connectionConfig ?? m.connection?.config;
 
 /**
+ * Whether this mysql2 is 3.25 or later, which reads `decimalNumbers` and `jsonStrings` from the
+ * query and gives a date's or time's text with every fraction digit of its column. Its config holds
+ * `noBackslashEscapes`, which 3.25 added after both, and an earlier mysql2 copies no option it does
+ * not know. The version it sends the server is not read: the app's `connectAttributes` may replace
+ * it, and an earlier mysql2 taken for this one would poison another pool's parsers.
+ */
+const readsPerQuery = (m: AnyClient): boolean => configOf(m)?.noBackslashEscapes !== undefined;
+
+/**
  * Whether the statement needs Reylo's typeCast, which mysql2 calls for every value of the binary
- * protocol (about 70 ns each): for a JSON or GEOMETRY column, whenever the columns are not known,
- * and where the app's settings, which a query cannot turn off, would decide a DECIMAL or a JSON value
- * or replace mysql2's own reading (or cannot be read).
+ * protocol: for a JSON or GEOMETRY column, whenever the columns are not known, and where the app's
+ * settings would replace mysql2's own reading (or cannot be read), as its `decimalNumbers` and
+ * `jsonStrings` do before 3.25, where a query cannot turn them off.
  */
 function needsCast(m: AnyClient, columns: Columns | undefined): boolean {
   if (!columns || columns.some(([, kind]) => kind === "unknown" || kind.split("|").some((k) => k === "geometry" || k === "json" || k.startsWith("json")))) return true;
   const config = configOf(m);
-  return config === undefined || typeof config.typeCast === "function" || config.decimalNumbers === true || config.jsonStrings === true;
+  if (config === undefined || typeof config.typeCast === "function") return true;
+  return !readsPerQuery(m) && Boolean(config.decimalNumbers || config.jsonStrings);
 }
+
+/** The options of one execute(): the app's `decimalNumbers` and `jsonStrings` turned off where the query can. */
+const mysql2Options = (m: AnyClient, columns: Columns | undefined) => ({ ...MYSQL2_OPTIONS, ...(readsPerQuery(m) ? { decimalNumbers: false, jsonStrings: false } : {}), typeCast: needsCast(m, columns) ? mysql2Cast : true });
 
 /** mysql2's protocol type of a BIGINT (MYSQL_TYPE_LONGLONG). */
 const LONGLONG = 8;
@@ -179,15 +193,6 @@ const preparesKey = (m: AnyClient): object => m.pool ?? m.connection ?? m;
  * is read, up to its first quote: mariadb's message adds the statement, and a server's message
  * quotes values, as "Duplicate entry '…'" does.
  */
-/**
- * Whether a statement of no values may read the session's diagnostics: it names warnings, errors,
- * diagnostics, @@warning_count or @@error_count anywhere, as SHOW COUNT(*) WARNINGS and GET
- * DIAGNOSTICS do. MySQL prepares none of those, and preparing one would clear the conditions it
- * reads. Such a statement goes to query(), which writes nothing into a statement of no values, so a
- * word that only looks like one costs nothing.
- */
-const mayReadDiagnostics = (text: string, values: unknown[]) => values.length === 0 && /\b(?:warnings|errors|diagnostics|warning_count|error_count)\b/i.test(text);
-
 const isPrepareRefusal = (e: unknown) => e instanceof Error && /^[^'"]*\bCOM_STMT_PREPARE\b/.test(String((e as { sqlMessage?: unknown }).sqlMessage ?? e.message));
 
 /** The read of how a session reads a statement's text: its sql_mode, and character_set_client, the charset it reads the text in. */
@@ -358,7 +363,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     answer = await mysql2Query(m, text, marks, built, values, columns);
   } else {
     try {
-      answer = await m.execute({ sql: text, ...MYSQL2_OPTIONS, ...proto, typeCast: needsCast(m, columns) ? mysql2Cast : true }, values);
+      answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
@@ -380,10 +385,11 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     const fix = byKind(cols[i]![1]) ?? (f.columnType === LONGLONG ? toBigInt : undefined);
     if (fix && kept.has(i)) fixes.push([cols[i]![0], fix]);
   });
-  // A DATETIME's, TIMESTAMP's and TIME's text, padded to the column's own fraction digits.
+  // A DATETIME's and TIMESTAMP's `T`, and the column's own fraction digits where mysql2 drops them, a TIME's too.
+  const whole = readsPerQuery(m);
   described.forEach((f, i) => {
-    if (kept.has(i) && (f.columnType === DATETIME || f.columnType === TIMESTAMP || (f.columnType === TIME && f.decimals > 0))) {
-      const decimals = f.decimals > 6 ? 0 : f.decimals, type = f.columnType;
+    if (kept.has(i) && (f.columnType === DATETIME || f.columnType === TIMESTAMP || (f.columnType === TIME && f.decimals > 0 && !whole))) {
+      const decimals = whole || f.decimals > 6 ? 0 : f.decimals, type = f.columnType;
       fixes.push([cols[i]![0], (v) => (typeof v === "string" ? wallClock(v, decimals, type) : v)]);
     }
   });
@@ -635,7 +641,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
   // where it has the statement prepared already, so one run could overtake another: each run on a
   // connection waits for the one before it to answer, and keeps its turn through a retry on query().
   const result: unknown =
-    typeof c.execute === "function" && !refusesPrepares.has(key) && !mayReadDiagnostics(text, values)
+    typeof c.execute === "function" && !refusesPrepares.has(key)
       ? await inTurn(pool ? undefined : c, true, async (handed) => {
           try {
             // A run before this one may have found that the server refuses prepared statements.
@@ -817,30 +823,6 @@ function asBuffer(v: unknown) {
 }
 
 /**
- * The statement and its values for mariadb and PlanetScale, which write each value into the text
- * themselves, a number as `String` writes it, so -0 as the integer `0`. A DOUBLE's or a FLOAT's -0
- * goes in at its mark as MySQL's float literal `-0e0`, the DOUBLE mysql2 binds, and the driver
- * writes the rest: the text `'-0'` would be a string wherever the place's type follows its value's,
- * as in `coalesce(:d, d)`. The literal goes in parentheses, since mariadb 2 reads `--` as a comment's
- * start with nothing after it, so `1-?` would hide every placeholder after it. Without marks, or
- * where the module carries the sql_mode its build read
- * the statement's strings under, a mark need not be a placeholder of the session's, and such a -0
- * is refused.
- */
-function signedZeros(query: QueryModule<"mysql">, bound: Bound, driver: string): { text: string; values: unknown[] } {
-  // A type its value decides between (`:i + :u`, a BIGINT or a DOUBLE) takes the DOUBLE -0 mysql2
-  // binds, as a structured parameter's member does (src/rows.ts).
-  const zero = (v: unknown, name: string) => {
-    return Object.is(v, -0) && query.inputs?.[name] !== undefined && takesFloat(kindOf(query, name));
-  };
-  const written = query.sqlMode === undefined ? literalsAtMarks(bound, (v, i) => (zero(v, bound.names[i]!) ? "(-0e0)" : undefined)) : bound;
-  // One left, where its place is unknown, would be written as 0.
-  const left = written.values.findIndex((v, i) => zero(v, written.names[i]!));
-  if (left >= 0) throw new ParameterError(`Parameter "${written.names[left]}" is -0, which ${driver} writes into the statement as 0, and Reylo writes it in as -0e0 only where it knows the placeholder's place, read under the default sql_mode: pass 0, or run the statement on mysql2.`);
-  return written;
-}
-
-/**
  * mariadb and PlanetScale write an array as a list of values, one literal for each element, which
  * changes the statement: `json_set(doc, '$.name', ?)` given `["x", "$.role", "admin"]` sets a
  * second path. Every array a MySQL parameter takes (a VECTOR, a SET, a JSON value) is text by here.
@@ -911,8 +893,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    const signed = signedZeros(query, bound, "mariadb");
-    return mariadb(c, signed.text, signed.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
   },
 };
 
@@ -937,8 +918,7 @@ export const planetscaleDriver: MysqlDriver = {
     const m = promised(c);
     if (typeof m.execute !== "function" || typeof m.query === "function") return undefined;
     noLists("@planetscale/database", bound);
-    const signed = signedZeros(query, bound, "PlanetScale");
-    return planetscale(m, signed.text, signed.values, query.columns, query.sqlMode);
+    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode);
   },
 };
 

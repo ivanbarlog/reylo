@@ -1,7 +1,4 @@
-checked_insert.sql: none (id: int, a: int, b: int, c: int, d: int, e: int, f: int?, g: int?, h: int?, i: int?, j: int?, k: varchar(≤10)?) -> {  }
-checked_update.sql: none (a: int, b: int, f: int?, id: int32) -> {  }
 coalesced.sql: none (nickname: varchar?, email: varchar?, id: int32) -> {  }
-coerced_insert.sql: none (id: int, x: decimal(10,2)?, y: decimal(10,2)?) -> {  }
 computed_insert.sql: none (id: int, j: json, k: json, e: varchar(≤40), t: varchar(≤20), born: date, pw: varchar(≤20), n: int, raw: varchar(≤20), code: varchar(≤20), due: date, tag: varchar(≤10)?, hint: varchar(≤10)?, m: int?) -> {  }
 computed_update.sql: none (j: json, e: varchar(≤40), n: int, due: date, tag: varchar(≤10)?, m: int?, id: int32) -> {  }
 generated_insert.sql: none (id: int, a: int, b: int, c: int?, s: varchar(≤10)) -> {  }
@@ -9,12 +6,9 @@ generated_nullable_cast.sql: none (id: int, s: varchar(≤10)?) -> {  } !! reylo
 generated_update.sql: none (b: int, c: int?, id: int32) -> {  }
 insert_select.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20), note: varchar(≤40)?) -> {  }
 insert_values.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20)) -> {  }
-labels_insert.sql: none (id: int, p: int, q: int, r: int, s: int?, t: int?, u: int?, v: int?, w: int?, y: int?, z: int?) -> {  }
-labels_nullable_cast.sql: none (id: int, r: int32?) -> {  } !! reylo20: The parameter :r is cast to nullable(…), but it is written to labels.r, which refuses null: cast it to its type alone.
-labels_update.sql: none (p: int, r: int, s: int?, id: int32) -> {  }
 nullable_cast_select.sql: none (id: int, email: varchar(≤40)?) -> {  } !! reylo20: The parameter :email is cast to nullable(…), but it is written to accounts.email, which refuses null: cast it to its type alone.
 nullable_cast_update.sql: none (nick: varchar(≤20)?, note: varchar(≤40)?) -> {  } !! reylo20: The parameter :nick is cast to nullable(…), but it is written to accounts.nickname, which refuses null: cast it to its type alone.
 nullable_cast_values.sql: none (id: int, email: varchar(≤40)?) -> {  } !! reylo20: The parameter :email is cast to nullable(…), but it is written to accounts.email, which refuses null: cast it to its type alone.
 update_set.sql: none (email: varchar(≤40), nickname: varchar, id: int32) -> {  }
 upsert.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20), note: varchar(≤40)?) -> {  }
-wrapped_insert.sql: none (id: int, w: int) -> {  }
+view_nullable_cast.sql: none (id: int, n: int32?) -> {  }

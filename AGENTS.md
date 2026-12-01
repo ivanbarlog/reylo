@@ -112,7 +112,7 @@ The tests and the oracle create and drop databases, so point them only at throwa
 docker run -d --name reylo-pg -p 25432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg18     # postgres://postgres@127.0.0.1:25432/postgres
 docker run -d --name reylo-mysql -p 23306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4     # mysql://root@127.0.0.1:23306
 docker run -d --name reylo-pg-tls -p 25434:5432 -e POSTGRES_PASSWORD=reylo postgres:18 -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key     # postgres://postgres:reylo@127.0.0.1:25434/postgres, as REYLO_TEST_PG_TLS
-docker run -d --name reylo-clickhouse -p 28123:8123 -e CLICKHOUSE_PASSWORD=reylo --ulimit nofile=262144:262144 clickhouse/clickhouse-server:26.8     # http://default:reylo@127.0.0.1:28123, as REYLO_TEST_CLICKHOUSE
+docker run -d --name reylo-clickhouse -p 28123:8123 -e CLICKHOUSE_PASSWORD=reylo -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 --ulimit nofile=262144:262144 clickhouse/clickhouse-server:26.8     # http://default:reylo@127.0.0.1:28123, as REYLO_TEST_CLICKHOUSE
 ```
 
 - The Postgres is pgvector's image of Postgres 18, with the extension installed, for the spec's example of a `vector` column, which `tests/spec-examples.test.ts` skips on a server without it.

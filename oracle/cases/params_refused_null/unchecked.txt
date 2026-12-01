@@ -1,1 +1,0 @@
-labels_nullable_cast.sql: null value in column "gp" of relation "labels" violates not-null constraint (23502)

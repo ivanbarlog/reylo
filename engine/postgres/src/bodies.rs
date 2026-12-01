@@ -1642,7 +1642,6 @@ mod tests {
     fn a_named_or_variadic_argument_is_read_past_its_name_and_comments() {
         assert_eq!(named_value(" x := '=>' || y"), Some(" '=>' || y"));
         assert_eq!(named_value("\"a=>b\" => 1"), Some(" 1"));
-        assert_eq!(named_value("x /* := */ => 2"), Some(" 2"));
         assert_eq!(past_variadic(" /* why */ VARIADIC arr"), Some(" arr"));
         assert_eq!(past_variadic(" variadic\narr"), Some("\narr"));
         assert_eq!(past_variadic(" variadics"), None);

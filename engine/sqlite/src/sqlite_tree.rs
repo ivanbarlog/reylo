@@ -22,7 +22,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 6;
+pub const TREE_VERSION: u32 = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +42,10 @@ pub struct Tree {
     pub update_from: Option<Sel>,
     #[serde(default)]
     pub returning: Option<Vec<Col>>,
+    /// A CREATE TABLE ... AS's SELECT, which runs as the table is made: a command, which nothing
+    /// types by it, but whose calls run. Absent for any other statement.
+    #[serde(default)]
+    pub ddl_select: Option<Sel>,
     /// The public column metadata: the names tsc sees and the declared type.
     #[serde(default)]
     pub columns: Vec<PublicColumn>,
@@ -51,6 +55,16 @@ pub struct Tree {
     pub readonly: bool,
     #[serde(default)]
     pub tables: HashMap<String, TableInfo>,
+    /// Each virtual table the statement reads or writes, which `tables` leaves out, with its
+    /// module's name (`fts5`, `rtree`, one the application registers).
+    #[serde(default)]
+    pub virtual_tables: HashMap<String, String>,
+    /// The schema's triggers, as SQLite parsed them.
+    #[serde(default)]
+    pub triggers: Vec<TriggerInfo>,
+    /// The statement's PRAGMA, as SQLite read it; absent for any other statement.
+    #[serde(default)]
+    pub pragma: Option<PragmaInfo>,
     /// Absent when the statement prepared.
     #[serde(default)]
     pub error: Option<TreeError>,
@@ -91,6 +105,25 @@ pub struct SchemaError {
     pub message: String,
 }
 
+/// A trigger of the schema: its table, as its DDL spells it, its timing (`before`, `after`, or
+/// `instead` for one on a view) and its event (`insert`, `update` or `delete`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriggerInfo {
+    pub table: String,
+    pub timing: String,
+    pub event: String,
+}
+
+/// A PRAGMA: its name, lowercased and its schema left off, and whether it is given a value
+/// (`PRAGMA x = v`, `PRAGMA x(v)`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PragmaInfo {
+    pub name: String,
+    pub value: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicColumn {
@@ -123,8 +156,8 @@ pub struct TableInfo {
     /// The PRIMARY KEY or a UNIQUE of the table is declared ON CONFLICT REPLACE: a write that
     /// breaks it, with no OR clause of its own, deletes the row it conflicts with.
     pub replaces: bool,
-    /// The table's CHECKs.
-    pub checks: Vec<Node>,
+    /// The table's key is AUTOINCREMENT: an INSERT counts it in `sqlite_sequence`.
+    pub autoincrement: bool,
     pub columns: Vec<ColumnInfo>,
     pub unique_keys: Vec<Vec<String>>,
 }
@@ -136,10 +169,10 @@ pub struct ColumnInfo {
     pub declared: String,
     pub affinity: String,
     pub not_null: bool,
+    /// A CHECK of the table tests the column IS NOT NULL among its conjuncts: a write of NULL fails.
+    pub checked_not_null: bool,
     /// A generated column, which no INSERT writes.
     pub generated: bool,
-    /// A generated column's expression; null for any other column.
-    pub expression: Option<Node>,
     /// The column declares a DEFAULT other than the bare `NULL`, which an INSERT that leaves it out
     /// writes.
     pub has_default: bool,
@@ -182,6 +215,95 @@ impl Sel {
     /// SQLite's own walk does, where a walk into each `prior` would take a frame of stack for each.
     pub fn arms(&self) -> impl Iterator<Item = &Sel> {
         std::iter::successors(Some(self), |arm| arm.prior.as_deref())
+    }
+
+    /// Every expression of every arm, depth first, each with where it is in a view, if it is in
+    /// one ([`Tree::each_node`]).
+    fn each_node<'a>(&'a self, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for arm in self.arms() {
+            arm.arm_nodes(&|_| view, view, f);
+        }
+    }
+
+    /// A view's query: each of its result columns marked by its place, and the rest of it not.
+    fn view_nodes<'a>(&'a self, view: InView<'a>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for arm in self.arms() {
+            arm.arm_nodes(&|i| Some(InView { column: Some(i), ..view }), Some(view), f);
+        }
+    }
+
+    /// One arm's expressions: its result columns where `column` places each, the rest where `view` does.
+    fn arm_nodes<'a>(&'a self, column: &dyn Fn(usize) -> Option<InView<'a>>, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for (i, c) in self.columns.iter().enumerate() {
+            c.expr.each_node(column(i), f);
+        }
+        for item in &self.from {
+            if let Some(q) = &item.subquery {
+                match (view, item.view) {
+                    // A view the statement itself reads: its columns by their place.
+                    (None, true) => q.view_nodes(InView { name: item.table.as_deref().unwrap_or(""), cursor: item.cursor, column: None, maybe: false }, f),
+                    // A view a view reads, whose columns SQLite may leave out as it may the outer one's.
+                    (Some(v), true) => q.each_node(Some(InView { maybe: true, ..v }), f),
+                    _ => q.each_node(view, f),
+                }
+            }
+            for n in item.args.iter().chain(&item.on) {
+                n.each_node(view, f);
+            }
+        }
+        for n in self.rows.iter().flatten().chain(&self.where_).chain(&self.group_by).chain(&self.having).chain(&self.limit).chain(&self.offset) {
+            n.each_node(view, f);
+        }
+        // A view's ORDER BY, which SQLite may leave out.
+        for n in &self.order_by {
+            n.each_node(view.map(|v| InView { maybe: true, ..v }), f);
+        }
+    }
+}
+
+/// Where an expression is in a view the statement reads: the view as the statement names it, the
+/// cursor the statement reads it by, and the place of the view's result column the expression is
+/// in, or `None` in the rest of the view's query, which runs for every row it reads; `maybe` where
+/// SQLite may run it or not, in a view that view reads or an ORDER BY of a view's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InView<'a> {
+    pub name: &'a str,
+    pub cursor: i64,
+    pub column: Option<usize>,
+    pub maybe: bool,
+}
+
+impl Tree {
+    /// Every expression of the statement as SQLite resolved it, its views expanded, depth first:
+    /// each with where it is in a view the statement reads, where it is in one.
+    pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for s in self.statement.iter().chain(&self.update_from).chain(&self.ddl_select) {
+            s.each_node(None, f);
+        }
+        for c in self.returning.iter().flatten() {
+            c.expr.each_node(None, f);
+        }
+        if let Some(dml) = &self.dml {
+            let upserts = dml.upserts.iter().flat_map(|u| u.set.iter().map(|s| &s.expr).chain(&u.where_));
+            for n in dml.values.iter().flatten().chain(dml.set.iter().map(|s| &s.expr)).chain(&dml.where_).chain(upserts) {
+                n.each_node(None, f);
+            }
+        }
+    }
+}
+
+impl Node {
+    fn each_node<'a>(&'a self, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        f(self, view);
+        if let Some(q) = &self.select {
+            q.each_node(view, f);
+        }
+        for child in self.left.iter().chain(&self.right).chain(&self.filter_where) {
+            child.each_node(view, f);
+        }
+        for child in self.list.iter().chain(&self.args).chain(&self.order_by).chain(&self.partition_by) {
+            child.each_node(view, f);
+        }
     }
 }
 
@@ -395,6 +517,11 @@ pub struct Node {
     // A variable's and a function's.
     #[serde(default)]
     pub name: Option<String>,
+    /// A function's: the byte its name starts at in the statement SQLite prepared; absent where
+    /// the call is a view's, whose text is the view's own, or SQLite keeps no offset for it (a
+    /// join's ON term).
+    #[serde(default)]
+    pub at: Option<usize>,
     // A literal's.
     #[serde(default)]
     pub value: Option<String>,
@@ -433,9 +560,6 @@ pub struct Node {
     /// What a FILTER keeps, an aggregate's as well as a window call's; absent where there is none.
     #[serde(default)]
     pub filter_where: Option<Box<Node>>,
-    /// A `truth` node's: `x IS NOT TRUE` or `x IS NOT FALSE`, the test of `x` against its `right`.
-    #[serde(default)]
-    pub is_not: bool,
     // The operands: `left` a cast's, an IN's, a BETWEEN's, a CASE's, a row value's and a
     // select_column's, null where it has none; `list` an IN's (or `select`), a BETWEEN's, a CASE's
     // and a row value's; `select` a subquery's. Any other operator writes the operands it has.
@@ -468,7 +592,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "tables"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "triggers", "pragma"] }
     }
 }
 
@@ -533,7 +657,6 @@ impl Members for Node {
             "between" | "case" | "vector" => members.extend(["left", "list"]),
             "select" | "exists" => members.push("select"),
             "select_column" => members.extend(["index", "left"]),
-            "truth" => members.extend(["isNot", "left", "right"]),
             _ => {}
         }
         members
@@ -690,7 +813,7 @@ mod tests {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "schemaErrors": [] })
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {

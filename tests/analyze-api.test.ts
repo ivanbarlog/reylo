@@ -101,8 +101,11 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
     create table audit (what text);
     create view titles as select p.title, u.name from posts p join users u on u.id = p.author_id;
     create trigger audit_likes after insert on likes begin insert into audit (what) values ('like'); end;
+    create table events (id integer primary key, autoincrement_hint text);
+    create virtual table docs
+using fts5(body);
   `)}`;
-  const [read, view, inserted, deleted, triggered, begin, pragma, ddl] = await same(url, [
+  const [read, view, inserted, deleted, triggered, begin, pragma, ddl, event, search, quoted, commented, indexed] = await same(url, [
     "select id, name from users where id = :id",
     "select title, name from titles",
     "insert into users (name) values (:name) returning id",
@@ -111,6 +114,11 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
     "begin",
     "pragma foreign_keys = on",
     "create table more (id integer primary key)",
+    "insert into events (autoincrement_hint) values (:hint)",
+    "select body from docs",
+    `pragma "user_version"`,
+    "pragma user_version -- was = 3",
+    "insert into docs (body) values (:body)",
   ]);
   assert.deepEqual(read!.capabilities, { tables: { users: "read" } });
   // A view reads the tables it is made of.
@@ -124,6 +132,15 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
   assert.deepEqual(begin!.capabilities, { tables: {}, transaction: true });
   assert.deepEqual(pragma!.capabilities, { tables: {}, ddl: true, session: true });
   assert.deepEqual(ddl!.capabilities, { tables: "unknown", ddl: true });
+  // What SQLite holds of each table decides, whatever its DDL's text spells: a column named like
+  // the keyword is no AUTOINCREMENT, and a built-in module is one wherever its USING is written (at the start of a line here).
+  assert.deepEqual(event!.capabilities, { tables: { events: "write" } });
+  assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
+  // A write to one also writes the tables that hold its index, which the statement does not name.
+  assert.deepEqual(indexed!.capabilities, { tables: "unknown" });
+  // A PRAGMA is the one SQLite reads, quoted or not, and a comment gives it no value.
+  assert.deepEqual(quoted!.capabilities, { tables: {} });
+  assert.deepEqual(commented!.capabilities, { tables: {} });
 });
 
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {

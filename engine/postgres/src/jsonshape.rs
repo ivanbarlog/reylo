@@ -251,12 +251,12 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
 }
 
-/// A resolved type as JSON holds its values, at any depth: each struct with the last of two
-/// fields of one name, a type with a cast of its own to JSON as the JSON that cast writes, and a
-/// slot that may hold JSON's null nullable. Applied once a whole type is resolved, to a document
+/// A resolved type as JSON holds its values, at any depth: a type with a cast of its own to JSON
+/// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
+/// field, two of one name included, which the result's naming rules refuse
+/// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
 /// and to each item of a tuple, whose JSON Schema is written from it.
-fn as_json_holds(mut ty: Type, registry: &TypeRegistry) -> Type {
-    last_of_each_name_within(&mut ty);
+fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
     ty
@@ -540,7 +540,7 @@ impl Builder<'_> {
                     // One inside any other subquery may be the outer query's ([`crate::levels`]),
                     // which says nothing of its rows, and the windows are the top statement's.
                     let has_a_row = match f.over.as_deref() {
-                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
+                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
                         None => self.plain_group(),
                     };
                     let grouped = self.dialect == Dialect::Postgres && has_a_row && f.agg_filter.is_none();
@@ -789,7 +789,7 @@ impl Builder<'_> {
                 // that holds the current row, has a row, as does one of a scalar subquery that
                 // groups ([`Builder::plain_group`]); anywhere else it may be NULL.
                 let has_a_row = match inner.over.as_deref() {
-                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
+                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
                     None => self.plain_group(),
                 };
                 let non_null = has_a_row && inner.agg_filter.is_none();
@@ -1682,9 +1682,8 @@ struct ResolveCtx<'a> {
     probes: &'a [Option<Outcome>],
     registry: &'a TypeRegistry,
     param_oids: &'a [u32],
-    /// Whether the shape is read as JSON, where a row is an object, which keeps the last of two
-    /// fields of one name ([`last_of_each_name_within`], once the type is resolved); a row at a SQL
-    /// position is read by position, every field in its place.
+    /// Whether the shape is read as JSON, where a row is an object; a row at a SQL position is read
+    /// by position, every field in its place.
     document: bool,
 }
 
@@ -1692,38 +1691,6 @@ struct ResolveCtx<'a> {
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
-}
-
-/// `ty` as a document holds it, at any depth: each struct with the last of each name, where the
-/// first of it stood, as JSON reads an object.
-fn last_of_each_name_within(ty: &mut Type) {
-    match &mut ty.kind {
-        Kind::Struct(record) => {
-            record.fields = last_of_each_name(std::mem::take(&mut record.fields));
-            for field in &mut record.fields {
-                last_of_each_name_within(&mut field.ty);
-            }
-            if let Some(extra) = record.extra.as_mut() {
-                last_of_each_name_within(&mut extra.ty);
-            }
-        }
-        Kind::Array(array) => last_of_each_name_within(&mut array.element.ty),
-        Kind::Map(map) => last_of_each_name_within(&mut map.value.ty),
-        Kind::Json(JsonType { content: Some(content), .. }) => last_of_each_name_within(&mut content.ty),
-        _ => {}
-    }
-}
-
-/// `fields` with the last of each name, where the first of it stood.
-fn last_of_each_name(fields: Vec<Field>) -> Vec<Field> {
-    let mut out: Vec<Field> = Vec::with_capacity(fields.len());
-    for field in fields {
-        match out.iter_mut().find(|f| f.name == field.name) {
-            Some(first) => *first = field,
-            None => out.push(field),
-        }
-    }
-    out
 }
 
 impl ResolveCtx<'_> {
@@ -2077,13 +2044,10 @@ pub(crate) fn is_star(node: &Node) -> bool {
     }
 }
 
-/// A key and its value added to an object's fields. A key given twice holds the last value given
-/// for it: `jsonb` keeps that pair alone, and `json` writes both, of which a parser keeps the last.
+/// A key and its value added to an object's fields. A key given twice stays twice, which the
+/// result's naming rules refuse ([`crate::analysis::repeated_field`]).
 fn set_field(fields: &mut Vec<(String, Shape)>, key: String, value: Shape) {
-    match fields.iter_mut().find(|(k, _)| *k == key) {
-        Some(field) => field.1 = value,
-        None => fields.push((key, value)),
-    }
+    fields.push((key, value));
 }
 
 /// A literal string, which is the only thing a key may be.
@@ -2441,9 +2405,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_given_twice_holds_its_last_value() {
+    fn a_key_given_twice_stays_twice() {
         let column = |index| Shape::Column { probe: 0, index };
-        let fields = vec![("id".to_string(), column(2)), ("name".to_string(), column(1))];
+        let fields = vec![("id".to_string(), column(0)), ("name".to_string(), column(1)), ("id".to_string(), column(2))];
         for sql in ["SELECT jsonb_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT json_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT JSON_OBJECT('id': u.id, 'name': u.name, 'id': u.email) AS o FROM users u"] {
             assert_eq!(shapes(sql).columns[0].1, Shape::Object { fields: fields.clone(), non_null: true }, "{sql}");
         }

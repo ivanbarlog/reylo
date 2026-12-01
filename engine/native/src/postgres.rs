@@ -1018,6 +1018,16 @@ fn failure(e: &tokio_postgres::Error) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// A FATAL at the connection's start is a database that cannot be reached, whatever language the
+    /// server names its severity in.
+    #[test]
+    fn a_fatal_error_in_another_language_is_unreachable() {
+        let url = crate::clients::tokio_postgres::tests::refusing(false, &[(b'S', "ВАЖНО"), (b'V', "FATAL"), (b'C', "3D000"), (b'M', "база данных \"app\" не существует")]);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(tokio_postgres::connect(&url, tokio_postgres::NoTls)).err().expect("refused");
+        assert_eq!(super::failure(&error)["status"], "unreachable");
+    }
+
     /// The DateStyle error ([`super::held_to_iso`]) turns on the session's style, which the schema's
     /// fingerprint reads, so an entry that holds the error goes when the style does.
     #[test]

@@ -628,7 +628,7 @@ export const SCENARIOS: Scenario[] = [
         refused = e;
       }
       const calledByRunSync = sent.stop();
-      if (!(refused instanceof TypeError) || !/^runSync takes a synchronous SQLite client/.test(refused.message)) throw new Violation(`runSync on an asynchronous client did not throw reylo's TypeError: ${describe(refused)}`);
+      if (!(refused instanceof TypeError) || !/^\.runSync\(\) takes a synchronous SQLite client/.test(refused.message)) throw new Violation(`runSync on an asynchronous client did not throw reylo's TypeError: ${describe(refused)}`);
       if (!calledByRunSync.startsWith("no method") && !calledByRunSync.startsWith("the client as a function")) throw new Violation(`runSync called ${calledByRunSync} before refusing the client`);
       return `reylo called ${dispatched}; run returned a promise and rejected on a failing statement; runSync refused the client before calling it`;
     },

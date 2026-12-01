@@ -1,0 +1,16 @@
+create table new_z (id integer primary key, raw text, code text as (raw) stored unique);
+create table new_c (id integer primary key, p_code text, z_code text references new_z (code));
+insert into new_z (id, raw) select id, raw from z;
+insert into new_c (id, p_code, z_code) select id, p_code, z_code from c;
+drop table c;
+drop table z;
+alter table new_z rename to z;
+alter table new_c rename to c;
+create table new_p (id integer primary key, code text unique);
+create table new_c (id integer primary key, p_code text, z_code text references z (code));
+insert into new_p (id, code) select id, code from p;
+insert into new_c (id, p_code, z_code) select id, p_code, z_code from c;
+drop table c;
+drop table p;
+alter table new_p rename to p;
+alter table new_c rename to c;

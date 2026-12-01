@@ -1,6 +1,0 @@
-derived.sql: many (n: varchar) -> { v: bigint | int?, n: varchar? }
-document.sql: many (n: varchar) -> { o: json { v: bigint? }, n: varchar? }
-kept.sql: at_most_one (n: varchar) -> { m: tinyint?, n: varchar? }
-kept_document.sql: many (n: varchar) -> { o: json { c: tinyint?, m: bigint? }, n: varchar? }
-merged.sql: many (n: varchar) -> { v: bigint | int?, i: bigint | int?, n: varchar? }
-union.sql: many () -> { v: bigint | int? }

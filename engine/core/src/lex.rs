@@ -1120,6 +1120,36 @@ pub fn first_word(sql: &str, lexed: &Lexed, dialect: Dialect) -> String {
     sql[start..].chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase()
 }
 
+/// The first byte at or after `i` that is neither whitespace nor inside one of `opaque`'s
+/// comments ([`Lexed::opaque`]).
+pub fn past_blank(sql: &str, mut i: usize, opaque: &[(usize, usize)]) -> usize {
+    let b = sql.as_bytes();
+    loop {
+        while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+            i += 1;
+        }
+        match opaque.iter().find(|&&(s, _)| s == i && is_comment(&sql[s..])) {
+            Some(&(_, end)) => i = end,
+            None => return i,
+        }
+    }
+}
+
+/// Where the text before `i` ends once the whitespace and the comments of `opaque` just before it
+/// are left out.
+pub fn before_blank(sql: &str, mut i: usize, opaque: &[(usize, usize)]) -> usize {
+    let b = sql.as_bytes();
+    loop {
+        while i > 0 && b[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        match opaque.iter().find(|&&(s, e)| e == i && is_comment(&sql[s..])) {
+            Some(&(s, _)) => i = s,
+            None => return i,
+        }
+    }
+}
+
 /// The first byte at or after `i` that is neither whitespace nor inside a comment.
 pub fn past_comments(sql: &str, lexed: &Lexed, dialect: Dialect, mut i: usize) -> usize {
     let rules = Rules::of(dialect);

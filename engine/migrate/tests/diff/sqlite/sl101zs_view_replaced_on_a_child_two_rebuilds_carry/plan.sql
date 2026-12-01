@@ -1,0 +1,18 @@
+drop view xv;
+create table new_p (id integer primary key, a int unique);
+create table new_x (id integer primary key, pid integer references new_p (id), qid integer, v int unique, w int);
+insert into new_p (id, a) select id, a from p;
+insert into new_x (id, pid, qid, v, w) select id, pid, qid, v, w from x;
+drop table x;
+drop table p;
+alter table new_p rename to p;
+alter table new_x rename to x;
+create table new_q (id integer primary key, b int unique);
+create table new_x (id integer primary key, pid integer references p (id), qid integer, v int unique, w int);
+insert into new_q (id, b) select id, b from q;
+insert into new_x (id, pid, qid, v, w) select id, pid, qid, v, w from x;
+drop table x;
+drop table q;
+alter table new_q rename to q;
+alter table new_x rename to x;
+create view xv as select id, w from x;

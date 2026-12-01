@@ -84,6 +84,14 @@ pub const AS_MADE: &str = "revoked as it is made";
 /// around the rewrite, and the column's default is taken off.
 pub const HOLDS_ROW: &str = "holds a value of the row of ";
 
+/// The ops a plan has written so far, in the order it chose, by their objects' ids.
+#[derive(Default)]
+pub struct Written {
+    pub dropped: BTreeSet<String>,
+    pub altered: BTreeSet<String>,
+    pub created: BTreeSet<String>,
+}
+
 /// One object of a schema.
 #[derive(Clone, Debug, Default)]
 pub struct Object {
@@ -306,6 +314,13 @@ pub trait Alterer: Send {
     fn releases(&self, from: &Object, to: &Object) -> bool {
         let _ = (from, to);
         false
+    }
+    /// The statements of a change of `from` to `to` written where the plan's order puts it, after
+    /// the ops `written` holds: None keeps those `alter` wrote before the order was chosen (a SQLite
+    /// rebuild that makes other tables again writes each as it is then).
+    fn alter_after(&self, from: &Object, to: &Object, written: &Written) -> Option<Vec<String>> {
+        let _ = (from, to, written);
+        None
     }
     /// The plan's statements once ordered, for the settings that let them run in that order: a
     /// Postgres function's body calls others the server keeps no record of, so no order is safe.
@@ -2180,6 +2195,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
         }
     }
+    // What the order has written before each op, which a change written where it runs reads.
+    let mut written = Written::default();
     for k in order {
         match &ops[k] {
             Op::Drop(id) => {
@@ -2221,7 +2238,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     let (a, b) = (&from.objects[old_id].def, &to.objects[id].def);
                     plan.renames.push((old_id.clone(), new_name, (a != b).then(|| (a.clone(), b.clone()))));
                 }
-                plan.statements.extend(alters[id].iter().cloned());
+                let after = from.objects.get(id).zip(to.objects.get(id)).and_then(|(a, b)| alterer.alter_after(a, b, &written));
+                plan.statements.extend(after.unwrap_or_else(|| alters[id].clone()));
             }
             Op::Create(id) => {
                 let o = &to.objects[id];
@@ -2233,6 +2251,12 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Unhook(id) => plan.statements.extend(hooks[id].0.iter().cloned()),
             Op::Rehook(id) => plan.statements.extend(hooks[id].1.iter().cloned()),
         }
+        match &ops[k] {
+            Op::Drop(id) => written.dropped.insert(id.clone()),
+            Op::Alter(id) => written.altered.insert(id.clone()),
+            Op::Create(id) => written.created.insert(id.clone()),
+            Op::Unhook(_) | Op::Rehook(_) => false,
+        };
     }
     alterer.finish(&mut plan.statements);
     plan

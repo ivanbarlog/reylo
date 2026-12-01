@@ -152,7 +152,28 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
     const [own] = await sql`select created_by from t where id = 1`;
     assert.deepEqual(own, { createdBy: 9007199254740993n }, "the control: the app's own query");
     await sql.end();
-    const rowTransform = postgres(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
+    // Every option that changes what postgres.js gives its own queries, at once: from 4.2 none reaches Reylo's.
+    const everything = postgres(url.href, { types: { bigint: { ...postgres.BigInt, decode: () => "app's decode" }, text: { to: 25, from: [25], serialize: String, parse: (x: string) => `app:${x}` } }, transform: { ...postgres.camel, value: () => "app's value", row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
+    assert.deepEqual(plain(await q.run(everything)), PG_ROWS, "postgres.js with types, decode and every transform");
+    assert.deepEqual(plain(await everything.begin((t: unknown) => q.run(t))), PG_ROWS, "its transaction");
+    await assert.rejects(byHand.run(everything), /transform\.row rewrites every row/, "a query defined by hand has no columns, so it keeps .raw(), and its names the app's");
+    const named = postgres(url.href, { transform: postgres.camel, onnotice: () => {} });
+    const [byHandRow] = (await byHand.run(named)) as Record<string, unknown>[];
+    assert.ok("createdBy" in byHandRow! && !("created_by" in byHandRow!), "a query defined by hand has the app's names");
+    await named.end();
+    const reserved = await everything.reserve();
+    assert.deepEqual(plain(await q.run(reserved)), PG_ROWS, "its reserved connection");
+    reserved.release();
+    const [app] = await everything`select created_by from t where id = 1`;
+    assert.ok("wrapped" in app, "the control: the app's own query");
+    await everything.end();
+    // Before 4.2, where a query takes no parsers past the app's transforms, the rows come through .raw(), which transform.row rewrites.
+    const postgres3 = driver("postgres-3");
+    const sql3 = postgres3(url.href, { types: { bigint: postgres3.BigInt }, transform: postgres3.camel, onnotice: () => {} });
+    assert.deepEqual(plain(await q.run(sql3)), PG_ROWS, "postgres.js 3 with transform camel and types bigint");
+    assert.deepEqual(plain(await sql3.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js 3's transaction");
+    await sql3.end();
+    const rowTransform = postgres3(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
     await assert.rejects(q.run(rowTransform), /transform\.row rewrites every row/);
     await rowTransform.end();
     // Drizzle's driver with int8 as its digits, dates and times as Postgres's text and an app decoder on

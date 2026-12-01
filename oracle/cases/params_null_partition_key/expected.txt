@@ -1,7 +1,0 @@
-hash_insert.sql: none (k: int4?, v: int4?) -> {  }
-list_default.sql: none (k: int4?, v: int4?) -> {  }
-list_insert.sql: none (k: int4, v: int4?) -> {  }
-list_null_listed.sql: none (k: int4?, v: int4?) -> {  }
-list_text_insert.sql: none (k: text(¬NUL), v: int4?) -> {  }
-list_update.sql: none (k: int4) -> {  }
-range_insert.sql: none (k: int4, v: int4?) -> {  }

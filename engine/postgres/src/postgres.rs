@@ -15,7 +15,6 @@ use crate::cardinality::{self, Catalog};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
 use crate::infer::{self, Trust};
-use reylo_engine_core::refusal::{self, Cmp, Probe};
 use crate::jsonshape;
 use crate::levels::Columns;
 use crate::lex::{self, Lexed, Rewritten, Target};
@@ -157,10 +156,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
       WHERE c.oid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rels r) \
       UNION SELECT d.attrelid, d.attnum, t.oid FROM domains d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.oid \
-        JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
-    kin(root, oid) AS ( \
-      SELECT r.oid, i.inhrelid FROM rels r JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) r.oid \
-      UNION SELECT n.root, i.inhrelid FROM kin n JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) n.oid) \
+        JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
     SELECT r.name, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, \
       a.attnotnull OR c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) OR EXISTS (SELECT 1 FROM domains d JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) d.oid \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum AND t.typnotnull), \
@@ -172,34 +168,22 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
-      (SELECT pg_catalog.pg_get_expr(g.adbin, g.adrelid, true) FROM pg_catalog.pg_attrdef g \
-        WHERE a.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" \
-          AND g.adrelid OPERATOR(pg_catalog.=) a.attrelid AND g.adnum OPERATOR(pg_catalog.=) a.attnum), \
-      ARRAY(SELECT n.oid::pg_catalog.regclass::pg_catalog.text FROM kin n WHERE n.root OPERATOR(pg_catalog.=) c.oid ORDER BY 1), \
-      c.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\", \
-      (SELECT CASE WHEN p.partstrat OPERATOR(pg_catalog.=) 'l'::pg_catalog.\"char\" THEN ARRAY(SELECT pg_catalog.pg_get_expr(b.relpartbound, b.oid) \
-          FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class b ON b.oid OPERATOR(pg_catalog.=) i.inhrelid WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid) \
-        ELSE '{}'::pg_catalog.text[] END FROM pg_catalog.pg_partitioned_table p WHERE p.partrelid OPERATOR(pg_catalog.=) c.oid \
-        AND p.partstrat OPERATOR(pg_catalog.=) ANY ('{l,r}'::pg_catalog.\"char\"[]) AND p.partdefid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
-        AND a.attnum OPERATOR(pg_catalog.=) ANY (p.partattrs::pg_catalog.int2[])), \
       c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
 ) } }
-/// Whether each column of the named relations refuses null in a row the relation itself holds, for
-/// a parameter written to it ([`Engine::nullable_params`]): `(relation, attnum, column, whether its
-/// NOT NULL or a domain of its type's declared NOT NULL refuses it, or the relation is a view, whose
-/// columns say nothing of what the table or the rule or trigger behind it takes, the enforced CHECKs
-/// of the table that read the column, the CHECKs of every domain of its type, a generated column's
-/// expression, the relation's partitions and children at every depth, whether it is partitioned,
-/// where its partitioning may route a NULL in the column to no partition, its partitions' bounds
-/// ([`routes_null_nowhere`]), and whether it is a view)`, each CHECK and expression as the server
-/// prints it. A CHECK refuses null where it is false wherever the column is NULL ([`refuses_null`]); a NOT VALID one still checks every row
-/// written. A foreign table's CHECKs and generated columns check nothing, and are left out, and so
-/// is a CHECK `NOT ENFORCED`, which `conenforced` says (PostgreSQL 18; before it every CHECK is
-/// enforced, and the column does not exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1`
-/// is `text[]` of relation names as the statement writes them, schema-qualified or resolved
-/// through the search path, `$2` how many; the relation is named as `$1` names it.
+/// Whether each column of the named relations refuses null, for a parameter written to it
+/// ([`Engine::nullable_params`]): `(relation, attnum, column, whether its NOT NULL or a domain of
+/// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
+/// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
+/// read the column, the CHECKs of every domain of its type, and whether the relation is a view)`,
+/// each CHECK as the server prints it. A CHECK refuses null where it tests the column `IS NOT NULL`
+/// among its conjuncts ([`refuses_null`]); a NOT VALID one still checks every row written. A
+/// foreign table's CHECKs check nothing, and are left out, and so is a CHECK `NOT ENFORCED`, which
+/// `conenforced` says (PostgreSQL 18; before it every CHECK is enforced, and the column does not
+/// exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1` is `text[]` of relation names as the
+/// statement writes them, schema-qualified or resolved through the search path, `$2` how many; the
+/// relation is named as `$1` names it.
 pub const REFUSES_NULL_QUERY: &str = refuses_null_query!("AND k.conenforced ");
 /// [`REFUSES_NULL_QUERY`] for a server before PostgreSQL 18 ([`Trust::jsonb_casts_raise`] says which).
 pub const REFUSES_NULL_QUERY_BEFORE_18: &str = refuses_null_query!("");
@@ -702,8 +686,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 /// it says of the overloads of the others: one session-scoped query. A server that refuses it
 /// leaves every name shadowed.
 pub fn trust(host: &Host) -> Lazy<Trust> {
-    let mut operators: Vec<&str> = infer::POSTGRES_OPERATORS.to_vec();
-    operators.extend(infer::POSTGRES_STRICT_OPERATORS.iter().filter(|o| !infer::POSTGRES_OPERATORS.contains(o)));
+    let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
     let rows = host.query(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
     let asked: HashSet<String> = operators.iter().chain(&functions).map(|n| n.to_string()).collect();
@@ -797,6 +780,39 @@ fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String
     let names = |sql| host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>());
     let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY), names(cardinality::SET_RETURNING_ATTRIBUTES_QUERY));
     Some((operators?, attributes?))
+}
+
+/// Each call of one of `names` the statement makes, as the parse tree holds it: named with no
+/// schema (a name qualified with one is somebody else's function), with its argument count,
+/// whether one is `VARIADIC`, and where the statement writes its name.
+fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::PairedCall> {
+    fn walk(v: &Value, names: &[&str], rewritten: &Rewritten, out: &mut Vec<crate::analysis::PairedCall>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(call) = map.get("FuncCall") {
+                    let parts: Vec<&str> = call.get("funcname").and_then(Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect();
+                    if let ([name], Some(location)) = (parts.as_slice(), call.get("location").and_then(Value::as_u64)) {
+                        if names.contains(name) {
+                            let count = call.get("args").and_then(Value::as_array).map_or(0, Vec::len);
+                            let variadic = call.get("func_variadic").and_then(Value::as_bool).unwrap_or(false);
+                            // A quoted name's location is its opening quote's.
+                            let start = rewritten.to_original(location as usize);
+                            let quoted = rewritten.sql.as_bytes().get(location as usize) == Some(&b'"');
+                            out.push(crate::analysis::PairedCall { name: name.to_string(), count, variadic, at: Some((start, name.len() + if quoted { 2 } else { 0 })), view: None });
+                        }
+                    }
+                }
+                map.values().for_each(|child| walk(child, names, rewritten, out));
+            }
+            Value::Array(items) => items.iter().for_each(|child| walk(child, names, rewritten, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(tree) = crate::stack::parse(&rewritten.sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()) {
+        walk(&tree, names, rewritten, &mut out);
+    }
+    out
 }
 
 /// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
@@ -981,7 +997,7 @@ impl<'a> Engine<'a> {
         let relations = relations_of(parsed.as_ref());
         // A parameter's TypeScript type carries null only where the statement lets the caller
         // pass one (see `nullable_params`); every other parameter is a non-null value.
-        let nullable = self.nullable_params(&rewritten.sql, rewritten.order.len(), parsed.as_ref(), &relations, &marked);
+        let nullable = self.nullable_params(parsed.as_ref(), &relations, &marked);
         // A parameter cast to `nullable(…)` and written whole to a column that refuses null would
         // be refused at run time for the null its type allows: an error at the parameter.
         for (n, relation, column) in nullable.iter().flat_map(|n| &n.refused) {
@@ -1061,7 +1077,7 @@ impl<'a> Engine<'a> {
         // A JSON object of an odd count of arguments, which Postgres prepares and refuses when it
         // runs; only the built-in constructors, which a user's function of the name may shadow.
         let constructors: Vec<&str> = ["json_build_object", "jsonb_build_object"].into_iter().filter(|n| trust.builtin(n)).collect();
-        diagnostics.extend(crate::analysis::odd_pairs(sql, lexed, &constructors));
+        diagnostics.extend(crate::analysis::odd_pairs(sql, &paired_calls(&rewritten, &constructors)));
         // An INSERT that leaves out a column its rows must write, or writes DEFAULT to one: the
         // server prepares it and refuses each row it inserts. A row trigger that runs before the
         // insert or in its place may fill the column, and a rule may rewrite the insert, so then
@@ -1456,14 +1472,13 @@ impl<'a> Engine<'a> {
     /// (`marked`), and each one that is, bare, with no cast, the whole value written to a column
     /// that may hold null, wherever it is written (a parameter that also fills a column that
     /// refuses null cannot be null). A column refuses null by its `NOT NULL`, by its domain's
-    /// (declared `not null`, or a CHECK false for a NULL `VALUE`), by a CHECK that is false
-    /// wherever it is NULL ([`refuses_null`]), or by a NOT NULL generated column that is NULL
-    /// wherever it is. Any other cast parameter is its cast's type, which the cast states
+    /// (declared `not null`, or checking `VALUE IS NOT NULL`), or by a CHECK that tests it `IS NOT
+    /// NULL` ([`refuses_null`]). Any other cast parameter is its cast's type, which the cast states
     /// whole, and nothing else lets a parameter take null: not a `coalesce` of it, not a null test.
     /// The rules take every other parameter as a non-null value, which is what its TypeScript type
     /// promises. Beside them, each marked parameter written whole to a column that refuses null, as
     /// `(parameter, relation, column)`.
-    fn nullable_params(&self, sql: &str, count: usize, parsed: Option<&Parsed>, relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
+    fn nullable_params(&self, parsed: Option<&Parsed>, relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
         let mut out = Nullable { params: marked.clone(), refused: Vec::new() };
         let Some(parsed) = parsed else { return Some(out) };
         let checked: Vec<&(i32, String, analyze::Filled)> = parsed.filled.iter().chain(&parsed.selected).filter(|(n, _, _)| marked.contains(n)).collect();
@@ -1471,11 +1486,6 @@ impl<'a> Engine<'a> {
             return Some(out);
         }
         let mut written: Vec<String> = parsed.bare.iter().chain(checked.iter().copied()).map(|(_, relation, _)| relation.clone()).collect();
-        // A data-modifying WITH query's RETURNING may carry a parameter's value into any table the
-        // statement writes ([`copied`]).
-        if parsed.nested_writes {
-            written.extend(parsed.write_set.iter().cloned());
-        }
         written.sort();
         written.dedup();
         let trust = trust(self.host);
@@ -1483,85 +1493,45 @@ impl<'a> Engine<'a> {
         // server's version, which `trust` holds.
         let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
         let prefetched = self.prefetch(relations);
-        let (refusing, (), trust) = (refusing?, prefetched?, trust?);
-        let rows = refusing.unwrap_or_default();
-        // A write lands in the rows of the tables it reaches, and meets each one's own constraints:
-        // an INSERT, the table it names, or the partition it is routed to; an UPDATE without ONLY,
-        // the table and each of its children too. A column refuses null where any of them refuses
-        // it there.
-        let reaches = |n: i32, relation: &str, column: &analyze::Filled| parsed.reaching.iter().any(|(p, r, c)| *p == n && r == relation && c == column);
-        let mut below: Vec<String> = Vec::new();
-        for row in &rows {
-            let Some(relation) = row.first().and_then(as_str) else { continue };
-            let partitioned = row.get(8).and_then(as_bool).unwrap_or(false);
-            if partitioned || parsed.reaching.iter().any(|(_, r, _)| r == relation) {
-                below.extend(row.get(7).and_then(as_strings).unwrap_or_default());
+        let (refusing, (), _) = (refusing?, prefetched?, trust?);
+        // Per relation, by attribute: whether the column refuses null.
+        let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
+        // A view's column may refuse null, by its table or a rule or trigger behind it, but need
+        // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
+        let mut views: HashSet<String> = HashSet::new();
+        for row in refusing.unwrap_or_default() {
+            let (Some(relation), Some(attnum), Some(column), Some(not_null)) = (row.first().and_then(as_str), row.get(1).and_then(as_u32), row.get(2).and_then(as_str), row.get(3).and_then(as_bool)) else { continue };
+            if row.get(6).and_then(as_bool) == Some(true) {
+                views.insert(relation.to_string());
             }
-        }
-        below.sort();
-        below.dedup();
-        let below_rows = if below.is_empty() { Some(Ok(Vec::new())) } else { by_relation(self.host, refusals_query(&trust), &below) };
-        let below_rows = below_rows?.unwrap_or_default();
-        let own = own_refusals(&rows, &trust);
-        let theirs = own_refusals(&below_rows, &trust);
-        // Each partitioned table among them, which holds no rows of its own.
-        let partitioned: HashSet<&str> = rows.iter().chain(&below_rows).filter(|row| row.get(8).and_then(as_bool).unwrap_or(false)).filter_map(|row| row.first().and_then(as_str)).collect();
-        // Per relation, by attribute: whether the column refuses null in a write to the relation
-        // alone, and in one that reaches its children too.
-        let mut refuses: HashMap<(String, i32), (bool, bool)> = HashMap::new();
-        for row in &rows {
-            let (Some(relation), Some(attnum), Some(column)) = (row.first().and_then(as_str), row.get(1).and_then(as_u32), row.get(2).and_then(as_str)) else { continue };
-            let descendants = row.get(7).and_then(as_strings).unwrap_or_default();
-            let below = descendants.iter().filter(|t| !partitioned.contains(t.as_str())).any(|t| theirs.get(&(t.as_str(), column)).copied().unwrap_or(false));
-            let itself = own.get(&(relation, column)).copied().unwrap_or(false);
-            // A NULL partition key no partition takes is refused before any partition sees it.
-            let routed_nowhere = row.get(9).and_then(as_strings).is_some_and(|bounds| routes_null_nowhere(&bounds));
-            let refused = if partitioned.contains(relation) && !descendants.is_empty() { (below || routed_nowhere, below || routed_nowhere) } else { (itself || routed_nowhere, itself || below || routed_nowhere) };
-            refuses.insert((relation.to_string(), attnum as i32), refused);
+            let checked = row.get(4).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, column));
+            let domain = row.get(5).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, "value"));
+            refuses.insert((relation.to_string(), attnum as i32), not_null || checked || domain);
         }
         let columns = self.columns_by_name.borrow();
-        // The column `column` of `relation` names, and whether it refuses null in a write that
-        // reaches children (`reach`) or not; a column the refusals do not name keeps its NOT NULL
-        // alone.
-        let column_of = |relation: &String, column: &analyze::Filled, reach: bool| {
+        // The column `column` of `relation` names, and whether it refuses null; a column the
+        // refusals do not name keeps its NOT NULL alone.
+        let column_of = |relation: &String, column: &analyze::Filled| {
             let known = columns.get(relation)?;
             let (attnum, (name, not_null)) = match column {
                 analyze::Filled::Name(name) => known.iter().find(|(_, (c, _))| c == name),
                 analyze::Filled::Position(i) => known.iter().nth(*i),
             }?;
-            Some((name.clone(), refuses.get(&(relation.clone(), *attnum)).map_or(*not_null, |(alone, reaching)| if reach { *reaching } else { *alone })))
+            Some((name.clone(), refuses.get(&(relation.clone(), *attnum)).copied().unwrap_or(*not_null)))
         };
-        // A parameter written somewhere takes the refusal of every column its NULL lands in from
-        // there, as a copy the statement makes carries it ([`copied`]).
-        let positional = |relation: &str| -> Option<Vec<String>> { columns.get(relation).map(|known| known.values().map(|(name, _)| name.clone()).collect()) };
-        let mut copies = copied(sql, count, &trust, &positional);
-        // An upsert's own assignment of a parameter is among `filled` already.
-        copies.retain(|copy| !parsed.filled.contains(copy) && !parsed.selected.contains(copy));
         let mut fills: HashMap<i32, bool> = HashMap::new();
         for (n, relation, column) in &parsed.bare {
-            if let Some((_, refused)) = column_of(relation, column, reaches(*n, relation, column)) {
+            if let Some((_, refused)) = column_of(relation, column) {
                 *fills.entry(*n).or_insert(true) &= !refused;
             }
         }
-        for (n, relation, column) in &copies {
-            if let (Some(fill), Some((_, refused))) = (fills.get_mut(n), column_of(relation, column, false)) {
-                *fill &= !refused;
-            }
-        }
         out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(n, _)| n));
-        // A view's column may refuse null, by its table or a rule or trigger behind it, but need
-        // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
-        let views: HashSet<&str> = rows.iter().filter(|row| row.get(10).and_then(as_bool).unwrap_or(false)).filter_map(|row| row.first().and_then(as_str)).collect();
-        for (n, relation, column) in checked.into_iter().chain(copies.iter().filter(|(n, _, _)| marked.contains(n))) {
-            if views.contains(relation.as_str()) {
+        for (n, relation, column) in checked {
+            if views.contains(relation) {
                 continue;
             }
-            // A write by its place and a copy to the same column by its name are one refusal.
-            if let Some((name, true)) = column_of(relation, column, reaches(*n, relation, column)) {
-                let refused = (*n, relation.clone(), name);
-                if !out.refused.contains(&refused) {
-                    out.refused.push(refused);
-                }
+            if let Some((name, true)) = column_of(relation, column) {
+                out.refused.push((*n, relation.clone(), name));
             }
         }
         Some(out)
@@ -3660,456 +3630,32 @@ pub fn with_values(ty: Type, values: Option<&[String]>, string: bool) -> Type {
     }
 }
 
-/// Per relation and column, from [`REFUSES_NULL_QUERY`]'s rows, whether the relation refuses null
-/// there in a row it holds itself: by the column's NOT NULL, its domain's or a CHECK, or by a
-/// generated column that refuses null, by those, and is NULL wherever the column is
-/// ([`refusal::refused_by_generated`]).
-fn own_refusals<'r>(rows: &'r [Vec<Value>], trust: &Trust) -> HashMap<(&'r str, &'r str), bool> {
-    let mut own: Vec<(&str, &str, bool)> = Vec::new();
-    let mut columns: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut generated: HashMap<&str, Vec<(String, bool, Probe)>> = HashMap::new();
-    for row in rows {
-        let (Some(relation), Some(column), Some(not_null)) = (row.first().and_then(as_str), row.get(2).and_then(as_str), row.get(3).and_then(as_bool)) else { continue };
-        let checked = row.get(4).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, column, trust));
-        let domain = row.get(5).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, "value", trust));
-        let refused = not_null || checked || domain;
-        own.push((relation, column, refused));
-        columns.entry(relation).or_default().push(column.to_string());
-        if let Some(expression) = row.get(6).and_then(as_str) {
-            generated.entry(relation).or_default().push((column.to_string(), refused, probe_text(expression, trust).unwrap_or(Probe::Unknown)));
-        }
-    }
-    let by_generated: HashMap<&str, HashSet<String>> = generated.iter().map(|(relation, g)| (*relation, refusal::refused_by_generated(&columns[relation], g))).collect();
-    own.into_iter().map(|(relation, column, refused)| ((relation, column), refused || by_generated.get(relation).is_some_and(|r| r.contains(column)))).collect()
-}
-
-/// Whether a partitioned table routes a NULL key to no partition, from the bounds of its partitions
-/// as the server prints them, where it is partitioned by LIST or RANGE over the column itself with
-/// no DEFAULT partition: a RANGE's never takes NULL, and a LIST's takes it only where one of its
-/// bounds lists NULL (`FOR VALUES IN (1, NULL)`). A bound the parser does not read may list it.
-fn routes_null_nowhere(bounds: &[String]) -> bool {
-    let lists_null = |bound: &str| {
-        let Some(list) = bound.strip_prefix("FOR VALUES IN (").and_then(|b| b.strip_suffix(')')) else { return true };
-        let Ok(parsed) = crate::stack::parse(&format!("SELECT {list}")) else { return true };
-        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return true };
-        fn null(node: Option<&syntax::postgres::protobuf::Node>) -> bool {
-            match node.and_then(|n| n.node.as_ref()) {
-                Some(NodeEnum::AConst(c)) => c.isnull,
-                Some(NodeEnum::TypeCast(t)) => null(t.arg.as_deref()),
-                _ => false,
-            }
-        }
-        select.target_list.iter().any(|t| match t.node.as_ref() {
-            Some(NodeEnum::ResTarget(rt)) => null(rt.val.as_deref()),
-            _ => true,
-        })
-    };
-    !bounds.iter().any(|b| lists_null(b))
-}
-
-/// A CHECK or a generated column's expression, as the server prints it, as
-/// [`refusal::with_null`] reads it ([`probe`]); `None` for text the parser does not read.
-fn probe_text(text: &str, trust: &Trust) -> Option<Probe> {
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
-    let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
-    let Some(NodeEnum::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
-    Some(probe(target.val.as_deref()?, trust))
-}
-
-/// Whether a CHECK, as the server prints it, refuses null in `column` (`value` for a domain's): it
-/// is false wherever the column is NULL ([`refusal::check_refuses`]), as `IS NOT NULL` is, and as
-/// `coalesce` with a default that fails it, `IS DISTINCT FROM NULL` and `IS TRUE` are. A CHECK
-/// that is NULL there passes, as one that only compares the column is.
-fn refuses_null(text: &str, column: &str, trust: &Trust) -> bool {
+/// The strings a CHECK, as the server prints it, keeps the column `column` to (`VALUE` in a
+/// domain's): `col = ANY (ARRAY['a'::text, …])` or `col = 'a'`, alone, among the conjuncts of an
+/// AND (each one of them restricts), or beside `col IS NULL` under an OR, which only lets NULL
+/// through as well. A cast to a string type around the column or a value is the server's own
+/// (`v::text = ANY (ARRAY['x'::character varying]::text[])` for a `varchar`). Anything else
+/// proves nothing.
+/// Whether a CHECK, as the server prints it, refuses null in `column` (`value` for a domain's):
+/// one of its conjuncts tests the column `IS NOT NULL`, which a null makes false where any other
+/// test of it would be unknown, and so pass.
+fn refuses_null(text: &str, column: &str) -> bool {
+    use syntax::postgres::protobuf::node::Node as N;
+    use syntax::postgres::protobuf::{BoolExprType, NullTestType};
     let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
-    let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
-    let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
-    // The server casts a CHECK to boolean as it does a boolean test's argument ([`probe`]).
-    target.val.as_deref().is_some_and(|root| (trust.cast("bool") || boolean(root)) && refusal::check_refuses(&probe(root, trust), column))
-}
-
-/// Whether a node is boolean whatever it reads: a null or boolean test, AND, OR or NOT, a boolean
-/// or NULL literal, `IS [NOT] DISTINCT FROM`, or a comparison.
-fn boolean(n: &syntax::postgres::protobuf::Node) -> bool {
-    use syntax::postgres::protobuf::{a_const::Val, AExprKind};
-    match n.node.as_ref() {
-        Some(NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) | NodeEnum::BoolExpr(_)) => true,
-        Some(NodeEnum::AConst(c)) => c.isnull || matches!(c.val, Some(Val::Boolval(_))),
-        Some(NodeEnum::AExpr(e)) => match AExprKind::try_from(e.kind) {
-            Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct) => true,
-            Ok(AExprKind::AexprOp) => matches!(infer::builtin_name(&e.name).as_deref(), Some("=" | "<>" | "<" | ">" | "<=" | ">=")),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// An expression as [`refusal::with_null`] reads it, as Postgres evaluates it: a column by its
-/// name; NULL, a boolean, an integer, an integer cast to a number type (with a modifier, which
-/// may round it, a value alone) and a string cast to a string type (a string alone may be read as
-/// a row, all of whose fields are NULL); the null and boolean tests, `IS [NOT] DISTINCT FROM`,
-/// AND, OR and NOT; a CASE without an operand; COALESCE and NULLIF; a comparison; and the
-/// operators and functions NULL for a NULL operand ([`infer::POSTGRES_STRICT_OPERATORS`],
-/// [`infer::POSTGRES_STRICT`]). An operator or a function
-/// counts only where it is the built-in whatever its operands' types ([`Trust::checked`]), and so
-/// does the `=` that `IS DISTINCT FROM` and NULLIF compare two values with. A float holds an
-/// integer exactly only so far (2^24 for `real`, 2^53 for `double precision`), past which one is
-/// read as a value alone. What a boolean test, AND, OR, NOT or a CASE's test reads is cast to
-/// boolean, which the server prints without the cast: a user's cast to boolean may answer
-/// anything for NULL, so where one exists ([`Trust::cast`]) only a test that is boolean whatever
-/// it reads counts there.
-fn probe(node: &syntax::postgres::protobuf::Node, trust: &Trust) -> Probe {
-    probe_by(node, trust, &|_| None)
-}
-
-/// [`probe`], with `by` answering first for each node it knows: a parameter, or a column whose
-/// value the statement wrote ([`copied`]).
-fn probe_by(node: &syntax::postgres::protobuf::Node, trust: &Trust, by: &dyn Fn(&syntax::postgres::protobuf::Node) -> Option<Probe>) -> Probe {
-    if let Some(known) = by(node) {
-        return known;
-    }
-    use syntax::postgres::protobuf::{a_const::Val, AExprKind, BoolExprType, BoolTestType, NullTestType};
-    let at = |n: &Option<Box<syntax::postgres::protobuf::Node>>| n.as_deref().map_or(Probe::Unknown, |n| probe_by(n, trust, by));
-    let boxed = |n: &Option<Box<syntax::postgres::protobuf::Node>>| Box::new(at(n));
-    let builtin = |name: &str| !trust.checked(name);
-    let integer = |text: &str| text.parse::<i64>().ok();
-    // An integer as a value of a number type: a float's only where the float holds it exactly.
-    let number = |n: i64, target: &str| match target {
-        "float4" if n.unsigned_abs() > 1 << 24 => Probe::Value,
-        "float8" if n.unsigned_abs() > 1 << 53 => Probe::Value,
-        _ => Probe::Int(n),
-    };
-    // A node in a place the server casts to boolean.
-    let truth = |n: &syntax::postgres::protobuf::Node| if trust.cast("bool") || boolean(n) { probe_by(n, trust, by) } else { Probe::Unknown };
-    let truth_at = |n: &Option<Box<syntax::postgres::protobuf::Node>>| Box::new(n.as_deref().map_or(Probe::Unknown, truth));
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(c)) if c.isnull => Probe::Null,
-        Some(NodeEnum::AConst(c)) => match &c.val {
-            Some(Val::Ival(i)) => Probe::Int(i.ival.into()),
-            Some(Val::Boolval(b)) => Probe::Int(b.boolval.into()),
-            Some(Val::Fval(f)) => integer(&f.fval).map_or(Probe::Value, Probe::Int),
-            _ => Probe::Unknown,
-        },
-        Some(NodeEnum::TypeCast(cast)) => {
-            let target = cast.type_name.as_ref().filter(|t| t.array_bounds.is_empty()).and_then(|t| infer::builtin_name(&t.names));
-            // A type modifier rounds (`1::numeric(2,-1)` is 0), or caps a string's length.
-            let modified = cast.type_name.as_ref().is_some_and(|t| !t.typmods.is_empty());
-            match (cast.arg.as_deref().and_then(|a| a.node.as_ref()), target.as_deref()) {
-                (Some(NodeEnum::AConst(c)), _) if c.isnull => Probe::Null,
-                (Some(NodeEnum::AConst(_)), Some("int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "text" | "varchar" | "bpchar" | "name")) if modified => Probe::Value,
-                (Some(NodeEnum::AConst(c)), Some(target @ ("int2" | "int4" | "int8" | "numeric" | "float4" | "float8"))) => match &c.val {
-                    Some(Val::Ival(i)) => number(i.ival.into(), target),
-                    Some(Val::Fval(f)) => integer(&f.fval).map_or(Probe::Value, |n| number(n, target)),
-                    _ => Probe::Unknown,
-                },
-                (Some(NodeEnum::AConst(c)), Some("text" | "varchar" | "bpchar" | "name")) if matches!(c.val, Some(Val::Sval(_))) => Probe::Value,
-                _ => Probe::Unknown,
-            }
-        }
-        Some(NodeEnum::ColumnRef(c)) => match c.fields.as_slice() {
-            [f] => match f.node.as_ref() {
-                Some(NodeEnum::String(s)) => Probe::Column(s.sval.clone()),
-                _ => Probe::Unknown,
-            },
-            _ => Probe::Unknown,
-        },
-        Some(NodeEnum::NullTest(t)) => Probe::IsNull { arg: boxed(&t.arg), not: t.nulltesttype == NullTestType::IsNotNull as i32 },
-        Some(NodeEnum::BooleanTest(t)) => {
-            let arg = truth_at(&t.arg);
-            match BoolTestType::try_from(t.booltesttype) {
-                Ok(BoolTestType::IsTrue) => Probe::IsTrue { arg, not: false },
-                Ok(BoolTestType::IsNotTrue) => Probe::IsTrue { arg, not: true },
-                Ok(BoolTestType::IsFalse) => Probe::IsFalse { arg, not: false },
-                Ok(BoolTestType::IsNotFalse) => Probe::IsFalse { arg, not: true },
-                Ok(BoolTestType::IsUnknown) => Probe::IsNull { arg, not: false },
-                Ok(BoolTestType::IsNotUnknown) => Probe::IsNull { arg, not: true },
-                _ => Probe::Unknown,
-            }
-        }
-        Some(NodeEnum::BoolExpr(b)) => {
-            let mut args = b.args.iter().map(truth);
-            match BoolExprType::try_from(b.boolop) {
-                Ok(BoolExprType::NotExpr) if b.args.len() == 1 => Probe::Not(Box::new(args.next().unwrap_or(Probe::Unknown))),
-                Ok(op @ (BoolExprType::AndExpr | BoolExprType::OrExpr)) => {
-                    let first = args.next().unwrap_or(Probe::Unknown);
-                    args.fold(first, |l, r| if op == BoolExprType::AndExpr { Probe::And(Box::new(l), Box::new(r)) } else { Probe::Or(Box::new(l), Box::new(r)) })
-                }
-                _ => Probe::Unknown,
-            }
-        }
-        Some(NodeEnum::AExpr(e)) => {
-            let name = infer::builtin_name(&e.name);
-            match (AExprKind::try_from(e.kind), name.as_deref()) {
-                (Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct), _) => Probe::Same { left: boxed(&e.lexpr), right: boxed(&e.rexpr), not: e.kind == AExprKind::AexprDistinct as i32, exact: builtin("=") },
-                (Ok(AExprKind::AexprNullif), _) => Probe::NullIf { value: boxed(&e.lexpr), other: boxed(&e.rexpr), exact: builtin("=") },
-                (Ok(AExprKind::AexprOp), Some(op)) if builtin(op) => {
-                    let cmp = match op {
-                        "=" => Some(Cmp::Eq),
-                        "<>" => Some(Cmp::NotEq),
-                        "<" => Some(Cmp::Lt),
-                        ">" => Some(Cmp::Gt),
-                        "<=" => Some(Cmp::LtEq),
-                        ">=" => Some(Cmp::GtEq),
-                        _ => None,
-                    };
-                    match cmp {
-                        Some(op) if e.lexpr.is_some() => Probe::Compare { op, left: boxed(&e.lexpr), right: boxed(&e.rexpr), exact: true },
-                        _ if infer::POSTGRES_STRICT_OPERATORS.contains(&op) => Probe::Strict([&e.lexpr, &e.rexpr].into_iter().filter(|n| n.is_some()).map(at).collect()),
-                        _ => Probe::Unknown,
-                    }
-                }
-                _ => Probe::Unknown,
-            }
-        }
-        Some(NodeEnum::CoalesceExpr(c)) => Probe::Coalesce(c.args.iter().map(|a| probe_by(a, trust, by)).collect()),
-        Some(NodeEnum::CaseExpr(c)) if c.arg.is_none() => Probe::Case {
-            arms: c.args.iter().filter_map(|w| match w.node.as_ref() {
-                Some(NodeEnum::CaseWhen(w)) => Some((*truth_at(&w.expr), at(&w.result))),
-                _ => None,
-            }).collect(),
-            otherwise: c.defresult.as_ref().map(|d| Box::new(probe_by(d, trust, by))),
-        },
-        Some(NodeEnum::FuncCall(f)) if f.over.is_none() && f.agg_filter.is_none() && f.agg_order.is_empty() && !f.agg_star && !f.agg_distinct && !f.func_variadic => match infer::builtin_name(&f.funcname) {
-            Some(name) if infer::POSTGRES_STRICT.contains(&name.as_str()) && builtin(&name) && !f.args.is_empty() => Probe::Strict(f.args.iter().map(|a| probe_by(a, trust, by)).collect()),
-            _ => Probe::Unknown,
-        },
-        _ => Probe::Unknown,
-    }
-}
-
-/// Every column a parameter's NULL lands in through a value the statement copies from where it
-/// was written: `(parameter, relation, column)`, the relation as the statement names it. An ON
-/// CONFLICT DO UPDATE's `excluded.c` is the row the INSERT tried, and a data-modifying WITH query's
-/// RETURNING column what it wrote there, read by the INSERT … SELECT or the UPDATE … FROM that
-/// names the query. Every assignment of an UPDATE reads the row as it was, so no other column of
-/// it copies one. A value carries a parameter's NULL where it is NULL wherever the parameter is
-/// ([`refusal::carries`]), unless a condition the write is made under, its WHERE, is false or NULL
-/// there ([`refusal::keeps_out`]), as `WHERE excluded.n IS NOT NULL` is. `count` is the number of
-/// parameters.
-fn copied(sql: &str, count: usize, trust: &Trust, positional: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<(i32, String, analyze::Filled)> {
-    use syntax::postgres::protobuf::{Node, OnConflictAction, ReturningOptionKind};
-    // A row: each column's value, and the conditions it is written under (a WHERE), every one of
-    // which holds where the row is.
-    type Row = (HashMap<String, Probe>, Vec<Probe>);
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let names: Vec<String> = (1..=count).map(|n| n.to_string()).collect();
-    // What a row keeps of a value: as much as says whose NULL it carries ([`refusal::compact`]).
-    let kept = |value: &Probe| refusal::compact(value, names.iter().map(String::as_str));
-    let Some(root) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()) else { return Vec::new() };
-    let fields = |node: &Node| -> Option<Vec<String>> {
-        let Some(NodeEnum::ColumnRef(c)) = node.node.as_ref() else { return None };
-        c.fields.iter().map(|f| match f.node.as_ref() {
-            Some(NodeEnum::String(s)) => Some(s.sval.clone()),
-            _ => None,
-        }).collect()
-    };
-    // A parameter, bare or under the cast a `nullable(…)` one keeps: a cast of NULL is NULL, or an
-    // error where the type refuses it.
-    fn param(node: &Node) -> Option<Probe> {
+    let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
+    let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
+    fn conjunct(node: &syntax::postgres::protobuf::Node, column: &str) -> bool {
         match node.node.as_ref() {
-            Some(NodeEnum::ParamRef(p)) => Some(refusal::param(&p.number.to_string())),
-            Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().and_then(param),
-            _ => None,
+            Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => b.args.iter().any(|a| conjunct(a, column)),
+            Some(N::NullTest(t)) if t.nulltesttype == NullTestType::IsNotNull as i32 => match t.arg.as_deref().and_then(|a| a.node.as_ref()) {
+                Some(N::ColumnRef(c)) => matches!(c.fields.as_slice(), [f] if matches!(f.node.as_ref(), Some(N::String(s)) if s.sval == column)),
+                _ => false,
+            },
+            _ => false,
         }
     }
-    fn name_of(target: &Node) -> Option<(String, &Node)> {
-        match target.node.as_ref() {
-            Some(NodeEnum::ResTarget(rt)) if rt.indirection.is_empty() && !rt.name.is_empty() => Some((rt.name.clone(), rt.val.as_deref()?)),
-            _ => None,
-        }
-    }
-    let relation_of = |rv: &Option<syntax::postgres::protobuf::RangeVar>| rv.as_ref().map(|r| analyze::relation_name(&r.schemaname, &r.relname));
-    // What the writes put in each column, and the conditions each is made under.
-    let mut writes: Vec<(String, String, Probe, Vec<Probe>)> = Vec::new();
-    // The rows each data-modifying WITH query returns, by its name.
-    let mut returned: HashMap<String, Vec<Row>> = HashMap::new();
-    // The rows a SELECT's FROM items give, where each is a WITH query of `returned` named alone: a
-    // column, bare or by the query's name or alias, is that row's.
-    let from_rows = |from: &[Node], returned: &HashMap<String, Vec<Row>>| -> Option<Vec<(Vec<String>, Vec<Row>)>> {
-        let mut out = Vec::new();
-        for item in from {
-            let Some(NodeEnum::RangeVar(rv)) = item.node.as_ref() else { return None };
-            let rows = (rv.schemaname.is_empty()).then(|| returned.get(&rv.relname)).flatten()?;
-            let by = rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone());
-            out.push((vec![by], rows.clone()));
-        }
-        Some(out)
-    };
-    // Each choice of one row per FROM item, at most a few.
-    let choices = |from: &[(Vec<String>, Vec<Row>)]| -> Vec<Vec<Row>> {
-        let mut out: Vec<Vec<Row>> = vec![Vec::new()];
-        for (_, rows) in from {
-            out = out.into_iter().flat_map(|picked| rows.iter().map(move |row| [picked.clone(), vec![row.clone()]].concat())).take(64).collect();
-        }
-        out
-    };
-    let read_from = |node: &Node, from: &[(Vec<String>, Vec<Row>)], picked: &[Row]| -> Option<Probe> {
-        let parts = fields(node)?;
-        let (at, column) = match parts.as_slice() {
-            [c] if from.len() == 1 => (0, c),
-            [q, c] => (from.iter().position(|(names, _)| names.contains(q))?, c),
-            _ => return None,
-        };
-        Some(picked.get(at)?.0.get(column).cloned().unwrap_or(Probe::Unknown))
-    };
-    // The conditions every picked row stands under, beside one of the statement's own.
-    let under = |picked: &[Row], guard: Option<Probe>| -> Vec<Probe> { picked.iter().flat_map(|(_, g)| g.iter().cloned()).chain(guard).collect() };
-    // The writes of one data-modifying statement, and the rows it returns.
-    let write = |stmt: &Node, returned: &HashMap<String, Vec<Row>>, writes: &mut Vec<(String, String, Probe, Vec<Probe>)>| -> Vec<Row> {
-        let mut rows: Vec<Row> = Vec::new();
-        let (target, returning) = match stmt.node.as_ref() {
-            Some(NodeEnum::InsertStmt(insert)) => {
-                let Some(relation) = relation_of(&insert.relation) else { return Vec::new() };
-                // The columns a row fills, in order: those the INSERT names, else the table's own.
-                let columns: Vec<String> = if insert.cols.is_empty() {
-                    positional(&relation).unwrap_or_default()
-                } else {
-                    insert.cols.iter().filter_map(|c| match c.node.as_ref() {
-                        Some(NodeEnum::ResTarget(rt)) if rt.indirection.is_empty() => Some(rt.name.clone()),
-                        _ => None,
-                    }).collect()
-                };
-                let select = insert.select_stmt.as_deref().and_then(|s| match s.node.as_ref() {
-                    Some(NodeEnum::SelectStmt(s)) => Some(s),
-                    _ => None,
-                });
-                if let Some(select) = select.filter(|s| !columns.is_empty() && (insert.cols.is_empty() || columns.len() == insert.cols.len()) && s.with_clause.is_none() && s.larg.is_none()) {
-                    if !select.values_lists.is_empty() {
-                        for list in &select.values_lists {
-                            let Some(NodeEnum::List(items)) = list.node.as_ref() else { continue };
-                            rows.push((columns.iter().cloned().zip(items.items.iter().map(|item| kept(&probe_by(item, trust, &param)))).collect(), Vec::new()));
-                        }
-                    } else if let Some(from) = from_rows(&select.from_clause, returned) {
-                        // An INSERT … SELECT reading what a WITH query returned, under its WHERE.
-                        for picked in choices(&from) {
-                            let by = |n: &Node| param(n).or_else(|| read_from(n, &from, &picked));
-                            let guards = under(&picked, select.where_clause.as_deref().map(|w| probe_by(w, trust, &by)));
-                            let mut row = HashMap::new();
-                            for (target, column) in select.target_list.iter().zip(&columns) {
-                                let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
-                                let Some(val) = rt.val.as_deref() else { continue };
-                                let value = probe_by(val, trust, &by);
-                                row.insert(column.clone(), kept(&value));
-                                writes.push((relation.clone(), column.clone(), value, guards.clone()));
-                            }
-                            rows.push((row, guards));
-                        }
-                    }
-                }
-                // An upsert's DO UPDATE reads the row the INSERT tried as `excluded`, and returns
-                // the row it updates, which holds what it assigns and what the row held before.
-                if let Some(conflict) = insert.on_conflict_clause.as_deref().filter(|c| c.action == OnConflictAction::OnconflictUpdate as i32) {
-                    let mut updated: Vec<Row> = Vec::new();
-                    for (tried, guards) in &rows {
-                        let by = |n: &Node| {
-                            param(n).or_else(|| match fields(n)?.as_slice() {
-                                [q, c] if q == "excluded" => Some(tried.get(c).cloned().unwrap_or(Probe::Unknown)),
-                                _ => None,
-                            })
-                        };
-                        let guards: Vec<Probe> = guards.iter().cloned().chain(conflict.where_clause.as_deref().map(|w| probe_by(w, trust, &by))).collect();
-                        let mut row = HashMap::new();
-                        for target in &conflict.target_list {
-                            let Some((column, val)) = name_of(target) else { continue };
-                            let value = probe_by(val, trust, &by);
-                            row.insert(column.clone(), kept(&value));
-                            writes.push((relation.clone(), column, value, guards.clone()));
-                        }
-                        updated.push((row, guards));
-                    }
-                    rows.extend(updated);
-                }
-                (insert.relation.as_ref(), insert.returning_clause.as_ref())
-            }
-            Some(NodeEnum::UpdateStmt(update)) => {
-                let Some(relation) = relation_of(&update.relation) else { return Vec::new() };
-                // An UPDATE … FROM a WITH query, under its WHERE; every assignment reads the row as
-                // it was.
-                let from = if update.from_clause.is_empty() { Some(Vec::new()) } else { from_rows(&update.from_clause, returned) };
-                for picked in from.as_ref().map(|f| choices(f)).unwrap_or_default() {
-                    let from = from.as_deref().unwrap_or_default();
-                    let by = |n: &Node| param(n).or_else(|| read_from(n, from, &picked).filter(|_| !from.is_empty()));
-                    let guards = under(&picked, update.where_clause.as_deref().map(|w| probe_by(w, trust, &by)));
-                    let mut row = HashMap::new();
-                    for target in &update.target_list {
-                        let Some((column, val)) = name_of(target) else { continue };
-                        let value = probe_by(val, trust, &by);
-                        row.insert(column.clone(), kept(&value));
-                        if !from.is_empty() {
-                            writes.push((relation.clone(), column, value, guards.clone()));
-                        }
-                    }
-                    rows.push((row, guards));
-                }
-                (update.relation.as_ref(), update.returning_clause.as_ref())
-            }
-            _ => return Vec::new(),
-        };
-        // The rows RETURNING gives: each column a value of the row written, by its name. A column
-        // reads the row written bare, by the target's name or alias, or as `new` (PostgreSQL 18,
-        // or the name `WITH (NEW AS …)` gives it); `old` and any other table is no value written.
-        let Some(returning) = returning else { return Vec::new() };
-        let mut new: Vec<String> = target.map(|t| vec![t.relname.clone(), t.alias.as_ref().map_or(t.relname.clone(), |a| a.aliasname.clone())]).unwrap_or_default();
-        let renamed: Vec<(i32, String)> = returning.options.iter().filter_map(|o| match o.node.as_ref() {
-            Some(NodeEnum::ReturningOption(o)) => Some((o.option, o.value.clone())),
-            _ => None,
-        }).collect();
-        new.extend(renamed.iter().filter(|(kind, _)| *kind == ReturningOptionKind::ReturningOptionNew as i32).map(|(_, name)| name.clone()));
-        if !renamed.iter().any(|(kind, _)| *kind == ReturningOptionKind::ReturningOptionNew as i32) {
-            new.push("new".to_string());
-        }
-        new.retain(|name| !renamed.iter().any(|(kind, old)| *kind == ReturningOptionKind::ReturningOptionOld as i32 && old == name));
-        rows.iter().map(|(row, guards)| {
-            let read = |n: &Node| {
-                let parts = fields(n)?;
-                Some(match parts.as_slice() {
-                    [c] => row.get(c).cloned().unwrap_or(Probe::Unknown),
-                    [q, c] if new.contains(q) => row.get(c).cloned().unwrap_or(Probe::Unknown),
-                    _ => Probe::Unknown,
-                })
-            };
-            let mut out = HashMap::new();
-            for item in &returning.exprs {
-                let Some(NodeEnum::ResTarget(rt)) = item.node.as_ref() else { continue };
-                let Some(val) = rt.val.as_deref() else { continue };
-                let parts = fields(val);
-                let name = if rt.name.is_empty() { parts.as_ref().and_then(|p| p.last().cloned()) } else { Some(rt.name.clone()) };
-                let Some(name) = name else { continue };
-                out.insert(name, kept(&probe_by(val, trust, &|n: &Node| param(n).or_else(|| read(n)))));
-            }
-            (out, guards.clone())
-        }).collect()
-    };
-    let (with, top) = match root.node.as_ref() {
-        Some(NodeEnum::InsertStmt(s)) => (s.with_clause.as_ref(), Some(root)),
-        Some(NodeEnum::UpdateStmt(s)) => (s.with_clause.as_ref(), Some(root)),
-        Some(NodeEnum::SelectStmt(s)) => (s.with_clause.as_ref(), None),
-        Some(NodeEnum::DeleteStmt(s)) => (s.with_clause.as_ref(), None),
-        _ => (None, None),
-    };
-    for cte in with.into_iter().flat_map(|w| &w.ctes) {
-        let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() else { continue };
-        let Some(query) = cte.ctequery.as_deref() else { continue };
-        let rows = write(query, &returned, &mut writes);
-        // A WITH query's column list renames what it returns, in order, which is left unread.
-        if cte.aliascolnames.is_empty() && !rows.is_empty() {
-            returned.insert(cte.ctename.clone(), rows);
-        }
-    }
-    if let Some(top) = top {
-        write(top, &returned, &mut writes);
-    }
-    let mut out = Vec::new();
-    for (relation, column, value, guards) in writes {
-        for n in 1..=count as i32 {
-            let name = n.to_string();
-            let copy = (n, relation.clone(), analyze::Filled::Name(column.clone()));
-            if refusal::carries(&value, &name) && !guards.iter().any(|g| refusal::keeps_out(g, &name)) && !out.contains(&copy) {
-                out.push(copy);
-            }
-        }
-    }
-    out
+    target.val.as_deref().is_some_and(|v| conjunct(v, column))
 }
 
 /// Whether a CHECK on array column `column` (`VALUE` in a domain's) keeps every element non-null:
@@ -5838,60 +5384,6 @@ mod tests {
     }
 
     #[test]
-    fn a_check_or_a_generated_expression_refuses_null_as_postgres_evaluates_it() {
-        use reylo_engine_core::refusal::{with_null, Known};
-        let trust = Trust::default();
-        // As PostgreSQL 18 prints them: a CHECK false wherever the column is NULL refuses it.
-        for (check, refuses) in [
-            ("a IS NOT NULL", true),
-            ("COALESCE(a, 0) > 0", true),
-            ("COALESCE(a, 0::numeric) > 0::numeric", true),
-            ("a IS NOT DISTINCT FROM 1", true),
-            ("a IS TRUE", true),
-            ("NOT a IS NULL", true),
-            ("b > 0 AND a IS NOT NULL", true),
-            ("COALESCE(a, ''::text) <> ''::text", false),
-            ("COALESCE(a, 1) > 0", false),
-            ("a IS NOT FALSE", false),
-            ("a IS NULL OR a > 0", false),
-            ("a IS NOT NULL OR b IS NOT NULL", false),
-            // A string alone may be read as a row whose fields are all NULL.
-            ("COALESCE(a, '(,)') IS NOT NULL", false),
-        ] {
-            assert_eq!(refuses_null(check, "a", &trust), refuses, "{check}");
-        }
-        for (expression, null) in [
-            ("a + 1", true),
-            ("lower(a)", true),
-            ("CASE WHEN a IS NULL THEN NULL::integer ELSE 1 END", true),
-            ("CASE WHEN a > 0 THEN 'p'::text WHEN a <= 0 THEN 'n'::text ELSE NULL::text END", true),
-            ("COALESCE(a, 0)", false),
-            ("CASE WHEN a > 0 THEN 'p'::text ELSE 'n'::text END", false),
-            ("a || 'x'::text", false),
-        ] {
-            assert_eq!(probe_text(expression, &trust).is_some_and(|p| with_null(&p, "a") == Known::Null), null, "{expression}");
-        }
-        // An operator a user also defined may answer anything for NULL.
-        let shadowed = Trust { shadowed: [">".to_string(), "+".to_string()].into(), ..Trust::default() };
-        assert!(!refuses_null("COALESCE(a, 0) > 0", "a", &shadowed));
-        assert!(!probe_text("a + 1", &shadowed).is_some_and(|p| with_null(&p, "a") == Known::Null));
-        assert!(refuses_null("a IS NOT NULL", "a", &shadowed));
-        // A float holds an integer exactly only so far: 16777217::real is 16777216.
-        assert!(!refuses_null("COALESCE(a, 16777217::real) <= 16777216::double precision", "a", &trust));
-        assert!(refuses_null("COALESCE(a, 16777215::real) <= 16777214::double precision", "a", &trust));
-        // A type modifier rounds: 1::numeric(2,-1) is 0.
-        assert!(!refuses_null("COALESCE(a, 1::numeric(2,-1)) = 0::numeric", "a", &trust));
-        // A user's cast to boolean, which the server prints no cast for, may answer true for NULL.
-        let cast = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
-        assert!(!refuses_null("a IS TRUE", "a", &cast));
-        assert!(!probe_text("CASE WHEN a THEN 1 ELSE NULL::integer END", &cast).is_some_and(|p| with_null(&p, "a") == Known::Null));
-        assert!(refuses_null("a IS NOT NULL AND b > 0", "a", &cast));
-        assert!(refuses_null("COALESCE(a, 0) > 0 IS TRUE", "a", &cast));
-        assert!(!refuses_null("CASE WHEN a IS NULL THEN false ELSE true END", "a", &cast));
-        assert!(refuses_null("CASE WHEN a IS NULL THEN false ELSE true END", "a", &trust));
-    }
-
-    #[test]
     fn a_check_keeps_null_out_of_an_array_column() {
         assert!(check_items("array_position(tags, NULL::text) IS NULL", "tags", false));
         assert!(check_items("array_position(VALUE, NULL::text) IS NULL", "labels", false));
@@ -6308,24 +5800,21 @@ mod tests {
     fn a_parameter_may_be_null_cast_to_nullable_or_written_bare_to_a_column_that_holds_null() {
         // A server with one table, `users (id int primary key, name text not null, email text,
         // score numeric, n int, doc jsonb, meta json not null, nick text check (nick is not null),
-        // mail required_email, code text check (code <> '' and code is not null), tag tag_text,
-        // lim int check (coalesce(lim, 0) > 0), base int, g int generated always as (base * 2)
-        // stored not null)`, where the domain `required_email` is declared `not null` and the
-        // domain `tag_text` checks `VALUE IS NOT NULL`, describing every statement with no result
-        // column and every parameter as text.
-        let columns = [("id", true), ("name", true), ("email", false), ("score", false), ("n", false), ("doc", false), ("meta", true), ("nick", false), ("mail", false), ("code", false), ("tag", false), ("lim", false), ("base", false), ("g", true)];
+        // mail required_email, code text check (code <> '' and code is not null), tag tag_text)`,
+        // where the domain `required_email` is declared `not null` and the domain `tag_text`
+        // checks `VALUE IS NOT NULL`, describing every statement with no result column and every
+        // parameter as text.
+        let columns = [("id", true), ("name", true), ("email", false), ("score", false), ("n", false), ("doc", false), ("meta", true), ("nick", false), ("mail", false), ("code", false), ("tag", false)];
         let refusals = |i: usize, name: &str| -> Vec<Value> {
-            let generated = if name == "g" { json!("base * 2") } else { Value::Null };
             let (not_null, checks, domain): (bool, Vec<&str>, Vec<&str>) = match name {
-                "id" | "name" | "meta" | "mail" | "g" => (true, vec![], vec![]),
-                "lim" => (false, vec!["COALESCE(lim, 0) > 0"], vec![]),
+                "id" | "name" | "meta" | "mail" => (true, vec![], vec![]),
                 "nick" => (false, vec!["nick IS NOT NULL"], vec![]),
                 "code" => (false, vec!["code <> ''::text AND code IS NOT NULL"], vec![]),
                 "tag" => (false, vec![], vec!["VALUE IS NOT NULL"]),
                 "score" => (false, vec!["score > 0::numeric"], vec![]),
                 _ => (false, vec![], vec![]),
             };
-            vec![json!("users"), json!(i + 1), json!(name), json!(not_null), json!(checks), json!(domain), generated]
+            vec![json!("users"), json!(i + 1), json!(name), json!(not_null), json!(checks), json!(domain)]
         };
         let analyzed = |sql: &str| {
             let mut answers: HashMap<String, Answer> = HashMap::new();
@@ -6369,36 +5858,11 @@ mod tests {
         assert_eq!(nullable("UPDATE users SET email = :email, name = :name, n = :n WHERE id = :id"), "email? name n? id");
         assert_eq!(nullable("UPDATE users SET (name, email) = (:name, :email) WHERE id = :id"), "name email? id");
         assert_eq!(nullable("INSERT INTO users (name) VALUES ('a') ON CONFLICT (id) DO UPDATE SET email = :email, name = :name"), "email? name");
-        // Copied on into a column that refuses null, by an upsert's `excluded` or through a WITH
-        // query's RETURNING, as is or through an expression NULL wherever it is: no null, unless
-        // the write's WHERE keeps the NULL out or the copy gives a value for it.
-        assert_eq!(nullable("INSERT INTO users (id, email) VALUES (:id, :email) ON CONFLICT (id) DO UPDATE SET name = excluded.email"), "id email");
-        assert_eq!(nullable("INSERT INTO users (id, email) VALUES (:id, :email), (:id2, :email2) ON CONFLICT (id) DO UPDATE SET name = lower(excluded.email)"), "id email id2 email2");
-        assert_eq!(nullable("INSERT INTO users (id, email) VALUES (:id, :email) ON CONFLICT (id) DO UPDATE SET name = excluded.email WHERE excluded.email IS NOT NULL"), "id email?");
-        assert_eq!(nullable("INSERT INTO users (id, email) VALUES (:id, :email) ON CONFLICT (id) DO UPDATE SET name = coalesce(excluded.email, users.name), n = excluded.n"), "id email?");
-        assert_eq!(nullable("INSERT INTO users (id, email) VALUES (:id, :email) ON CONFLICT (id) DO UPDATE SET name = users.email"), "id email?");
-        assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING email AS e) INSERT INTO users (id, name) SELECT 2, e FROM a"), "email id");
-        assert_eq!(nullable("WITH a AS (INSERT INTO users (id, email) VALUES (:id, :email) RETURNING email) UPDATE users SET name = a.email FROM a WHERE users.id = 1"), "id email");
-        assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING email) INSERT INTO users (id, name) SELECT 2, email FROM a WHERE email IS NOT NULL"), "email? id");
-        assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING name) INSERT INTO users (id, name) SELECT 2, name FROM a"), "email? id");
-        // An INSERT that names no columns fills the table's own, in order; an upsert in a WITH
-        // query returns the row its DO UPDATE writes too.
-        assert_eq!(nullable("INSERT INTO users VALUES (:id, 'a', :email) ON CONFLICT (id) DO UPDATE SET name = excluded.email"), "id email");
-        assert_eq!(nullable("WITH a AS (INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET email = :email RETURNING email) INSERT INTO users (id, name) SELECT 2, email FROM a"), "email");
-        // A constant in the row the INSERT tried is stored as its column's type makes it, which
-        // may round it, so a test of its value keeps nothing out.
-        assert_eq!(nullable("INSERT INTO users (id, email, n) VALUES (:id, :email, 1) ON CONFLICT (id) DO UPDATE SET name = excluded.email WHERE excluded.n = 0"), "id email");
-        // What RETURNING reads as `old` (PostgreSQL 18) is the row before the write.
-        assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING old.email AS e) INSERT INTO users (id, name) SELECT 2, e FROM a"), "email? id");
-        assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING new.email AS e) INSERT INTO users (id, name) SELECT 2, e FROM a"), "email id");
         // A column that refuses null otherwise: a CHECK that tests it IS NOT NULL (among others),
         // a domain declared NOT NULL, a domain that checks VALUE IS NOT NULL. A CHECK a null
         // passes, `score > 0`, leaves the column nullable.
         assert_eq!(nullable("INSERT INTO users (name, nick, mail, code, tag) VALUES (:name, :nick, :mail, :code, :tag)"), "name nick mail code tag");
         assert_eq!(nullable("UPDATE users SET nick = :nick, mail = :mail, code = :code, tag = :tag, score = :score WHERE id = :id"), "nick mail code tag score? id");
-        // A CHECK false wherever the column is NULL, and a NOT NULL generated column NULL wherever
-        // it is, refuse it too.
-        assert_eq!(nullable("UPDATE users SET lim = :lim, base = :base, n = :n WHERE id = :id"), "lim base n? id");
         // A cast parameter is its cast's type, never null, however it is written; so is an expression.
         assert_eq!(nullable("INSERT INTO users (name, email) VALUES (:name::text, :email::text) ON CONFLICT (email) DO UPDATE SET name = excluded.name RETURNING id"), "name email");
         assert_eq!(nullable("INSERT INTO users (name, email, score, n, doc, meta) VALUES (:name::text, :email::text, :score::numeric, :n::int, :doc::jsonb, :meta::json)"), "name email score n doc meta");
@@ -6429,11 +5893,6 @@ mod tests {
         let refused = analyzed(sql);
         let at = |d: &crate::api::Diagnostic| (sql[d.start..d.start + d.length].to_string(), d.message.clone(), d.code);
         assert_eq!(refused.diagnostics.iter().map(at).collect::<Vec<_>>(), [(":name::nullable(text)".to_string(), said(":name", "name"), crate::structured::CODE)]);
-        // Copied on by an upsert's `excluded` into a column that refuses null, once.
-        let sql = "INSERT INTO users (id, email) VALUES (:id, :email::nullable(text)) ON CONFLICT (id) DO UPDATE SET name = excluded.email";
-        let refused = analyzed(sql);
-        let at = |d: &crate::api::Diagnostic| (sql[d.start..d.start + d.length].to_string(), d.message.clone(), d.code);
-        assert_eq!(refused.diagnostics.iter().map(at).collect::<Vec<_>>(), [(":email::nullable(text)".to_string(), said(":email", "name"), crate::structured::CODE)]);
     }
 
     #[test]

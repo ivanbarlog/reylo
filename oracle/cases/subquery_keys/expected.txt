@@ -12,7 +12,7 @@ distinct_on_cast_name.sql: many (x: text(¬NUL)) -> { x: text(¬NUL) }
 distinct_on_output_name.sql: many (t: text(¬NUL)) -> { title: int8, t2: text(¬NUL) } key (title)
 distinct_on_position_star.sql: many (a: text(¬NUL)) -> { a: text(¬NUL) }
 enclosing_in_subquery.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
-except_left_keys.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
+except_left_keys.sql: many (id: int8) -> { id: int8, title: text(¬NUL) }
 expression.sql: many (id: int8) -> { id: int8, title: text(¬NUL) }
 expression_key.sql: at_most_one (e: text(¬NUL)) -> { id: int8, e: text(¬NUL) }
 expression_key_unnamed.sql: many (e: text(¬NUL)) -> { lower: text(¬NUL) }
@@ -22,7 +22,7 @@ group_by.sql: at_most_one (a: int8) -> { author_id: int8, n: int8 }
 group_by_ordinal.sql: at_most_one (a: int8) -> { author_id: int8, n: int8 }
 group_by_two.sql: many (a: int8) -> { author_id: int8, title: text(¬NUL), n: int8 } key (author_id, title)
 group_key_hidden.sql: many (n: int8) -> { author_id: int8, n: int8 } key (author_id)
-intersect_left_keys.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
+intersect_left_keys.sql: many (id: int8) -> { id: int8, title: text(¬NUL) }
 join_equated.sql: at_most_one (id: int8, tag: text(¬NUL)) -> { id: int8, tag: text(¬NUL) }
 join_many.sql: many (id: int8) -> { id: int8, tag: text(¬NUL) } key (id, tag)
 join_pinned.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL), name: text(¬NUL) }

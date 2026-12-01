@@ -131,10 +131,6 @@ fn query() -> String {
             user("c.oid")
         ),
         format!("select {} from pg_catalog.pg_inherits h {} where {}", line("h", &[relation("h.inhrelid"), relation("h.inhparent"), out("int4", "h.inhseqno")]), rel("h", "inhrelid"), user("c.oid")),
-        // How a partitioned table routes a row, and the values each partition takes, which say
-        // whether a NULL key reaches any.
-        format!("select {} from pg_catalog.pg_partitioned_table p {} where {}", line("t", &[relation("p.partrelid"), txt("p.partstrat"), or("(select pg_catalog.string_agg(pg_catalog.textin(pg_catalog.int2out(p.partattrs[k])), ' '::pg_catalog.text) from pg_catalog.generate_series(0, 31) as k where p.partattrs[k] is not null)"), relation("p.partdefid")]), rel("p", "partrelid"), user("c.oid")),
-        format!("select {} from pg_catalog.pg_class c join pg_catalog.pg_namespace n on {} where c.relispartition and {}", line("f", &[relation("c.oid"), or("pg_catalog.pg_get_expr(c.relpartbound, c.oid)")]), eq("n.oid", "c.relnamespace"), user("c.oid")),
         format!(
             "select {} from pg_catalog.pg_constraint o join pg_catalog.pg_namespace n on {} where {}",
             line("c", &[relation("o.conrelid"), ty("o.contypid"), txt("o.conname"), "pg_catalog.pg_get_constraintdef(o.oid)".into()]),

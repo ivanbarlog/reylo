@@ -1,0 +1,16 @@
+create table new_p (id integer primary key, code text unique, alt text collate nocase unique);
+create table new_c (id integer primary key, ref text references new_p (code), z_id integer references z (id));
+insert into new_p (id, code, alt) select id, code, alt from p;
+insert into new_c (id, ref, z_id) select id, ref, z_id from c;
+drop table c;
+drop table p;
+alter table new_p rename to p;
+alter table new_c rename to c;
+create table new_z (id integer primary key, label text default 'held');
+create table new_c (id integer primary key, ref text references p (alt), z_id integer references new_z (id));
+insert into new_z (id, label) select id, label from z;
+insert into new_c (id, ref, z_id) select id, ref, z_id from c;
+drop table c;
+drop table z;
+alter table new_z rename to z;
+alter table new_c rename to c;

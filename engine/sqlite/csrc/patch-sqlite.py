@@ -6,6 +6,8 @@
 # VALUES stays a compound of its rows (SQLite codes every row after the first as it parses it, and
 # keeps none of them), and no INSERT ... SELECT takes the transfer shortcut, which returns before
 # any hook. The last two apply only while the hooks are installed, so the schema replays unchanged.
+# And a hook in sqlite3BeginTrigger, which hands over a CREATE TRIGGER's header as the grammar read it,
+# before SQLite checks what it names and before it reads the body.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -23,6 +25,8 @@ hooks = [
      "    if( sqlite3ResolveExprListNames(&sNC, pNew)==SQLITE_OK\n     && ALWAYS(!db->mallocFailed)\n    ){\n      if( reylo_returning_hook ) reylo_returning_hook(pParse, pTab, pNew);\n"),
     ("      rc = sqlite3Select(pParse, pSelect, &dest);\n      regFromSelect = dest.iSdst;\n",
      "      if( reylo_insert_select_hook ) reylo_insert_select_hook(pParse, pSelect);\n      rc = sqlite3Select(pParse, pSelect, &dest);\n      regFromSelect = dest.iSdst;\n"),
+    ("  assert( op>0 && op<0xff );\n",
+     "  assert( op>0 && op<0xff );\n  if( reylo_trigger_hook ) reylo_trigger_hook(pParse, tr_tm, op, pColumns, pTableName);\n"),
     ("  if( pParse->bHasWith                   /* condition (a) above */\n",
      "  if( reylo_select_hook!=0\n   || pParse->bHasWith                   /* condition (a) above */\n"),
     ("   && xferOptimization(pParse, pTab, pSelect, onError, iDb)\n",

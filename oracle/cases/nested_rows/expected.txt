@@ -28,7 +28,7 @@ f_one.sql: many () -> { id: int8, author: record{ id: int8, name: text(¬NUL) }?
 f_one_lateral.sql: many () -> { id: int8, u: record{ id: int8, name: text(¬NUL) }? }
 f_one_table.sql: many () -> { id: int8, author: public.users{ id: int8, name: text(¬NUL) }? } key (id)
 g_case_element.sql: one () -> { els: record?[] }
-g_duplicate_names.sql: one () -> { dup: (record{ a: int4, a: int4 })[] }
+g_duplicate_names.sql: one () -> { dup: (record{ a: int4, a: int4 })[] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 g_empty.sql: one () -> { none: (record{ id: int8 })[] }
 g_outer_element.sql: one () -> { els: (record{ n: int4 }?)[] }
 h_distinct_rows.sql: many () -> { rows: (record{ id: int8 })[] }

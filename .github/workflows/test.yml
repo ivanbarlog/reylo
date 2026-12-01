@@ -119,7 +119,7 @@ jobs:
               engine/migrate/*) binary=true rust=true migrate=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/*) rust=true binary=true ;;
-              oracle/cases/*) postgres=true ;;
+              oracle/cases/* | oracle/overloads.txt) postgres=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -212,6 +212,8 @@ jobs:
         image: clickhouse/clickhouse-server:26.8
         env:
           CLICKHOUSE_PASSWORD: reylo
+          # A test makes an account of its own (clickhouseAccount, tests/helpers.ts).
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
         ports:
           - 28123:8123
         options: >-
@@ -672,6 +674,7 @@ jobs:
         image: clickhouse/clickhouse-server:26.8
         env:
           CLICKHOUSE_PASSWORD: reylo
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
         ports:
           - 28123:8123
         options: >-

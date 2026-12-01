@@ -210,6 +210,40 @@ pub(crate) fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each code as a server sends it, on the ones `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and
+    /// skipped without them: what stopped a statement at its time or at a lock is read from the code.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_servers_codes_say_what_stopped_a_statement() {
+        use crate::db::{open_mysql, open_postgres, Db};
+        let read = |e: &super::Error| (e.code.clone().unwrap_or_default(), e.timed_out(), e.waited_for_a_lock());
+        let table = format!("reylo_codes_{}", std::process::id());
+        if let Ok(url) = std::env::var("REYLO_TEST_PG") {
+            let (mut a, mut b) = (Db::Postgres(open_postgres(&url).await.unwrap()), Db::Postgres(open_postgres(&url).await.unwrap()));
+            b.exec(&format!("create table {table} (id int); set statement_timeout = 100; set lock_timeout = 0")).await.unwrap();
+            assert_eq!(read(&b.rows("select pg_sleep(20)::text as n").await.unwrap_err()), ("57014".into(), true, false));
+            a.exec(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap();
+            b.exec("set statement_timeout = 0; set lock_timeout = 100").await.unwrap();
+            assert_eq!(read(&b.rows(&format!("select id::text as n from {table}")).await.unwrap_err()), ("55P03".into(), true, true));
+            a.exec("rollback").await.unwrap();
+            a.exec(&format!("drop table {table}")).await.unwrap();
+        }
+        if let Ok(url) = std::env::var("REYLO_TEST_MYSQL") {
+            let base = url.trim_end_matches('/');
+            let mut a = Db::Mysql(open_mysql(&format!("{base}/mysql")).await.unwrap());
+            a.exec(&format!("create database {table}")).await.unwrap();
+            let mut b = Db::Mysql(open_mysql(&format!("{base}/{table}")).await.unwrap());
+            b.exec("create table t (id int)").await.unwrap();
+            let slow = "select /*+ MAX_EXECUTION_TIME(100) */ count(*) as n from information_schema.collations a, information_schema.collations b, information_schema.collations c, information_schema.collations d";
+            assert_eq!(read(&b.rows(slow).await.unwrap_err()), ("3024".into(), true, false));
+            a.exec(&format!("lock tables {table}.t write")).await.unwrap();
+            b.exec("set session lock_wait_timeout = 1").await.unwrap();
+            assert_eq!(read(&b.rows("select id as n from t").await.unwrap_err()), ("1205".into(), true, true));
+            a.exec("unlock tables").await.unwrap();
+            a.exec(&format!("drop database {table}")).await.unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]

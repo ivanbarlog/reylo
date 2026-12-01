@@ -338,25 +338,19 @@ enum Spot {
 
 /// Where the placeholder from `start` to `end`, followed by its cast ending at `cast_end`, stands.
 fn spot(sql: &str, start: usize, cast_end: usize, opaque: &[(usize, usize)]) -> Spot {
-    if in_limit(sql, start) {
+    if in_limit(sql, start, opaque) {
         return Spot::Limit;
     }
     let b = sql.as_bytes();
-    let after = skip_space(b, cast_end);
+    let after = lex::past_blank(sql, cast_end, opaque);
     let word = &sql[after..after + b[after..].iter().take_while(|c| c.is_ascii_alphabetic()).count()];
     if word.eq_ignore_ascii_case("preceding") || word.eq_ignore_ascii_case("following") {
         return Spot::Frame;
     }
-    // Back past spaces to `(` (NTILE's one argument) or to `,` after LAG's or LEAD's first one.
-    let mut i = start;
-    while i > 0 && b[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
+    // Back past spaces and comments to `(` (NTILE's one argument) or to `,` after LAG's or LEAD's first one.
+    let i = lex::before_blank(sql, start, opaque);
     let function_before = |open: usize| {
-        let mut e = open;
-        while e > 0 && b[e - 1].is_ascii_whitespace() {
-            e -= 1;
-        }
+        let e = lex::before_blank(sql, open, opaque);
         let mut s = e;
         while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
             s -= 1;
@@ -395,14 +389,9 @@ fn spot(sql: &str, start: usize, cast_end: usize, opaque: &[(usize, usize)]) -> 
 
 /// Whether the placeholder at `start` is a MySQL `LIMIT` or `OFFSET` value, `LIMIT a, b`'s
 /// first included.
-fn in_limit(sql: &str, start: usize) -> bool {
+fn in_limit(sql: &str, start: usize, opaque: &[(usize, usize)]) -> bool {
     let b = sql.as_bytes();
-    let back = |mut i: usize| {
-        while i > 0 && b[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
-        i
-    };
+    let back = |i: usize| lex::before_blank(sql, i, opaque);
     let word_before = |end: usize| {
         let mut s = end;
         while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
@@ -414,7 +403,7 @@ fn in_limit(sql: &str, start: usize) -> bool {
     if i > 0 && b[i - 1] == b',' {
         // `LIMIT a, b`: past the comma, the first value and the keyword before it.
         i = back(i - 1);
-        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' {
+        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' && !opaque.iter().any(|&(s, e)| e == i && lex::is_comment(&sql[s..])) {
             i -= 1;
         }
         return word_before(back(i)) == "limit";
@@ -514,7 +503,13 @@ fn skip_space(b: &[u8], mut i: usize) -> usize {
 /// column list. A statement the lexer cannot read has none: the analysis reports why. `server`
 /// matters on MySQL alone ([`Server`]).
 pub fn find(sql: &str, dialect: Dialect, server: &Server) -> Result<Vec<Found>, DescriptorError> {
-    let Ok(lexed) = lex::lex(sql, dialect) else { return Ok(Vec::new()) };
+    find_as(sql, dialect, server, lex::MysqlText::default())
+}
+
+/// [`find`], of a MySQL statement as a session of this reading reads it: a cast inside what the
+/// session takes for a string is the string's text, whatever another `sql_mode` takes it for.
+fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -> Result<Vec<Found>, DescriptorError> {
+    let Ok(lexed) = read_as(sql, dialect, text) else { return Ok(Vec::new()) };
     let mut found: Vec<Found> = Vec::new();
     for p in &lexed.placeholders {
         // A placeholder the lexer found inside an earlier column list (`status?` reads as a `?`
@@ -1659,6 +1654,23 @@ pub fn rewritten_only<S: serde::Serializer>(infos: &[Info], s: S) -> Result<S::O
 /// refuses, and of a cast to `nullable(…)` that the column the parameter is written to refuses.
 pub const CODE: u32 = 20;
 
+/// A statement's placeholders, a MySQL one's as a session of this reading reads its text.
+fn read_as(sql: &str, dialect: Dialect, text: lex::MysqlText) -> Result<lex::Lexed, lex::LexError> {
+    match dialect {
+        Dialect::Mysql => lex::lex_mysql(sql, lex::Named::Dialect, text),
+        _ => lex::lex(sql, dialect),
+    }
+}
+
+/// The session's `sql_mode`, as the MySQL engine asks it: the same need, answered once a session.
+const MYSQL_MODE_QUERY: &str = "select @@session.sql_mode";
+
+/// How the MySQL session reads its text, or `None` where it would not say.
+fn session_text<D: Describe>(host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>> {
+    let rows = host.query(MYSQL_MODE_QUERY, Vec::new(), Scope::Session)?;
+    Some(rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(lex::MysqlText::of_mode)))
+}
+
 /// The analysis of a statement that may have structured parameters: what `inner` answers for the
 /// statement with each one expanded, read back in the author's text, with each parameter typed by
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
@@ -1666,7 +1678,19 @@ pub const CODE: u32 = 20;
 /// author's statement that only reports the diagnostics it is given.
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
-    let found = match find(sql, dialect, &Server::default()) {
+    // Where the modes of a MySQL session read the statement's strings apart, its own decides which
+    // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
+    let mut text = lex::MysqlText::default();
+    if dialect == Dialect::Mysql {
+        let first = read_as(sql, dialect, text);
+        if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
+            match session_text(host)? {
+                Some(session) => text = session,
+                None => return inner(sql, &[]),
+            }
+        }
+    }
+    let found = match find_as(sql, dialect, &Server::default(), text) {
         Ok(found) => found,
         Err(e) => return refused(e),
     };
@@ -1685,7 +1709,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     let found = if server == Server::default() {
         found
     } else {
-        match find(sql, dialect, &server) {
+        match find_as(sql, dialect, &server, text) {
             Ok(found) => found,
             Err(e) => return refused(e),
         }
@@ -2414,6 +2438,12 @@ mod tests {
         );
         assert_eq!(my("select 1 from t limit :a::int, :b::int"), "select 1 from t limit :a, :b");
         assert_eq!(my("select 1 from t limit 5 offset :o::bigint"), "select 1 from t limit 5 offset :o");
+        // A comment beside the placeholder is no part of where it stands.
+        assert_eq!(my("select 1 from t limit /* page */ :n::int"), "select 1 from t limit /* page */ :n");
+        assert_eq!(my("select 1 limit /* page */5, :n::int"), "select 1 limit /* page */5, :n");
+        assert_eq!(my("select 1 from t limit 5 -- size\n offset :o::int"), "select 1 from t limit 5 -- size\n offset :o");
+        assert_eq!(my("select lag(x, /* back */ :n::int) over (order by x), ntile( /* n */ :k::int) over (order by x) from t"), "select lag(x, /* back */ :n) over (order by x), ntile( /* n */ :k) over (order by x) from t");
+        assert_eq!(my("select sum(x) over (order by x rows :n::int /* x */ preceding) from t"), "select sum(x) over (order by x rows :n /* x */ preceding) from t");
         assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(:f AS UNSIGNED), CAST(? AS DATE), :u");
         // A text cast is the bare placeholder, which takes the collation of the column it meets,
         // where a CAST to CHAR would take the connection's and fail the comparison; the

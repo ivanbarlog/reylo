@@ -15,7 +15,6 @@
 //!   writes the statement with that join inner ([`reduce`]) and prepares it, and the server's flags
 //!   for it hold for the statement as written.
 
-use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use syntax::mysql::ast::{self, BinaryOperator, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
 
 /// Which arguments of a call to a built-in function make it NULL where they are NULL.
@@ -322,18 +321,10 @@ fn strip(e: &Expr) -> &Expr {
 /// for a NULL in the list or a bound: `1 in (1, NULL)` is 1, and `5 between NULL and 1` is 0. AND
 /// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>`, CASE and a subquery.
 pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
+    let all = |exprs: &[&Expr]| -> Vec<Vec<String>> { exprs.iter().flat_map(|e| nulls_with(e)).collect() };
     match e {
         Expr::Nested(inner) => nulls_with(inner),
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e).into_iter().collect(),
-        _ => strict_operands(e).into_iter().flat_map(nulls_with).collect(),
-    }
-}
-
-/// The operands of an operator or a call that make it NULL wherever one of them is NULL, as
-/// [`nulls_with`] reads them; none for anything else, a column among them.
-pub(crate) fn strict_operands(e: &Expr) -> Vec<&Expr> {
-    match e {
-        Expr::Nested(inner) => strict_operands(inner),
         Expr::BinaryOp {
             left,
             op:
@@ -357,17 +348,25 @@ pub(crate) fn strict_operands(e: &Expr) -> Vec<&Expr> {
                 | BinaryOperator::Xor
                 | BinaryOperator::Regexp,
             right,
-        } => vec![&**left, &**right],
-        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => vec![&**left],
-        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => vec![&**expr],
-        Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => vec![&**expr, &**pattern],
-        Expr::InList { expr, .. } | Expr::Between { expr, .. } => vec![&**expr],
-        Expr::MemberOf(m) => vec![&*m.value, &*m.array],
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => vec![&**expr],
-        Expr::Interval(i) => vec![&*i.value],
-        Expr::Substring { expr, substring_from, substring_for, .. } => std::iter::once(&**expr).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect(),
-        Expr::Trim { expr, trim_what, trim_characters: None, .. } => std::iter::once(&**expr).chain(trim_what.as_deref()).collect(),
-        Expr::Position { expr, r#in } => vec![&**expr, &**r#in],
+        } => all(&[&**left, &**right]),
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => nulls_with(left),
+        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => nulls_with(expr),
+        Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
+        Expr::InList { expr, .. } | Expr::Between { expr, .. } => nulls_with(expr),
+        Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => nulls_with(expr),
+        Expr::Interval(i) => nulls_with(&i.value),
+        Expr::Substring { expr, substring_from, substring_for, .. } => {
+            let mut out = nulls_with(expr);
+            out.extend(substring_from.iter().chain(substring_for).flat_map(|x| nulls_with(x)));
+            out
+        }
+        Expr::Trim { expr, trim_what, trim_characters: None, .. } => {
+            let mut out = nulls_with(expr);
+            out.extend(trim_what.iter().flat_map(|x| nulls_with(x)));
+            out
+        }
+        Expr::Position { expr, r#in } => all(&[&**expr, &**r#in]),
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => {
                 let count = list.args.len();
@@ -380,9 +379,9 @@ pub(crate) fn strict_operands(e: &Expr) -> Vec<&Expr> {
                         At(positions) => positions.contains(i),
                         Last => i + 1 == count,
                     })
-                    .filter_map(|(_, a)| match a {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => Some(x),
-                        _ => None,
+                    .flat_map(|(_, a)| match a {
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => nulls_with(x),
+                        _ => Vec::new(),
                     })
                     .collect()
             }
@@ -492,20 +491,15 @@ fn lookup<'a>(name: &ast::Ident, named: &'a [ast::NamedWindowDefinition]) -> Opt
 
 fn holds_current_row(frame: &ast::WindowFrame) -> bool {
     use ast::{WindowFrameBound as B, WindowFrameUnits as U};
-    let reach = match frame.units {
-        U::Rows => Reach::Always,
-        U::Range => Reach::Unknown,
-        U::Groups => return false,
+    let offset = |b: &B| matches!(b, B::Preceding(Some(_)) | B::Following(Some(_)));
+    let start = matches!(frame.start_bound, B::Preceding(_) | B::CurrentRow);
+    let end = matches!(frame.end_bound, None | Some(B::CurrentRow | B::Following(_)));
+    let ranged = match frame.units {
+        U::Rows => true,
+        U::Range => !offset(&frame.start_bound) && !frame.end_bound.as_ref().is_some_and(offset),
+        U::Groups => false,
     };
-    let bound = |b: &B| match b {
-        B::Preceding(None) => Bound::UnboundedPreceding,
-        B::Preceding(Some(_)) => Bound::Preceding(reach),
-        B::CurrentRow => Bound::CurrentRow,
-        B::Following(Some(_)) => Bound::Following(reach),
-        B::Following(None) => Bound::UnboundedFollowing,
-    };
-    let end = frame.end_bound.as_ref().map_or(Bound::CurrentRow, bound);
-    Frame { start: bound(&frame.start_bound), end, exclude: Exclude::NoOthers }.holds_current_row()
+    start && end && ranged
 }
 
 /// The statement with each select-list item that is a window call [`windowed`] finds following

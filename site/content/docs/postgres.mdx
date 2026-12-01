@@ -308,7 +308,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice holds its last value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice is an error. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -588,7 +588,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A subquery's row may hold two fields of one name. Then `.run()` returns the last one's value, and the type shows that field.
+A row with two fields of one name is an error, since JavaScript keeps only one of them. Give one of them another name.
 
 An array of whole rows comes back as an array of objects, with each field read as a column is. It reads the fields of a subquery, which Postgres itself types only as `record`, and it nests to any depth:
 
@@ -685,6 +685,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
+- **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -812,7 +813,7 @@ where role = coalesce(:role::nullable(user_role), role)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a check is false wherever it's `NULL`, as `check (… is not null)` is. It also refuses `NULL` when a `NOT NULL` generated column is `NULL` wherever it is, as `… + 1` is. A parameter the statement copies on into a column that refuses `NULL` takes no `null`, as with an upsert's `excluded.email` or a `returning` column another write reads. So does the key of a `list` or `range` partitioned table with no partition for `NULL`.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a `check (… is not null)` covers it.
 
 <InferenceCard>
 
@@ -909,7 +910,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Reylo prepares its queries on each connection, as postgres.js prepares its own. Behind a pooler in transaction mode, such as PgBouncer, create the client with `prepare: false`. Reylo's queries then run unprepared too. A client created with `transform.row` isn't supported.
+Reylo prepares its queries on each connection, as postgres.js prepares its own. Behind a pooler in transaction mode, such as PgBouncer, create the client with `prepare: false`. Reylo's queries then run unprepared too. A client created with `transform.row` needs postgres.js 4.2. A query defined by hand without `columns` doesn't support one.
 
 Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to one generic plan after five runs of a prepared statement. A query with [optional filters](/docs/inference#dynamic-filtering) then reads the whole table.
 

@@ -501,7 +501,7 @@
   padding-top: 8rem;
 }
 
-/* The lateral join, and under it the type it returns, the editor wide enough for its longest line. */
+/* The subqueries, and under them the type they return, the editor wide enough for its longest line. */
 .rh-sqlfirst .ml-editor {
   width: 80%;
 }

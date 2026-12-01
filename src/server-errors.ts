@@ -14,7 +14,7 @@ import { MYSQL_CODES } from "./error-codes-mysql.ts";
  * Whether an error with the database's own `code` (Postgres's SQLSTATE, MySQL's or ClickHouse's
  * error number, SQLite's result code's name) is the statement's. `sqlState` is the SQLSTATE MySQL
  * sends beside its number, which decides a number MySQL 8.4 does not send, and `message` the error's
- * text, which tells Vitess's failures from its refusals of a statement under one number.
+ * text, which tells Vitess's refusals of a statement from its own failures under one number.
  */
 export function statementError(dialect: Dialect, code: string | undefined, sqlState?: string, message?: string): boolean {
   if (code === undefined) return false;
@@ -23,7 +23,7 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
       return code === "55000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
     case "mysql": {
       const name = /^\d+$/.test(code) ? mysqlNames().get(Number(code)) : undefined;
-      if (name === "ER_UNKNOWN_ERROR") return ["03", "05", "09", "12"].includes(vitessClass(message) ?? "");
+      if (name === "ER_UNKNOWN_ERROR") return message !== undefined && unknownIsStatements(message);
       if (name !== undefined) return !MYSQL_SERVER.has(name);
       return /^\d+$/.test(code) && sqlState !== undefined && /^(42|22|21|0A|3D)...$/.test(sqlState);
     }
@@ -36,18 +36,18 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
   }
 }
 
-/** Whether an analysis whose diagnostic carries `code`, in text that holds the server's `message`, may be kept in `reylo/.cache/`: the statement's error, and none a privilege or a remote source's data decides, since neither a grant nor an upload moves a schema's fingerprint. */
+/** Whether an analysis whose diagnostic carries `code`, in text that holds the server's `message`, may be kept in `reylo/.cache/`: the statement's error, and none a privilege or a remote source's data decides, since neither a grant nor an upload moves a schema's fingerprint, and which is not MySQL's `ER_UNKNOWN_ERROR`. */
 export function keptError(dialect: Dialect, code: string, message?: string): boolean {
   if (!statementError(dialect, code, undefined, message)) return false;
   if (dialect === "postgres") return code !== "42501";
-  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!) && (code !== "1105" || ["03", "12"].includes(vitessClass(message) ?? ""));
+  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!) && code !== "1105";
   if (dialect === "clickhouse") return ![CLICKHOUSE_PRIVILEGE, CLICKHOUSE_INFERRED].some((list) => list.has(clickhouseNames().get(Number(code))!));
   return true;
 }
 
-/** The class of the Vitess code a message opens with, as `12` of `VT12001`, which tells an `ER_UNKNOWN_ERROR` of the statement's from one of the moment (engine/native/src/server_errors.rs, `UNKNOWN_ERROR`). */
-function vitessClass(message: string | undefined): string | undefined {
-  return message === undefined ? undefined : /^VT(\d\d)\d{3}:/.exec(message)?.[1];
+/** Whether an `ER_UNKNOWN_ERROR` with this message is the statement's (engine/native/src/server_errors.rs, `unknown_is_statements`). */
+function unknownIsStatements(message: string): boolean {
+  return message.startsWith("syntax error at position ") || message === "unknown error: <nil>" || /^VT(03|05|09|12)\d{3}:/.test(message);
 }
 
 let mysqlByNumber: Map<number, string> | undefined;

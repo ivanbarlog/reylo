@@ -23,8 +23,8 @@ keep_literal.sql: at_most_one () -> { id: int4 }
 keep_own_collation.sql: at_most_one () -> { id: int4 }
 keep_param.sql: at_most_one (x: text(¬NUL)) -> { id: int4 }
 keep_pinned_distinct.sql: at_most_one () -> { d: text(¬NUL) }
-keep_set_operation_deterministic.sql: at_most_one () -> { code: text(¬NUL) }
-keep_set_operation_own_collation.sql: at_most_one () -> { code: text(¬NUL) }
+keep_set_operation_deterministic.sql: many () -> { code: text(¬NUL) }
+keep_set_operation_own_collation.sql: many () -> { code: text(¬NUL) }
 keep_text_cast.sql: at_most_one (x: text(¬NUL)) -> { id: int4 }
 keep_with_param.sql: at_most_one (x: text(¬NUL)) -> { id: int4 }
 lateral.sql: many () -> { id: int4 }

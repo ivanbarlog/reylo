@@ -398,7 +398,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **The server's flags.** Reylo starts from whether MySQL reports each column `NOT NULL`. MySQL is cautious with string and date functions, most casts and division, which stay nullable even over a `NOT NULL` column: `length(name)` is never null, and `upper(name)` can be.
 - **Tests through `coalesce`, `ifnull` and `<=>`** don't make their column non-null, and neither does a test under an `or` that tests another column.
 - **`bit_and`, `bit_or` and `bit_xor`** are never null, even over no rows. Neither are `json_arrayagg` and `json_objectagg` in a group or over a window.
-- **`WITH ROLLUP`** adds summary rows whose grouped columns are `NULL`, so their types include `null`. A window reads those rows too, as in `json_arrayagg(id) over ()`.
+- **`WITH ROLLUP`** adds summary rows whose grouped columns are `NULL`, so their types include `null`. So does every JSON value the query builds outside an aggregate, and a window reads those rows too, as in `json_arrayagg(id) over ()`.
 - **An aggregate in a subquery that reads only the outer query's columns** aggregates the outer query. An example is `count(u.name)` in `(select count(u.name) from posts)`. The outer query then returns one row even where it reads none.
 
 To say a value is never null, write `coalesce(x, …)`, `ifnull(x, …)` or `where x is not null`.
@@ -526,7 +526,7 @@ where role = coalesce(:role::nullable(text), role)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, or a check is false wherever it's `NULL`, as `check (… is not null)` is. It also refuses `NULL` when a `NOT NULL` generated column is `NULL` wherever it is, as `… + 1` is. A parameter the statement copies on into a column that refuses `NULL` takes no `null`, as with `values(email)` or a later `set name = email`. So does the key of a `list` partitioned table with no partition for `NULL`.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL` or a `check (… is not null)` covers it. It also refuses `NULL` when a `NOT NULL` generated column computes from it, as `nu + 1` does.
 
 <InferenceCard>
 
@@ -756,13 +756,13 @@ What Reylo can't type on MySQL, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
+| A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22, and Reylo types it `tinyint` as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
+| A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | The labels of an `ENUM` or a `SET` a query reads through an expression or a recursive `WITH` query, of an `ENUM` through a `UNION` with a side of another type, and of a `SET` through any `UNION`: it is typed `string`, or `Set<string>` | Select the column itself where you need the union |
 | Where in a query an error is, which MySQL doesn't say | None: the type check marks the whole query |
 | An `if` or a `case` that returns a `BIT` column, which MySQL sends as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one: it is typed `unknown` | Make the column a number first: `if(n > 0, enabled + 0, 0)` |
 | A `coalesce`, `ifnull`, `greatest`, `least` or `any_value` of `BIT` columns alone, which MySQL sends as the number's decimal digits under a `BIT` type, in a column or inside JSON: it is typed `unknown` | Make the column a number first: `coalesce(mask + 0, 0)` |
 | A `BIT` that a view, a derived table or a `WITH` query computes, which MySQL sends as bytes or as decimal digits by what computes it: read as a column, it is typed `unknown` | Make it a number where it is computed: `max(mask) + 0` |
-| A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`, which MySQL before 9.2 sends as a `TINYINT`, so 2026 arrives as -22: it is typed `unknown`. Read through a view, a derived table or a `WITH` query, a `TINYINT` computed there is typed `unknown` wherever a `YEAR` the type check's account can see may reach it | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
-| A `UNION` column with a `YEAR` on one side and a `TINYINT` on another, which MySQL before 9.2 stores as a `TINYINT`, so 2026 becomes 127: it is typed `unknown` | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | A call of `md5`, `sha` or `sha1` on MySQL 9.6 and later, which moved them out of the server: a component or a function of yours answers it, so Reylo keeps MySQL's types for it | Use `sha2`, which MySQL keeps |
 | Two tables, aliases or `WITH` queries whose names differ only in case, as `t A` beside `t a`, which MySQL tells apart on Linux and not on macOS or Windows: their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
 | A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |

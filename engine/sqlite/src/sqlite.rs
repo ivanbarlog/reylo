@@ -17,8 +17,6 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
-use reylo_engine_core::refusal::{self, Cmp, Probe};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, TextType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
@@ -229,8 +227,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let numbered = lex::rewrite(sql, lexed, Target::Numbered);
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
     let functions: Vec<(&str, i32)> = extras.total.iter().map(|f| (f.name.as_str(), f.arity)).collect();
-    let (triggers, replay) = replayed(ddl);
-    let skipping = skipping_triggers(&triggers);
     let listed = listed(extras.host.as_deref());
     // libSQL's `ALTER TABLE t ALTER COLUMN c TO <definition>` is prepared as the RENAME COLUMN of
     // the same column, which SQLite has, to a name no table has: it prepares where libSQL's does,
@@ -240,10 +236,11 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         Some((stand_in, _)) => (stand_in.as_str(), stand_in.as_str()),
         None => (numbered.sql.as_str(), rewritten.sql.as_str()),
     };
-    let t = match tree::analyze(&replay, prepared, sent, &functions, listed.as_deref()) {
+    let t = match tree::analyze(ddl, prepared, sent, &functions, listed.as_deref()) {
         Ok(t) => t,
         Err(message) => return failed(bare(sql, lexed, Dialect::Sqlite, vec![diag(message, 0, sql.trim_end().len(), 6)])),
     };
+    let skipping = skipping_triggers(&t.triggers);
     let mut diagnostics = Vec::new();
     if let Some(err) = &t.error {
         // An offset into the stand-in past its RENAME is one character past the ALTER it replaced.
@@ -259,9 +256,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         };
         let message = match (&err.missing_function, &err.missing_schema) {
             // The embedded SQLite has the function; the SQLite the statement will run on does not.
+            // A call in the statement is named as the statement spells it.
             (Some(name), _) => match &err.view {
                 Some(view) => format!("no such function: {name} on this database's SQLite (the view {view} calls it)"),
-                None => format!("no such function: {name} on this database's SQLite"),
+                None => format!("no such function: {} on this database's SQLite", sql.get(start..start + length).filter(|w| w.eq_ignore_ascii_case(name)).unwrap_or(name)),
             },
             // The replay holds the database file's own schema. An ATTACH is an act of the
             // application's connection at run time, and nothing in the file names it.
@@ -295,8 +293,33 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     // only the built-in constructors, which a function the host registers under the name overrides
     // (`Extras::function`). The host's list names the built-ins with any argument count (-1).
     let registered = |name: &str| extras.total.iter().any(|f| f.name.eq_ignore_ascii_case(name)) || extras.host.iter().flatten().any(|f| f.name.eq_ignore_ascii_case(name) && f.arity >= 0);
+    // Read from the tree, which holds a view's calls too: SQLite prepared the `?n` rewrite, which
+    // each call's offset maps back through.
+    // A call in a view runs only where SQLite runs it: in a result column the statement reads,
+    // and never certainly in a view the view reads or in a view's ORDER BY.
     let constructors: Vec<&str> = ["json_object", "jsonb_object"].into_iter().filter(|n| !registered(n)).collect();
-    diagnostics.extend(crate::analysis::odd_pairs(sql, lexed, &constructors));
+    let mut read: HashSet<(i64, i64)> = HashSet::new();
+    t.each_node(&mut |n, _| {
+        if n.op == "column" {
+            read.insert((n.cursor, n.index));
+        }
+    });
+    let mut calls = Vec::new();
+    // An EXPLAIN runs nothing of the statement it explains.
+    let explained = matches!(&statement, lex::Statement::Command(kind) if kind == "explain");
+    t.each_node(&mut |n, view| {
+        if explained {
+            return;
+        }
+        let Some(name) = n.name.as_deref().filter(|name| n.op == "function" && constructors.contains(name)) else { return };
+        if view.is_some_and(|v| v.maybe || v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
+            return;
+        }
+        // A quoted name's offset is its opening quote's.
+        let at = n.at.map(|at| numbered.to_original(at)).map(|start| (start, name.len() + if sql[start..].starts_with(['"', '`', '[']) { 2 } else { 0 }));
+        calls.push(crate::analysis::PairedCall { name: name.to_string(), count: n.args.len(), variadic: false, at, view: view.map(|v| v.name.to_string()) });
+    });
+    diagnostics.extend(crate::analysis::odd_pairs(sql, &calls));
     // A parameter as a whole sort or group key is an error; the rest is typed all the same.
     diagnostics.extend(constant_keys(sql, lexed, &t));
     // An INSERT that leaves out a column that refuses NULL and has no default: SQLite prepares it
@@ -315,7 +338,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     if let lex::Statement::Command(kind) = statement {
         let columns: Vec<Column> = t.columns.iter().map(|c| Column::new(c.name.clone(), Type::unknown(), true)).collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
-        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind);
+        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, t.pragma.as_ref());
         let analysis = Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -408,16 +431,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
 }
 
-/// The schema's triggers, and what the engine replays of the schema. Triggers are not replayed (a
-/// body may call a function only the application registers); their headers say which statements a
-/// trigger can skip a row of. An INSTEAD OF trigger is replayed with an empty body, which is what
-/// lets a write to its view through.
-fn replayed(ddl: &[String]) -> (Vec<String>, Vec<String>) {
-    let (triggers, mut replay): (Vec<String>, Vec<String>) = ddl.iter().cloned().partition(|s| trigger_header(s).is_some());
-    replay.extend(triggers.iter().filter_map(|s| instead_of_stub(s)));
-    (triggers, replay)
-}
-
 /// The host's functions as the walker takes them.
 fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
     host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
@@ -436,9 +449,8 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(true) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
-    let (_, replay) = replayed(&ddl);
     let sql = &analysis.rewritten.sql;
-    let Ok(t) = tree::analyze(&replay, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
+    let Ok(t) = tree::analyze(&ddl, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
     let Some(dml) = t.dml.as_ref() else { return Some(true) };
     let replaces = |info: &tree::TableInfo| match dml.on_error.as_str() {
         "replace" => true,
@@ -874,12 +886,6 @@ fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     }
 }
 
-/// What a table column of type `ty` holds: an INTEGER column that is not exact, outside a STRICT
-/// table or generated in one ([`Analyzer::exacts`]), may hold a REAL ([`LAX`]).
-fn held(ty: Ty, n: &Node) -> Ty {
-    if n.strict && !n.generated { ty } else { lax(ty) }
-}
-
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
 /// names SQLite's own documentation lists for one, in any case, with any spacing between words and
 /// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
@@ -1170,8 +1176,9 @@ fn value_schema(t: &Ty, nullable: bool) -> serde_json::Value {
             _ => json!({}),
         },
         Ty::Object { fields } => {
+            // Of a key given twice, the last, as JSON reads such an object.
             let properties: serde_json::Map<String, serde_json::Value> = fields.iter().map(|f| (f.name.clone(), value_schema(&f.ty, f.nullable))).collect();
-            json!({"type": "object", "properties": properties, "required": fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), "additionalProperties": false})
+            json!({"type": "object", "properties": properties, "required": properties.keys().cloned().collect::<Vec<_>>(), "additionalProperties": false})
         }
         Ty::List { of, nullable_items } => json!({"type": "array", "items": value_schema(of, *nullable_items)}),
         Ty::Json { schema: Some(schema) } => schema.clone(),
@@ -1426,84 +1433,6 @@ fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
     }
 }
 
-/// A CHECK or a generated column's expression as [`refusal::with_null`] reads it, as SQLite
-/// evaluates it: a column by its name in lower case; NULL, TRUE and FALSE, an integer and any
-/// other literal; IS [NOT] NULL, IS [NOT] TRUE, IS [NOT] FALSE and IS [NOT]; AND, OR and NOT; a
-/// CASE without an operand; `coalesce`, `ifnull`, `iif`, `if` and `nullif`; a comparison, of two
-/// integers where neither side takes TEXT or BLOB affinity; and the operators NULL for a NULL
-/// operand and the built-ins [`NULL_STRICT`] names, at the arguments it names ([`strict_args`]). A
-/// function the host registers over a built-in is none.
-fn probe(n: &Node, extras: &Extras) -> Probe {
-    probe_by(n, extras, &|_| None)
-}
-
-/// [`probe`], with `by` answering first for each node it knows: a parameter, or an upsert's
-/// `excluded.<column>` ([`Analyzer::copied`]).
-fn probe_by(n: &Node, extras: &Extras, by: &dyn Fn(&Node) -> Option<Probe>) -> Probe {
-    if let Some(known) = by(n) {
-        return known;
-    }
-    let at = |n: &Option<Box<Node>>| n.as_deref().map_or(Probe::Unknown, |n| probe_by(n, extras, by));
-    let boxed = |n: &Option<Box<Node>>| Box::new(at(n));
-    let builtin = |name: &str| !n.agg && !n.window && extras.function(name, n.args.len()).is_none();
-    let textual = |n: &Option<Box<Node>>| n.as_deref().is_some_and(|n| matches!(n.aff.as_str(), "text" | "blob"));
-    let truth = |n: &Option<Box<Node>>| n.as_deref().filter(|n| n.op == "truefalse").and_then(|n| n.value.as_deref()).map(|v| v.eq_ignore_ascii_case("true"));
-    // `iif(c1, v1, c2, v2, …, else)` and a CASE's list, `when, then, …, else`, as arms.
-    let arms = |list: &[Node]| Probe::Case {
-        arms: list.chunks_exact(2).map(|pair| (probe_by(&pair[0], extras, by), probe_by(&pair[1], extras, by))).collect(),
-        otherwise: (list.len() % 2 == 1).then(|| Box::new(probe_by(&list[list.len() - 1], extras, by))),
-    };
-    match n.op.as_str() {
-        "null" => Probe::Null,
-        "integer" => n.value.as_deref().and_then(|v| v.parse().ok()).map_or(Probe::Value, Probe::Int),
-        "truefalse" => Probe::Int(n.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("true")).into()),
-        "float" | "string" | "blob" => Probe::Value,
-        "column" => n.column.as_deref().map_or(Probe::Unknown, |c| Probe::Column(c.to_ascii_lowercase())),
-        "id" => n.value.as_deref().map_or(Probe::Unknown, |c| Probe::Column(c.to_ascii_lowercase())),
-        "collate" | "pos" => at(&n.left),
-        "isnull" => Probe::IsNull { arg: boxed(&n.left), not: false },
-        "notnull" => Probe::IsNull { arg: boxed(&n.left), not: true },
-        "truth" => match truth(&n.right) {
-            Some(true) => Probe::IsTrue { arg: boxed(&n.left), not: n.is_not },
-            Some(false) => Probe::IsFalse { arg: boxed(&n.left), not: n.is_not },
-            None => Probe::Unknown,
-        },
-        "is" | "is not" => Probe::Same { left: boxed(&n.left), right: boxed(&n.right), not: n.op == "is not", exact: !textual(&n.left) && !textual(&n.right) },
-        "=" | "!=" | "<" | "<=" | ">" | ">=" => {
-            let op = match n.op.as_str() {
-                "=" => Cmp::Eq,
-                "!=" => Cmp::NotEq,
-                "<" => Cmp::Lt,
-                "<=" => Cmp::LtEq,
-                ">" => Cmp::Gt,
-                _ => Cmp::GtEq,
-            };
-            Probe::Compare { op, left: boxed(&n.left), right: boxed(&n.right), exact: !textual(&n.left) && !textual(&n.right) }
-        }
-        "and" => Probe::And(boxed(&n.left), boxed(&n.right)),
-        "or" => Probe::Or(boxed(&n.left), boxed(&n.right)),
-        "not" => Probe::Not(boxed(&n.left)),
-        "neg" => match at(&n.left) {
-            Probe::Int(i) => i.checked_neg().map_or(Probe::Value, Probe::Int),
-            p => Probe::Strict(vec![p]),
-        },
-        "case" if n.left.is_none() => arms(&n.list),
-        "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" => Probe::Strict(vec![at(&n.left), at(&n.right)]),
-        "cast" | "~" => Probe::Strict(vec![at(&n.left)]),
-        "function" => match n.name.as_deref() {
-            Some("coalesce" | "ifnull") if builtin(n.name.as_deref().unwrap_or("")) && !n.args.is_empty() => Probe::Coalesce(n.args.iter().map(|a| probe_by(a, extras, by)).collect()),
-            Some(name @ ("iif" | "if")) if builtin(name) && n.args.len() >= 2 => arms(&n.args),
-            Some("nullif") if builtin("nullif") && n.args.len() == 2 => Probe::NullIf { value: Box::new(probe_by(&n.args[0], extras, by)), other: Box::new(probe_by(&n.args[1], extras, by)), exact: !matches!(n.args[0].aff.as_str(), "text" | "blob") && !matches!(n.args[1].aff.as_str(), "text" | "blob") },
-            Some(name @ ("likely" | "unlikely")) if builtin(name) && n.args.len() == 1 => probe_by(&n.args[0], extras, by),
-            _ => match strict_args(n, extras) {
-                strict if strict.is_empty() => Probe::Unknown,
-                strict => Probe::Strict(strict.iter().filter_map(|i| n.args.get(*i)).map(|a| probe_by(a, extras, by)).collect()),
-            },
-        },
-        _ => Probe::Unknown,
-    }
-}
-
 /// The RENAME COLUMN that stands in for libSQL's `ALTER TABLE t ALTER [COLUMN] c TO <definition>`
 /// ([`run`]): the statement up to its second ALTER, `rename`, the statement on to its TO, and a
 /// name no table has; with the byte offset in it where the statement's own text resumes, one past
@@ -1581,104 +1510,24 @@ fn words(sql: &str) -> Vec<(String, bool, usize)> {
     out
 }
 
-/// A `CREATE TRIGGER` statement's timing (`before`, `after`, `instead`), event (`insert`,
-/// `update`, `delete`) and table, the table in ASCII lowercase, as SQLite compares names; `None`
-/// for any other statement.
-fn trigger_header(sql: &str) -> Option<(String, String, String)> {
-    // Most of a schema is tables and indexes, which need no reading here.
-    if !sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"trigger")) {
-        return None;
-    }
-    let words = words(sql);
-    let keyword = |i: usize| words.get(i).filter(|(_, quoted, _)| !quoted).map(|(w, _, _)| w.to_ascii_lowercase());
-    // Steps over the next word when it is one of the keywords `want`.
-    let take = |i: &mut usize, want: &[&str]| {
-        let hit = keyword(*i).is_some_and(|w| want.contains(&w.as_str()));
-        if hit {
-            *i += 1;
-        }
-        hit
-    };
-    let mut i = 0;
-    if !take(&mut i, &["create"]) {
-        return None;
-    }
-    take(&mut i, &["temp", "temporary"]);
-    if !take(&mut i, &["trigger"]) {
-        return None;
-    }
-    if take(&mut i, &["if"]) {
-        take(&mut i, &["not"]);
-        take(&mut i, &["exists"]);
-    }
-    // The trigger's name, with its schema when it has one.
-    i += 1;
-    if take(&mut i, &["."]) {
-        i += 1;
-    }
-    let timing = if take(&mut i, &["before"]) {
-        "before"
-    } else if take(&mut i, &["after"]) {
-        "after"
-    } else if take(&mut i, &["instead"]) {
-        take(&mut i, &["of"]);
-        "instead"
-    } else {
-        // "If no timing is specified, BEFORE is the default."
-        "before"
-    };
-    let event = keyword(i)?;
-    // `UPDATE OF a, b ON t`: the first ON that is no quoted column name.
-    let on = (i..words.len()).find(|j| keyword(*j).as_deref() == Some("on"))?;
-    let mut table = &words.get(on + 1)?.0;
-    if keyword(on + 2).as_deref() == Some(".") {
-        table = &words.get(on + 3)?.0;
-    }
-    Some((timing.to_string(), event, table.to_ascii_lowercase()))
-}
-
-/// An INSTEAD OF trigger with an empty body: its header up to its WHEN or its BEGIN, either of
-/// which may call a function only the application registers. Replayed, it lets a write to its
-/// view through as SQLite does, which refuses a write to a view with no INSTEAD OF trigger for it
-/// (`UPDATE OF a` only for the columns it names); a WHEN only decides at run time whether the body
-/// runs. `None` for any other statement.
-fn instead_of_stub(sql: &str) -> Option<String> {
-    let (timing, _, _) = trigger_header(sql)?;
-    if timing != "instead" {
-        return None;
-    }
-    let words = words(sql);
-    let keyword = |w: &(String, bool, usize)| !w.1 && (w.0.eq_ignore_ascii_case("when") || w.0.eq_ignore_ascii_case("begin"));
-    let on = words.iter().position(|w| !w.1 && w.0.eq_ignore_ascii_case("on"))?;
-    // Past the view's name, with its schema when it has one.
-    let after = if words.get(on + 2).is_some_and(|w| !w.1 && w.0 == ".") { on + 4 } else { on + 2 };
-    let body = words.iter().skip(after).find(|w| keyword(w))?.2;
-    let header: String = sql.chars().take(body).collect();
-    // On a line of its own: the header may end in a `--` comment.
-    Some(format!("{}\nBEGIN SELECT 1; END", header.trim_end()))
-}
-
 /// The events of a row trigger, as bits: Postgres's `pg_trigger.tgtype` values, which the two
 /// proofs have always shared.
 const TRIGGER_ROW_INSERT: i32 = 4;
 const TRIGGER_ROW_DELETE: i32 = 8;
 const TRIGGER_ROW_UPDATE: i32 = 16;
 
-/// The events per table that some BEFORE or INSTEAD OF trigger fires on.
-fn skipping_triggers(triggers: &[String]) -> HashMap<String, i32> {
+/// The events per table, in ASCII lowercase as SQLite compares names, that some BEFORE or INSTEAD
+/// OF trigger fires on, as SQLite parsed the schema's triggers.
+fn skipping_triggers(triggers: &[tree::TriggerInfo]) -> HashMap<String, i32> {
     let mut out: HashMap<String, i32> = HashMap::new();
-    for sql in triggers {
-        let Some((timing, event, table)) = trigger_header(sql) else { continue };
-        if timing == "after" {
-            continue;
-        }
-        let bit = match event.as_str() {
+    for trigger in triggers.iter().filter(|t| t.timing != "after") {
+        let bit = match trigger.event.as_str() {
             "insert" => TRIGGER_ROW_INSERT,
             "update" => TRIGGER_ROW_UPDATE,
             "delete" => TRIGGER_ROW_DELETE,
             _ => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE | TRIGGER_ROW_DELETE,
         };
-        *out.entry(table).or_default() |= bit;
+        *out.entry(trigger.table.to_ascii_lowercase()).or_default() |= bit;
     }
     out
 }
@@ -1990,7 +1839,7 @@ impl Analyzer<'_> {
         if n.register && !n.view && !n.generated && n.column.as_ref().is_some_and(|c| self.written.borrow().contains(&c.to_ascii_lowercase())) {
             let aff = n.affinity.as_deref().unwrap_or(&n.aff);
             let ty = match &n.declared {
-                Some(declared) if !n.rowid => held(column_type(declared, aff, n.strict), n),
+                Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
                 _ => affinity_type(aff),
             };
             return Fact { ty, non_null: true };
@@ -2028,7 +1877,7 @@ impl Analyzer<'_> {
         }
         let aff = n.affinity.as_deref().unwrap_or(&n.aff);
         let ty = match &n.declared {
-            Some(declared) if !n.rowid => held(column_type(declared, aff, n.strict), n),
+            Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
             _ => affinity_type(aff),
         };
         Fact { ty, non_null: !lone && (narrowed || ((n.not_null || n.rowid) && (!n.outer || reduced))) }
@@ -2493,14 +2342,9 @@ impl Analyzer<'_> {
                 for pair in n.args.chunks(2) {
                     let (ty, nullable) = value(&pair[1]);
                     match literal_text(&pair[0]) {
-                        // A key written twice is in the text twice, and JSON.parse keeps the last.
-                        Some(key) => match fields.iter_mut().find(|f| f.name == key) {
-                            Some(f) => {
-                                f.ty = ty;
-                                f.nullable = nullable;
-                            }
-                            None => fields.push(TyField { name: key.to_string(), ty, nullable }),
-                        },
+                        // A key written twice is in the text twice, which the result's naming
+                        // rules refuse ([`crate::analysis::repeated_field`]).
+                        Some(key) => fields.push(TyField { name: key.to_string(), ty, nullable }),
                         None => {
                             dynamic = true;
                             fields.push(TyField { name: String::new(), ty, nullable });
@@ -2822,74 +2666,6 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Each column of the written table a bare parameter's NULL lands in through an upsert's DO
-    /// UPDATE, which reads the row the INSERT tried as `excluded`: (the parameter as the tree names
-    /// it, the column). A value carries the NULL where it is NULL wherever the parameter is
-    /// ([`refusal::carries`]), `excluded.n` and `excluded.n + 0` but not `coalesce(excluded.n, 0)`,
-    /// unless the DO UPDATE's WHERE is false or NULL there ([`refusal::keeps_out`]), as `WHERE
-    /// excluded.n IS NOT NULL` is. Every other assignment reads the row as it was.
-    fn copied(&self) -> Vec<(String, String)> {
-        let t = self.tree;
-        let Some(dml) = &t.dml else { return Vec::new() };
-        // A parameter, bare or under the cast a `nullable(…)` one keeps: a cast of NULL is NULL.
-        let param = |n: &Node| if n.op == "variable" { n.name.as_deref().map(refusal::param) } else { cast_variable(n, self.extras).map(|name| refusal::param(name)) };
-        // Each row the INSERT tries, by column, and the parameters written whole to it.
-        let mut tried: Vec<(HashMap<String, Probe>, Vec<Probe>)> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut row = |values: &mut dyn Iterator<Item = &Node>, guards: Vec<Probe>| {
-            let mut out = HashMap::new();
-            for (column, value) in dml.columns.iter().zip(values) {
-                let Some(column) = column else { continue };
-                // A parameter bare, or under the cast a `nullable(…)` one keeps.
-                if value.op == "variable" {
-                    names.extend(value.name.clone());
-                } else if let Some(name) = cast_variable(value, self.extras) {
-                    names.push(name.clone());
-                }
-                out.insert(column.to_ascii_lowercase(), probe_by(value, self.extras, &param));
-            }
-            tried.push((out, guards));
-        };
-        if let Some(values) = &dml.values {
-            row(&mut values.iter(), Vec::new());
-        }
-        // The SELECT that feeds the INSERT gives a row only where its WHERE and HAVING hold, in
-        // which SQLite has put each alias's expression in its place.
-        if let Some(sel) = t.statement.as_ref().filter(|s| s.prior.is_none()) {
-            let guards: Vec<Probe> = sel.where_.iter().chain(&sel.having).map(|w| probe_by(w, self.extras, &param)).collect();
-            row(&mut sel.columns.iter().map(|c| &c.expr), guards);
-            for values in &sel.rows {
-                row(&mut values.iter(), Vec::new());
-            }
-        }
-        names.sort();
-        names.dedup();
-        let mut out = Vec::new();
-        for upsert in dml.upserts.iter().filter(|u| u.do_update) {
-            for (tried, guards) in &tried {
-                let by = |n: &Node| {
-                    param(n).or_else(|| {
-                        let (left, right) = (n.left.as_deref()?, n.right.as_deref()?);
-                        let excluded = n.op == "dot" && left.op == "id" && right.op == "id" && left.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("excluded"));
-                        excluded.then(|| right.value.as_deref().and_then(|c| tried.get(&c.to_ascii_lowercase())).cloned().unwrap_or(Probe::Unknown))
-                    })
-                };
-                let guards: Vec<Probe> = guards.iter().cloned().chain(upsert.where_.as_ref().map(|w| probe_by(w, self.extras, &by))).collect();
-                for item in &upsert.set {
-                    let Some(column) = &item.column else { continue };
-                    let value = probe_by(&item.expr, self.extras, &by);
-                    for name in &names {
-                        let copy = (name.clone(), column.clone());
-                        if refusal::carries(&value, name) && !guards.iter().any(|g| refusal::keeps_out(g, name)) && !out.contains(&copy) {
-                            out.push(copy);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     /// The parameters that are, bare, with no cast, the whole value written to a column that may
     /// hold NULL, and to no column that refuses it: the caller may pass NULL for each
     /// ([`Analyzer::params`]), so the value written may be NULL.
@@ -2915,15 +2691,6 @@ impl Analyzer<'_> {
         }
         for item in dml.set.iter().chain(dml.upserts.iter().flat_map(|u| u.set.iter())) {
             fill(&item.expr, item.column.as_deref());
-        }
-        // A parameter written somewhere takes the refusal of every column its NULL lands in from
-        // there ([`Analyzer::copied`]).
-        for (name, column) in self.copied() {
-            let Some(target) = self.table_column(&dml.table, &column) else { continue };
-            let refuses = target.non_null || self.checked_not_null(&dml.table, &column);
-            if let Some(fill) = fills.get_mut(&name) {
-                *fill &= !refuses;
-            }
         }
         fills.into_iter().filter(|(_, nullable)| *nullable).map(|(name, _)| name).collect()
     }
@@ -2993,20 +2760,6 @@ impl Analyzer<'_> {
             for w in dml.upserts.iter().filter_map(|u| u.where_.as_ref()) {
                 self.walk(w, Ctx::Bool, &scope, &mut found);
             }
-            // A parameter written somewhere takes the refusal of every column its NULL lands in
-            // from there ([`Analyzer::copied`]).
-            for (name, column) in self.copied() {
-                let Some(target) = self.table_column(&dml.table, &column) else { continue };
-                let refuses = target.non_null || checked(Some(&column));
-                if let Some(fill) = fills.get_mut(&name) {
-                    *fill &= !refuses;
-                }
-                // An upsert's own assignment of a parameter is refused above already.
-                let write = (name, dml.table.clone(), column);
-                if refuses && self.nullable_params.contains(&write.0) && !refused.contains(&write) {
-                    refused.push(write);
-                }
-            }
         }
         if let Some(returning) = &t.returning {
             for c in returning {
@@ -3038,30 +2791,11 @@ impl Analyzer<'_> {
         (params, refused)
     }
 
-    /// Whether the table refuses NULL in the column but by its NOT NULL: a CHECK false wherever it
-    /// is NULL ([`refusal::check_refuses`]), or a generated column that refuses NULL, by its NOT
-    /// NULL or a CHECK, and is NULL wherever it is ([`refusal::refused_by_generated`]). A view is
-    /// no table here (its INSTEAD OF trigger says what a write takes), so a parameter written to
-    /// one has no target column and takes no NULL.
+    /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`). A view
+    /// is no table here (its INSTEAD OF trigger says what a write takes), so a parameter written
+    /// to one has no target column and takes no NULL.
     fn checked_not_null(&self, table: &str, column: &str) -> bool {
-        let Some(info) = self.tree.tables.get(table) else { return false };
-        let column = column.to_ascii_lowercase();
-        let checks: Vec<Probe> = info.checks.iter().map(|c| probe(c, self.extras)).collect();
-        let checked = |c: &str| checks.iter().any(|check| refusal::check_refuses(check, c));
-        if checked(&column) {
-            return true;
-        }
-        let columns: Vec<String> = info.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect();
-        let generated: Vec<(String, bool, Probe)> = info
-            .columns
-            .iter()
-            .filter_map(|c| {
-                let name = c.name.to_ascii_lowercase();
-                let refused = c.not_null || checked(&name);
-                c.expression.as_ref().map(|e| (name, refused, probe(e, self.extras)))
-            })
-            .collect();
-        !generated.is_empty() && refusal::refused_by_generated(&columns, &generated).contains(&column)
+        self.tree.tables.get(table).and_then(|info| info.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))).is_some_and(|c| c.checked_not_null)
     }
 
     fn table_column(&self, table: &str, column: &str) -> Option<Fact> {
@@ -4040,28 +3774,10 @@ fn iif_values(count: usize) -> Vec<usize> {
 /// checked by the oracle on the embedded SQLite). A start `n FOLLOWING` or an end `n PRECEDING`
 /// can leave the row out, and `EXCLUDE CURRENT ROW` and `EXCLUDE GROUP` do; `EXCLUDE TIES` keeps it.
 fn holds_current_row(n: &Node) -> bool {
-    let start = match n.frame_start.as_deref() {
-        Some("unbounded") => Bound::UnboundedPreceding,
-        Some("preceding") => Bound::Preceding(Reach::Always),
-        Some("current") => Bound::CurrentRow,
-        Some("following") => Bound::Following(Reach::Always),
-        _ => return false,
-    };
-    let end = match n.frame_end.as_deref() {
-        Some("unbounded") => Bound::UnboundedFollowing,
-        Some("following") => Bound::Following(Reach::Always),
-        Some("current") => Bound::CurrentRow,
-        Some("preceding") => Bound::Preceding(Reach::Always),
-        _ => return false,
-    };
-    let exclude = match n.exclude.as_deref() {
-        Some("no") => Exclude::NoOthers,
-        Some("ties") => Exclude::Ties,
-        Some("current") => Exclude::CurrentRow,
-        Some("group") => Exclude::Group,
-        _ => return false,
-    };
-    n.over && !n.filter && Frame { start, end, exclude }.holds_current_row()
+    let start = matches!(n.frame_start.as_deref(), Some("unbounded" | "preceding" | "current"));
+    let end = matches!(n.frame_end.as_deref(), Some("unbounded" | "following" | "current"));
+    let exclude = matches!(n.exclude.as_deref(), Some("no" | "ties"));
+    n.over && !n.filter && start && end && exclude
 }
 
 /// When `total` is NULL: never over integers, but over reals a `1e999` and a `-1e999` add up to
@@ -5087,31 +4803,6 @@ mod tests {
     }
 
     #[test]
-    fn a_check_false_for_null_or_a_generated_column_null_for_it_refuses_null() {
-        // A CHECK false wherever the column is NULL refuses NULL in it, by whatever test, and a
-        // generated column that refuses NULL, by its NOT NULL or a CHECK, refuses it in each
-        // column it is NULL wherever that column is NULL, through the generated columns it reads.
-        // SQLite compares what `coalesce` gives as it is: 10 is not below 9, so `k` refuses NULL.
-        let ddl = vec![
-            "create table checked (id integer primary key, a int check (coalesce(a, 0) > 0), b int check (b is 1), c int check (c is true), d int check (not (d is null)), e int check (ifnull(e, 0) > 0), f int check (coalesce(f, 1) > 0), g int check (g is not false), h int check (h is null or h > 0), i int, j int, k text check (coalesce(k, 10) < coalesce(k, 9) or k is not null), check (i is not null or j is not null))".to_string(),
-            "create table labels (id integer primary key, p int, gp int generated always as (iif(p is null, null, 1)) not null, q int, gq text generated always as (case when q > 0 then 'p' when q <= 0 then 'n' end) not null, r int, gr int generated always as (r + 1), gr2 int generated always as (gr * 2) stored not null, s int, gs int generated always as (iif(s > 0, s, 0)) not null, t int, gt int generated always as (t + 1) check (gt is not null), u int, gu int generated always as (coalesce(u, 0)) not null)".to_string(),
-            "create table lowered (id integer primary key, v text, gv text generated always as (lower(v)) not null)".to_string(),
-        ];
-        let types = |sql: &str| {
-            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
-            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
-            a.params.iter().map(|p| format!("{}{}", p.name, if p.nullable { "?" } else { "" })).collect::<Vec<_>>().join(" ")
-        };
-        assert_eq!(types("insert into checked (id, a, b, c, d, e, f, g, h, i, j, k) values (:id, :a, :b, :c, :d, :e, :f, :g, :h, :i, :j, :k)"), "id a b c d e f? g? h? i? j? k");
-        assert_eq!(types("insert into labels (id, p, q, r, s, t, u) values (:id, :p, :q, :r, :s, :t, :u)"), "id p q r s? t u?");
-        assert_eq!(types("insert into lowered (id, v) values (:id, :v)"), "id v");
-        // A function the host registers over a built-in may answer anything for NULL.
-        let extras = Extras { total: vec![TotalFunction { name: "lower".into(), arity: 1, returns: Affinity::Text }], host: None };
-        let a = analyze_ddl("insert into lowered (id, v) values (:id, :v)", &ddl, &extras).analysis;
-        assert_eq!(a.params.iter().map(|p| format!("{}{}", p.name, if p.nullable { "?" } else { "" })).collect::<Vec<_>>().join(" "), "id v?");
-    }
-
-    #[test]
     fn a_cast_parameter_is_its_casts_type_and_a_bare_one_its_columns() {
         // A `:name::type` cast compiles to `CAST(? AS type)`, and `::json` to `json(?)`: the
         // parameter is the cast's type and takes no NULL, written whole or not. A bare one written whole (an INSERT's values, every row of a
@@ -5141,16 +4832,6 @@ mod tests {
             ("select id from users where (json(:doc) is null or doc = json(:d)) and :x is not null", "doc d x"),
             ("insert into users (name, email) select CAST(:name AS TEXT), CAST(:email AS TEXT)", "name email"),
             ("insert into users (name, email) select :name, :email", "name email?"),
-            // Copied on by an upsert's `excluded` into a column that refuses NULL, as is or NULL
-            // wherever it is: no NULL, unless the DO UPDATE's WHERE keeps it out or the copy gives
-            // a value for it.
-            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = excluded.email", "id email"),
-            ("insert into users (id, name, email) values (:id, 'a', :email), (:id2, 'b', :email2) on conflict (id) do update set name = lower(excluded.email)", "id email id2 email2"),
-            ("insert into users (id, name, email) select :id, 'a', :email on conflict (id) do update set nick = excluded.email", "id email"),
-            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = excluded.email where excluded.email is not null", "id email?"),
-            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = coalesce(excluded.email, users.name), n = excluded.email", "id email?"),
-            ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = users.email", "id email?"),
-            ("insert into users (id, name, email) select :id, 'a', :email as v where v is not null on conflict (id) do update set name = excluded.email", "id email?"),
         ] {
             assert_eq!(types(sql), want, "{sql}");
         }
@@ -5163,10 +4844,6 @@ mod tests {
         assert_eq!(a.params.iter().map(|p| p.nullable).collect::<Vec<_>>(), [true; 5]);
         let said = |p: &str, column: &str| format!("The parameter {p} is cast to nullable(…), but it is written to users.{column}, which refuses null: cast it to its type alone.");
         assert_eq!(a.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.clone())).collect::<Vec<_>>(), [(":name", said(":name", "name")), (":nick", said(":nick", "nick")), (":meta", said(":meta", "meta"))]);
-        // Copied on by an upsert's `excluded` into a column that refuses NULL, once.
-        let sql = "insert into users (id, name, email) values (:id, 'a', CAST(:email AS TEXT)) on conflict (id) do update set name = excluded.email";
-        let a = marked(sql, &ddl, &["email"]);
-        assert_eq!(a.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.clone())).collect::<Vec<_>>(), [(":email", said(":email", "name"))]);
         // Written whole by the one SELECT that feeds the INSERT, as a VALUES item is.
         let sql = "insert into users (name, email) select CAST(:name AS TEXT), CAST(:email AS TEXT)";
         let a = marked(sql, &ddl, &["name", "email"]);
@@ -5233,6 +4910,83 @@ mod tests {
     }
 
     #[test]
+    fn a_json_object_of_an_odd_count_is_an_error_where_sqlite_runs_it() {
+        let schema: Vec<String> = [
+            "create table t (id integer primary key, name text)",
+            "create view inner_v as select json_object('a') as j, id from t",
+            "create view outer_v as select j, id from inner_v",
+            "create view ordered as select id from t order by json_object('a')",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let odd = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
+        // A CREATE TABLE ... AS runs its SELECT as it makes the table, and an EXPLAIN runs nothing.
+        assert_eq!(odd("create table copied as select json_object('a') as j"), 1);
+        assert_eq!(odd("explain create table copied as select json_object('a') as j"), 0);
+        assert_eq!(odd("explain select json_object('a') as j"), 0);
+        // A view's call runs where the statement reads its column; a view a view reads, and a
+        // view's ORDER BY, SQLite may leave out.
+        assert_eq!(odd("select j from inner_v"), 1);
+        assert_eq!(odd("select id from inner_v"), 0);
+        assert_eq!(odd("select count(*) as n from outer_v"), 0);
+        assert_eq!(odd("select id from ordered"), 0);
+    }
+
+    #[test]
+    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
+        let schema = vec!["create table t (id integer primary key)".to_string()];
+        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
+            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
+            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_triggers_header_is_read_whatever_stops_the_replay_making_it() {
+        let read = |schema: &[&str], sql: &str| {
+            let schema: Vec<String> = schema.iter().map(|s| s.to_string()).collect();
+            let a = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            a.cardinality
+        };
+        let table = "create table t (id integer primary key, name text)";
+        let fts = ["CREATE VIRTUAL TABLE docs using fts5(body)", "CREATE TABLE 'docs_content'(id INTEGER PRIMARY KEY, c0)", table];
+        // On a shadow table, which SQLite makes with defensive mode off: RAISE(IGNORE) returns no row.
+        let shadow = "create trigger skip before insert on docs_content when new.c0 = 'x' begin select raise(ignore); end";
+        assert_eq!(read(&[fts[0], fts[1], shadow], "insert into docs_content (id, c0) values (:id, :c) returning id"), "at_most_one");
+        // One that writes a shadow table, and one whose body this SQLite does not parse.
+        for body in ["insert into docs_content (id) values (1)", "frobnicate new.name"] {
+            let trigger = format!("create trigger skip before insert on t begin {body}; end");
+            assert_eq!(read(&[fts[0], fts[1], fts[2], &trigger], "insert into t (name) values (:n) returning id"), "at_most_one", "{body}");
+        }
+        // A trigger the replay could not make is no failed step: another error stands alone.
+        let failing: Vec<String> = [fts[0], fts[1], shadow].iter().map(|s| s.to_string()).collect();
+        assert_eq!(analyze_ddl("select nope from docs_content", &failing, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["no such column: nope"]);
+        // An INSTEAD OF trigger lets a write to its view through all the same.
+        let view = "create view v as select id, name from t";
+        assert_eq!(read(&[table, view, "create trigger ins instead of insert on v begin frobnicate new.name; end"], "insert into v (name) values (:n)"), "none");
+    }
+
+    #[test]
+    fn a_trigger_is_read_after_a_step_that_failed_once_it_changed_the_schema() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema,
+        // which SQLite then unloads: the triggers are still read, and a BEFORE trigger may skip the
+        // row an INSERT returns; and their bodies, which call the application's functions, are dropped.
+        let schema: Vec<String> = [
+            "create table books (id integer primary key, title text)",
+            "create trigger skip before insert on books begin select raise(ignore) where app_function(new.title); end",
+            "create virtual table notes using app_module(body)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let insert = analyze_ddl("insert into books (title) values (:t) returning id", &schema, &Extras::default()).analysis;
+        assert!(insert.diagnostics.is_empty(), "{:?}", insert.diagnostics);
+        assert_eq!(insert.cardinality, "at_most_one");
+    }
+
+    #[test]
     fn a_write_to_a_view_goes_through_its_instead_of_trigger() {
         let schema = vec![
             "create table w (id integer primary key, k text not null, v integer)".to_string(),
@@ -5250,9 +5004,11 @@ mod tests {
         // its type check. A view with no trigger for the write stays read-only.
         assert_eq!(analysis("update wv set k = :k").diagnostics.first().map(|d| d.message.as_str()), Some("cannot modify wv because it is a view"));
         assert_eq!(analysis("delete from wv").diagnostics.first().map(|d| d.message.as_str()), Some("cannot modify wv because it is a view"));
-        assert_eq!(instead_of_stub("create trigger t before insert on w begin select 1; end"), None);
-        assert_eq!(instead_of_stub(&schema[3]).as_deref(), Some("create trigger \"wv update\" instead of update of v on main.wv\nBEGIN SELECT 1; END"));
-        assert_eq!(instead_of_stub("CREATE TRIGGER x INSTEAD OF DELETE ON v -- on y\n BEGIN SELECT 1; END").as_deref(), Some("CREATE TRIGGER x INSTEAD OF DELETE ON v -- on y\nBEGIN SELECT 1; END"));
+        // SQLite reads the header however it is written: a comment that names another table, a
+        // keyword for a name, a schema.
+        let mut written = schema.clone();
+        written.push("CREATE TRIGGER main.\"before\" /* on w */ INSTEAD OF DELETE ON wv -- on w\n BEGIN DELETE FROM w WHERE id = old.id; END".to_string());
+        assert!(analyze_ddl("delete from wv where id = :id", &written, &Extras::default()).analysis.diagnostics.is_empty());
     }
 
     #[test]
@@ -5300,54 +5056,6 @@ mod tests {
         assert_eq!(kinds("select n from s union all select id from loose"), "integer");
         assert_eq!(kinds("select n from s union all select n from loose"), "union");
         assert_eq!(kinds("select n from s union all values (1)"), "union");
-    }
-
-    #[test]
-    fn an_integer_column_outside_a_strict_table_may_hold_a_real_through_what_passes_it_on() {
-        let ddl = [
-            "create table s (id integer primary key, n int not null, g integer generated always as (n * 2) virtual) strict",
-            "create table loose (id integer primary key, n integer not null, big bigint not null)",
-        ]
-        .map(String::from);
-        let typed = |sql: &str| {
-            let analysis = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
-            analysis.columns.iter().map(|c| { let t = serde_json::to_value(&c.ty).unwrap(); format!("{} {}", t["kind"].as_str().unwrap(), t["label"].as_str().unwrap_or("-")) }).collect::<Vec<_>>().join(", ")
-        };
-        // SQLite keeps a REAL it cannot convert, such as 0.5, in such a column, and `coalesce(n, 0)`,
-        // `max(n)`, `n + 1` and `sum(n)` hand it back or compute a REAL from it.
-        let each = "union INTEGER";
-        assert_eq!(typed("select coalesce(n, 0), ifnull(n, 0), nullif(n, 7), iif(id > 0, n, 0), case when id > 0 then n else 0 end, max(n, 0), n + 1, -n, abs(n), n % 2 from loose"), [each; 10].join(", "));
-        assert_eq!(typed("select sum(n), max(n), min(n) from loose"), [each; 3].join(", "));
-        assert_eq!(typed("select lag(n) over (order by id), sum(n) over () from loose"), [each; 2].join(", "));
-        // A 64-bit column's value passed on holds what the column does, which the run time reads as
-        // a BigInt and refuses a REAL as; what SQLite computes from it may be one.
-        assert_eq!(typed("select coalesce(big, 0), iif(id > 0, n, big), big + 1 from loose"), "union BIGINT, union BIGINT, union INTEGER");
-        let inside = serde_json::to_string(&analyze_ddl("select json_object('b', big) as o from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(inside.contains(r#""label":"INTEGER""#), "{inside}");
-        let a = analyze_ddl("select id from loose where big = :b", &ddl, &Extras::default()).analysis;
-        assert_eq!(serde_json::to_value(&a.params[0].ty).unwrap()["label"], "BIGINT");
-        // What holds no REAL: a STRICT column's computed value, a rowid's, a count, a cast.
-        assert_eq!(typed("select n + 1, coalesce(n, 0) from s"), "integer -, integer -");
-        assert_eq!(typed("select id + 1, count(n), length(n), cast(n as integer), total(n) from loose"), "integer -, integer -, integer -, integer -, float -");
-        // A generated column of a STRICT table is checked only from SQLite 3.51.
-        assert_eq!(typed("select g + 1 from s"), each);
-        // Inside a document SQLite builds, the value is a JSON number of either kind.
-        let built = serde_json::to_string(&analyze_ddl("select json_object('n', n) as o from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(built.contains(r#""label":"INTEGER""#), "{built}");
-        // Arms that build one shape, but for an INTEGER beside such a value, build it with the value.
-        let arms = serde_json::to_string(&analyze_ddl("select case when id = 1 then json_object('n', n) else json_object('n', id) end as j from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(arms.contains(r#""kind":"json""#) && arms.contains(r#""label":"INTEGER""#), "{arms}");
-        // So do arms that build one tuple, or one map, of such a value and an INTEGER.
-        for sql in ["select case when id = 1 then json_array(n) else json_array(id) end as j from loose", "select case when id = 1 then json_object(cast(id as text), n) else json_object(cast(id as text), id) end as j from loose", "select case when id = 1 then json_array(big) else json_array(id) end as j from loose"] {
-            let ty = serde_json::to_value(&analyze_ddl(sql, &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-            assert_eq!(ty["kind"], "json", "{sql}: {ty}");
-        }
-        // A map's values keep an integer exact: an int64, or a REAL's double.
-        let map = serde_json::to_string(&analyze_ddl("select json_group_object(cast(id as text), n) as j from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(map.contains(r#""anyOf":[{"format":"int64","type":"integer"},{"format":"double","type":"number"}]"#) || map.contains(r#""anyOf":[{"type":"integer","format":"int64"},{"type":"number","format":"double"}]"#), "{map}");
-        // A parameter beside one is bound as an INTEGER.
-        let a = analyze_ddl("select id from loose where n = :n and n + :d > 0", &ddl, &Extras::default()).analysis;
-        assert_eq!(a.params.iter().map(|p| serde_json::to_value(&p.ty).unwrap()["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["integer", "integer"]);
     }
 
     /// A schema as libSQL 0.10.0 writes it into `sqlite_schema` for a vector column and its
@@ -5866,10 +5574,6 @@ mod tests {
         // trigger whose name or column list holds a keyword.
         assert_eq!(a("insert into books (title) values (:t) returning id").cardinality, "at_most_one");
         assert_eq!(a("insert into \"My Table\" (v) values (:v) returning id").cardinality, "at_most_one");
-        assert_eq!(trigger_header(&schema[5]), Some(("before".into(), "insert".into(), "books".into())));
-        assert_eq!(trigger_header(&schema[7]), Some(("after".into(), "update".into(), "my table".into())));
-        assert_eq!(trigger_header("CREATE TRIGGER main.\"before\" /* on x */ INSTEAD OF DELETE ON v -- on y\n BEGIN SELECT 1; END"), Some(("instead".into(), "delete".into(), "v".into())));
-        assert_eq!(trigger_header("create table trigger_log (\"on\" text)"), None);
     }
 
     #[test]
@@ -6614,8 +6318,9 @@ mod tests {
         // is one of any keys.
         assert_eq!(json_typed("select json_array(id, name, email, json_array(), json_object()) as a from users"), "a: [number, string, string | null, [], Record<never, never>]");
         assert_eq!(json_typed("select json_object(name, id) as o, json_object('id', id, name, score) as m from users"), "o: { [key: string]: number }; m: { [key: string]: number | number | null }");
-        // A key written twice is in the text twice, and JSON.parse keeps the last.
-        assert_eq!(json_typed("select json_object('k', id, 'k', name) as o from users"), "o: { k: string }");
+        // A key written twice is in the text twice, which the naming rules refuse.
+        let twice = analyze_ddl("select json_object('k', id, 'k', name) as o from users", &json_ddl(), &Extras::default()).analysis;
+        assert_eq!(twice.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), vec![14], "{:?}", twice.diagnostics);
         // The aggregates are `[]` and `{}` over no rows, never NULL, with a FILTER or as a window.
         assert_eq!(json_typed("select json_group_array(email) as e, json_group_object(name, id) as g from users where id < 0"), "e: (string | null)[]; g: { [key: string]: number }");
         // Beside an aggregate, a window call runs over the aggregate's one row, where a bare

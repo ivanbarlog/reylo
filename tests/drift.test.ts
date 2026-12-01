@@ -50,34 +50,51 @@ test("postgres: after a migration adds a column under select *, a created type t
       await fresh.end();
       await freshJs.end();
     }
-    // postgres.js renaming every column: the module's names are matched under its renaming.
-    const upper = postgres(own.url, { max: 1, transform: { column: { from: (name: string) => name.toUpperCase() } } });
+    // postgres.js renaming every column. From 4.2 its query leaves the renaming out, in a transaction
+    // too; before, the module's names are matched under it, and the rows have the renamed names.
+    const upper = (make: any) => make(own.url, { max: 1, transform: { column: { from: (name: string) => name.toUpperCase() } } });
+    const upper42 = upper(postgres);
     try {
-      assert.deepEqual(await items.run(upper), [{ ID: 1, TAGS: ["happy", "sad"], NOTE: "x", EXTRA: null }]);
+      const declared = [{ id: 1, tags: ["happy", "sad"], note: "x", extra: null }];
+      assert.deepEqual(await items.run(upper42), declared);
+      assert.deepEqual(await upper42.begin((tx: unknown) => items.run(tx)), declared);
     } finally {
-      await upper.end();
+      await upper42.end();
+    }
+    const upper3 = upper(driver("postgres-3"));
+    try {
+      assert.deepEqual(await items.run(upper3), [{ ID: 1, TAGS: ["happy", "sad"], NOTE: "x", EXTRA: null }]);
+    } finally {
+      await upper3.end();
     }
     // A column a migration adds under a name the renaming gives a declared one: neither takes the declared kind.
     await admin.unsafe(`create table lists (id int primary key, mood_list mood[]); insert into lists values (1, '{sad}')`);
     const lists = await built("lists", "select * from lists");
     await admin.unsafe(`alter table lists add column "moodList" mood; update lists set "moodList" = 'sad'`);
-    const camel = postgres(own.url, { max: 1, transform: postgres.camel });
+    const postgres3 = driver("postgres-3");
+    const camel = postgres3(own.url, { max: 1, transform: postgres3.camel });
+    const camelNow = postgres(own.url, { max: 1, transform: postgres.camel });
     try {
       assert.deepEqual(await lists.run(camel), [{ id: 1, moodList: "sad" }]);
+      assert.deepEqual(await lists.run(camelNow), [{ id: 1, mood_list: ["sad"], moodList: "sad" }]);
     } finally {
       await camel.end();
+      await camelNow.end();
     }
     // The declared column retyped, and a column added under the name the renaming gives it: the one
     // field of that name is not the declaration's, and what it is read as teaches the client nothing.
     await admin.unsafe(`create table retyped (id int primary key, mood_list mood[]); insert into retyped values (1, '{sad}')`);
     const retyped = await built("retyped", "select * from retyped");
     await admin.unsafe(`alter table retyped drop column mood_list; alter table retyped add column mood_list int; alter table retyped add column "moodList" mood; update retyped set mood_list = 1, "moodList" = 'sad'`);
-    const camelRetyped = postgres(own.url, { max: 1, transform: postgres.camel });
+    const camelRetyped = postgres3(own.url, { max: 1, transform: postgres3.camel });
+    const camelRetypedNow = postgres(own.url, { max: 1, transform: postgres.camel });
     try {
       assert.deepEqual(await retyped.run(camelRetyped), [{ id: 1, moodList: "sad" }]);
-      assert.deepEqual(await mood.run(camelRetyped), { m: "sad" });
+      assert.deepEqual(await retyped.run(camelRetypedNow), [{ id: 1, mood_list: 1, moodList: "sad" }]);
+      for (const db of [camelRetyped, camelRetypedNow]) assert.deepEqual(await mood.run(db), { m: "sad" });
     } finally {
       await camelRetyped.end();
+      await camelRetypedNow.end();
     }
     // The statement's alias still wins in the row, beside a column a migration adds under its name:
     // nothing says which field the declaration is, so the alias is read as its text, not by a guess.

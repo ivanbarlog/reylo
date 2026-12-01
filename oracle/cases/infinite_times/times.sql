@@ -1,0 +1,1 @@
+select at::time as of_timestamp, cast(tz as time) as of_timestamptz, tz::timetz as zoned, label::time as of_text, '12:00'::time as literal, now()::time as clock, (now() at time zone 'UTC')::time as utc_clock, date_trunc('hour', now())::time as hour, (tz at time zone 'UTC')::time as utc_column, ats::time[] as each from moments

@@ -35,7 +35,7 @@ loose_grouped_left.sql: many () -> { o: json { t: varchar(≤20)?, x: varchar?, 
 loose_grouped_sub.sql: one () -> { o: json { t: varchar(≤20), x: varchar?, s: bigint?, n: bigint, a: int[] }? }
 loose_grouped_top.sql: many () -> { o: json { t: varchar(≤20), x: varchar?, s: int?, n: bigint, a: int[] } }
 loose_having_sub_grouped.sql: one () -> { o: json { t: varchar(≤20), a: int[], m: int? }? }
-loose_rollup_no_agg.sql: many () -> { o: json { u: int?, t: varchar(≤20)? } }
+loose_rollup_no_agg.sql: many () -> { o: json { u: int?, t: varchar(≤20)? }? }
 loose_rollup_top.sql: many () -> { o: json { t: varchar(≤20)?, x: varchar?, c: bigint? } }
 loose_sub_no_from_agg.sql: many () -> { id: int, o: json { x: varchar?, m: int?, a: int?[]? }? }
 loose_sub_outer_bare.sql: many () -> { o: json { nm: varchar(≤20), x: varchar?, c: bigint }? }
@@ -43,7 +43,7 @@ loose_top_grouped_outer.sql: many () -> { o: json { k: varchar(≤20), c: bigint
 loose_truth_beside_agg_no_group.sql: many () -> { o: json { t: boolean | bigint?, b: boolean | bigint?, n: bigint } }
 mid_having_agg.sql: one () -> { o: json { k: int, c: bigint }? }
 mid_having_agg_expr.sql: one () -> { o: json { k: varchar?, c: bigint }? }
-multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: varchar(≤20)?, k: int?, a: ({ p: int?, u: int? })[]?, i: { q: int?, k2: int?, pt: varchar(≤20)? }? }? }
+multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: varchar(≤20)?, k: int?, a: ({ p: int?, u: int? }?)[]?, i: { q: int?, k2: int?, pt: varchar(≤20)? }? }? }
 nested_agg_mid_sub.sql: one () -> { o: json { m: unknown?, t: varchar(≤20)?, x: varchar? }? }
 nested_agg_top.sql: many () -> { o: json? }
 nested_two_rowless.sql: one () -> { o: json { n: bigint, s: { c: bigint, t: { k: varchar(≤20) }? }? } }
@@ -51,15 +51,15 @@ over_corr_mid.sql: one () -> { o: json { n: bigint, s: { c: bigint, w: bigint }?
 over_corr_plain_col_mid.sql: one () -> { o: json { n: bigint, w: unknown? } }
 over_corr_top.sql: one () -> { o: json? }
 over_corr_top_item.sql: one () -> { n: bigint, o: json? }
-r_loose_arrayagg_outer.sql: many () -> { id: int | bigint?, o: json { a: ({ k: varchar(≤20)?, p: int? })[] }? }
+r_loose_arrayagg_outer.sql: many () -> { id: int | bigint?, o: json { a: ({ k: varchar(≤20)?, p: int? }?)[] }? }
 r_loose_bare_rollup_sub.sql: one () -> { o: json { t: varchar(≤20)?, u: int?, c: bigint? }? }
-rollup_arrayagg_outer_grouped_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int?, p: int? })[] }? }
+rollup_arrayagg_outer_grouped_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int?, p: int? }?)[] }? }
 rollup_count.sql: many () -> { id: int | bigint?, o: json { k: int?, n: varchar(≤20)?, c: bigint? }? }
 rollup_expr.sql: many () -> { id: int | bigint?, o: json { k: bigint?, c: bigint? }? }
 rollup_objectagg_gc.sql: many () -> { o: json { o: json?, g: text?, t: int? } }
 rollup_sub_loose.sql: one () -> { o: json { u: int?, t: varchar(≤20)? }? }
 rollup_truth.sql: many () -> { id: int | bigint?, o: json { t: boolean | bigint?, c: bigint? }? }
-rollup_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint? } }
+rollup_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint? }? }
 rowless_arrayagg_outer_mid.sql: one () -> { o: json { n: bigint, s: { a: ({ k: varchar(≤20), p: int })[]? }? } }
 rowless_arrayagg_outer_top.sql: one () -> { o: json? }
 rowless_max_outer.sql: one () -> { o: json { n: bigint, s: { m: varchar?, c: bigint }? } }

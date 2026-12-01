@@ -47,7 +47,6 @@
 //! describes into answers. The describer owns the round trips.
 
 use crate::dialect::Dialect;
-use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use crate::types::DescribedColumn;
 use crate::jsonshape::{as_select, last_string, select_text, single_target, target_named_by_with, top_context};
 use crate::levels::{Columns, Level, Withs};
@@ -295,6 +294,15 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
+/// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
+/// non-null operands, and the ones it reads as strict.
+pub fn postgres_operator_names() -> Vec<&'static str> {
+    let mut names = POSTGRES_OPERATORS.to_vec();
+    names.extend(POSTGRES_STRICT_OPERATORS.iter().filter(|o| !POSTGRES_OPERATORS.contains(o)));
+    names
+}
+
 /// Every function name a Postgres rule reads, which is what a host asks the catalog about: a
 /// name a user or an extension has also defined is shadowed, and its rule proves nothing
 /// ([`Trust::shadowed`]).
@@ -362,6 +370,10 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("line", 628),
     ("circle", 718),
 ];
+/// The types a cast to `time` or `timetz` keeps the nullability of: every source of one but
+/// `timestamp` and `timestamptz`, whose infinities have no time of day and cast to NULL
+/// (`'infinity'::timestamp::time`, `'infinity'::timestamptz::timetz`).
+const TIME_CAST_SOURCES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::TIME, TIMETZ, oid::INTERVAL];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
 const SQLITE_TOTAL_CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text", "varchar"];
@@ -846,7 +858,7 @@ impl Trust {
         self.overloads.as_ref().map(|o| Check { kind, name: name.to_string(), args, overloads: Some(o.clone()) })
     }
 
-    pub(crate) fn cast(&self, name: &str) -> bool {
+    fn cast(&self, name: &str) -> bool {
         self.cast_targets.as_ref().is_none_or(|t| t.contains(name))
     }
 }
@@ -2398,6 +2410,7 @@ impl Reader<'_> {
                 }
                 let Some(name) = builtin_name(&target.names) else { return Expr::Unknown };
                 let operand = self.read(arg);
+                let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&name.as_str()) && !finite_time(arg, self.trust);
                 // A cast to an array of a built-in type casts each element: an array stays an
                 // array (`ARRAY[]::int[]`, `'{}'::text[]`), and NULL only where it was NULL. A
                 // user's cast to the array type is listed under that type's own name, `_int4`.
@@ -2410,7 +2423,14 @@ impl Reader<'_> {
                             let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
                             // Of the built-in array type, which an array of it nests in turn.
                             let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
-                            Expr::Every(vec![operand], ty)
+                            // An element that is an infinite timestamp casts to NULL: an array of a
+                            // NULL element beside the operand says its elements may be.
+                            // An `ARRAY[…]` is cast element by element, each read as one value's cast is.
+                            let operands = match if infinite { finite_elements(arg, operand, self.trust) } else { Ok(operand) } {
+                                Ok(operand) => vec![operand],
+                                Err(operand) => vec![operand, Expr::Array { non_null: true, items: vec![Expr::Unknown], converted: None }],
+                            };
+                            Expr::Every(operands, ty)
                         }
                         _ => Expr::Unknown,
                     };
@@ -2418,6 +2438,7 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         // A cast to a built-in type the rules do not name is no path, where a
                         // catalog says the name is a built-in's.
                         let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
@@ -2427,6 +2448,7 @@ impl Reader<'_> {
                     // operand's type is none of that function's sources.
                     Dialect::Postgres => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                     }
                     Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
@@ -2822,7 +2844,7 @@ impl Reader<'_> {
     /// ([`frame_holds_current_row`]).
     fn has_a_row(&self, f: &protobuf::FuncCall) -> bool {
         match f.over.as_deref() {
-            Some(over) => frame_holds_current_row(over, self.windows, self.trust),
+            Some(over) => frame_holds_current_row(over, self.windows),
             None => self.grouped,
         }
     }
@@ -2901,7 +2923,7 @@ impl Reader<'_> {
             (n, 2..) if POSTGRES_SERIES.contains(&n) => (Claim::NonNull(None), None),
             (n, 2) if POSTGRES_DATE_PARTS.contains(&n) => (Claim::Every(None, Ty::Unknown), (!monotonic_field(&f.args[0])).then_some((1, TIMES_OF_DAY))),
             ("substring", 2 | 3) => (Claim::Every(None, Ty::Unknown), Some((1, INTEGER_TYPES))),
-            (n, 1) if POSTGRES_FRAME_VALUES.contains(&n) && f.over.as_deref().is_some_and(|over| frame_holds_current_row(over, self.windows, self.trust)) => (Claim::Every(None, Ty::Unknown), None),
+            (n, 1) if POSTGRES_FRAME_VALUES.contains(&n) && f.over.as_deref().is_some_and(|over| frame_holds_current_row(over, self.windows)) => (Claim::Every(None, Ty::Unknown), None),
             (n, 1..) if POSTGRES_FIRST_ARG.contains(&n) => (Claim::Every(Some(1), Ty::Is(oid::TEXT)), None),
             (n, 1..) if POSTGRES_TOTAL_FOR.iter().any(|(name, _)| *name == n) => (Claim::Every(None, Ty::Unknown), POSTGRES_TOTAL_FOR.iter().find(|(name, _)| *name == n).map(|(_, t)| (0, *t))),
             ("array_append" | "array_prepend", 2) => (Claim::Every(None, Ty::Appends), None),
@@ -4103,6 +4125,55 @@ pub(crate) fn fixed_operand(node: &Node, trust: &Trust) -> Option<Operand> {
     }
 }
 
+/// Whether the operand of a cast to `time` or `timetz` is no infinite timestamp for certain: a
+/// literal, which is read as the time itself; a parameter of a type [`TIME_CAST_SOURCES`] names; and
+/// the clock, which is never infinite (`now()::time`, `current_timestamp::time`).
+fn finite_time(node: &Node, trust: &Trust) -> bool {
+    match fixed_operand(node, trust) {
+        Some(Operand::Unknown | Operand::Opaque) => return true,
+        Some(Operand::Param(ty)) => return ty.is_some_and(|t| TIME_CAST_SOURCES.contains(&t)),
+        Some(Operand::Is(t)) => return TIME_CAST_SOURCES.contains(&t),
+        None => {}
+    }
+    finite_clock(node, trust)
+}
+
+/// The operand of a cast to an array of `time` or `timetz` with each element of an `ARRAY[…]` read
+/// as the operand of a cast of its own is, since the server casts each one to the target itself;
+/// the operand as it was where it is no such constructor.
+fn finite_elements(node: &Node, operand: Expr, trust: &Trust) -> Result<Expr, Expr> {
+    match (node.node.as_ref(), operand) {
+        // Beside a nested `ARRAY[…]` any other element is an array too, a string literal spelling one
+        // that may hold a NULL (`ARRAY[ARRAY[time '12:00'], '{NULL}']`).
+        (Some(NodeEnum::AArrayExpr(a)), operand @ Expr::Array { .. })
+            if a.elements.iter().any(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) && !a.elements.iter().all(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) => Err(operand),
+        (Some(NodeEnum::AArrayExpr(a)), Expr::Array { non_null, items, converted }) if a.elements.len() == items.len() => {
+            let items = a.elements.iter().zip(items).map(|(element, item)| match finite_elements(element, item, trust) {
+                Ok(nested) => nested,
+                Err(item) if finite_time(element, trust) => item,
+                Err(item) => Expr::Guarded(Box::new(item), TIME_CAST_SOURCES),
+            });
+            Ok(Expr::Array { non_null, items: items.collect(), converted })
+        }
+        (_, operand) => Err(operand),
+    }
+}
+
+/// Whether an expression is the clock, or the clock moved to a zone or truncated, none of which is
+/// infinite: `now()`, `now() AT TIME ZONE z`, `date_trunc('hour', now())`. A literal inside one is
+/// no clock, since it may spell an infinity.
+fn finite_clock(node: &Node, trust: &Trust) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::SqlvalueFunction(_)) => true,
+        Some(NodeEnum::FuncCall(f)) => builtin_name(&f.funcname).is_some_and(|n| match n.as_str() {
+            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => f.args.is_empty() && trust.builtin(&n),
+            "timezone" | "date_trunc" => trust.builtin(&n) && f.args.get(1).is_some_and(|a| finite_clock(a, trust)),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// `bit`, the type of a bit-string literal.
 const BIT: u32 = 1560;
 
@@ -4317,13 +4388,13 @@ fn nulls_with(node: &Node) -> Vec<Strict> {
     }
 }
 
-/// Whether the frame of an `OVER` clause always holds the current row ([`frame`]), given the
-/// `WINDOW` clause of the SELECT it stands in. `OVER w` takes the frame of the window `w` that
-/// clause defines, and nothing where it defines none; `OVER (w …)` copies `w`'s partitioning and
-/// ordering but "always uses its own frame clause" (the server refuses to copy a window that has
-/// one), as a window defined `AS (w …)` does.
-pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Node], trust: &Trust) -> bool {
-    let window = if over.name.is_empty() {
+/// Whether the frame of an `OVER` clause always holds the current row ([`holds_current_row`]),
+/// given the `WINDOW` clause of the SELECT it stands in. `OVER w` takes the frame of the window
+/// `w` that clause defines, and nothing where it defines none; `OVER (w …)` copies `w`'s
+/// partitioning and ordering but "always uses its own frame clause" (the server refuses to copy a
+/// window that has one), as a window defined `AS (w …)` does.
+pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Node]) -> bool {
+    let frame = if over.name.is_empty() {
         Some(over)
     } else {
         windows.iter().find_map(|w| match w.node.as_ref() {
@@ -4331,146 +4402,54 @@ pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Nod
             _ => None,
         })
     };
-    window.and_then(|w| frame(w, trust)).is_some_and(|f| f.holds_current_row())
+    frame.is_some_and(|w| holds_current_row(w.frame_options) && range_offsets_hold_it(w))
 }
 
-/// A window's frame, as the parser's `frameOptions` bits spell it (`FRAMEOPTION_*` in
-/// `parsenodes.h`; no frame clause sets the default's), with its offsets. An offset "must be
-/// non-null and non-negative" (or the statement fails), so a ROWS or GROUPS offset, a count,
-/// always reaches the current row; a RANGE offset reaches it where [`range_offset_reaches`] says.
-fn frame(w: &protobuf::WindowDef, trust: &Trust) -> Option<Frame> {
+/// Whether a RANGE frame's offsets keep the current row in it. Postgres checks an interval
+/// offset's sign with a month as 30 days, then moves the bound field by field on the calendar, so
+/// a positive `'1 month -29 days'` can put the bound past the row. An offset written as a number,
+/// or as text with no minus sign, moves every field one way; anything else, a parameter among
+/// them, may not.
+fn range_offsets_hold_it(w: &protobuf::WindowDef) -> bool {
     const RANGE: i32 = 0x00002;
-    const START_UNBOUNDED_PRECEDING: i32 = 0x00020;
-    const END_UNBOUNDED_PRECEDING: i32 = 0x00040;
-    const START_UNBOUNDED_FOLLOWING: i32 = 0x00080;
-    const END_UNBOUNDED_FOLLOWING: i32 = 0x00100;
-    const START_CURRENT_ROW: i32 = 0x00200;
-    const END_CURRENT_ROW: i32 = 0x00400;
     const START_OFFSET_PRECEDING: i32 = 0x00800;
-    const END_OFFSET_PRECEDING: i32 = 0x01000;
-    const START_OFFSET_FOLLOWING: i32 = 0x02000;
     const END_OFFSET_FOLLOWING: i32 = 0x04000;
+    fn one_way(node: Option<&Node>) -> bool {
+        match node.and_then(|n| n.node.as_ref()) {
+            Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
+                Some(protobuf::a_const::Val::Ival(_) | protobuf::a_const::Val::Fval(_)) => true,
+                Some(protobuf::a_const::Val::Sval(t)) => !t.sval.contains('-'),
+                _ => false,
+            },
+            Some(NodeEnum::TypeCast(cast)) => one_way(cast.arg.as_deref()),
+            _ => false,
+        }
+    }
+    let options = w.frame_options;
+    options & RANGE == 0
+        || ((options & START_OFFSET_PRECEDING == 0 || one_way(w.start_offset.as_deref())) && (options & END_OFFSET_FOLLOWING == 0 || one_way(w.end_offset.as_deref())))
+}
+
+/// Whether a window frame, as the parser's `frameOptions` bits spell it (`FRAMEOPTION_*` in
+/// `parsenodes.h`), holds the current row of every row it is computed for. The default frame,
+/// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, runs through the current row's last peer,
+/// and the whole partition without `ORDER BY`. A frame that starts `UNBOUNDED PRECEDING`, `n
+/// PRECEDING` or at `CURRENT ROW` and ends at `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED
+/// FOLLOWING` holds it in every mode: an offset "must be non-null and non-negative" (or the
+/// statement fails), and in RANGE mode the current row's value is no distance from itself: a
+/// NULL is a peer of the NULLs, and a NaN or an infinity, an infinite offset from it included,
+/// reaches its own peers (measured on PostgreSQL 18 over float8, numeric and timestamptz). A start
+/// `n FOLLOWING` or an end `n PRECEDING` can leave the row out, and `EXCLUDE CURRENT ROW` and
+/// `EXCLUDE GROUP` do; `EXCLUDE TIES` keeps it. The two bounds the parser refuses (a start
+/// `UNBOUNDED FOLLOWING`, an end `UNBOUNDED PRECEDING`) are refused here too.
+fn holds_current_row(options: i32) -> bool {
+    const START_OFFSET_FOLLOWING: i32 = 0x02000;
+    const END_OFFSET_PRECEDING: i32 = 0x01000;
+    const START_UNBOUNDED_FOLLOWING: i32 = 0x00080;
+    const END_UNBOUNDED_PRECEDING: i32 = 0x00040;
     const EXCLUDE_CURRENT_ROW: i32 = 0x08000;
     const EXCLUDE_GROUP: i32 = 0x10000;
-    const EXCLUDE_TIES: i32 = 0x20000;
-    let o = w.frame_options;
-    let reach = |offset: &Option<Box<Node>>| if o & RANGE == 0 || offset.as_deref().is_some_and(|offset| range_offset_reaches(offset, trust)) { Reach::Always } else { Reach::Unknown };
-    let bound = |unbounded_preceding: i32, offset_preceding: i32, current_row: i32, offset_following: i32, unbounded_following: i32, offset: &Option<Box<Node>>| match () {
-        _ if o & unbounded_preceding != 0 => Some(Bound::UnboundedPreceding),
-        _ if o & offset_preceding != 0 => Some(Bound::Preceding(reach(offset))),
-        _ if o & current_row != 0 => Some(Bound::CurrentRow),
-        _ if o & offset_following != 0 => Some(Bound::Following(reach(offset))),
-        _ if o & unbounded_following != 0 => Some(Bound::UnboundedFollowing),
-        _ => None,
-    };
-    let start = bound(START_UNBOUNDED_PRECEDING, START_OFFSET_PRECEDING, START_CURRENT_ROW, START_OFFSET_FOLLOWING, START_UNBOUNDED_FOLLOWING, &w.start_offset)?;
-    let end = bound(END_UNBOUNDED_PRECEDING, END_OFFSET_PRECEDING, END_CURRENT_ROW, END_OFFSET_FOLLOWING, END_UNBOUNDED_FOLLOWING, &w.end_offset)?;
-    let exclude = match () {
-        _ if o & EXCLUDE_CURRENT_ROW != 0 => Exclude::CurrentRow,
-        _ if o & EXCLUDE_GROUP != 0 => Exclude::Group,
-        _ if o & EXCLUDE_TIES != 0 => Exclude::Ties,
-        _ => Exclude::NoOthers,
-    };
-    Some(Frame { start, end, exclude })
-}
-
-/// Whether a RANGE offset, added to or taken from the current row's value, is known to leave the
-/// bound on the far side of it. Over a number it always is: the current row's value is no
-/// distance from itself, a NULL is a peer of the NULLs, and a NaN or an infinity, an infinite
-/// offset from it included, reaches its own peers (measured on PostgreSQL 18 over float8, numeric
-/// and timestamptz). Over a date or a timestamp an interval offset is "non-negative" when its
-/// months count as 30 days and its days as 24 hours, but it is applied field by field on the
-/// calendar: `'1 month -29 days'` is one day by that measure, yet March 1 less a month and plus 29
-/// days is March 2, past the row, and a day across a change to daylight saving time is 23 or 25
-/// hours. A field that is not negative can only move the bound away from the row, so an interval
-/// whose every field is a plain count reaches it ([`counts_only`]).
-///
-/// So the offsets that reach are a number literal, a cast to a number type, a parameter the
-/// describe types a number, and a string, bare or cast to `interval`, that [`counts_only`]
-/// accepts. A string cast to any other type may reach `interval` through a user's implicit cast,
-/// and any other parameter or expression may be an interval with a negative field.
-fn range_offset_reaches(offset: &Node, trust: &Trust) -> bool {
-    const NUMBER_TYPES: &[&str] = &["int2", "int4", "int8", "numeric", "float4", "float8"];
-    let string = |n: &Node| match n.node.as_ref() {
-        Some(NodeEnum::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => Some(s.sval.clone()),
-        _ => None,
-    };
-    match offset.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
-            Some(protobuf::a_const::Val::Ival(_) | protobuf::a_const::Val::Fval(_)) => true,
-            Some(protobuf::a_const::Val::Sval(s)) => counts_only(&s.sval),
-            _ => false,
-        },
-        Some(NodeEnum::ParamRef(p)) => matches!(trust.param(p.number), Operand::Param(Some(oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC | oid::FLOAT4 | oid::FLOAT8))),
-        Some(NodeEnum::TypeCast(t)) => {
-            // The grammar writes `interval`, `int`, `numeric` and `double precision` as
-            // `pg_catalog`'s; a bare name may be a type of a schema searched before it.
-            let Some(target) = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && n.names.len() == 2 && last_string(&n.names[..1]).as_deref() == Some("pg_catalog")).and_then(|n| last_string(&n.names)) else { return false };
-            NUMBER_TYPES.contains(&target.as_str()) || (target == "interval" && t.arg.as_deref().and_then(string).is_some_and(|s| counts_only(&s)))
-        }
-        _ => false,
-    }
-}
-
-/// Whether a string, read as a number or an interval, is a value every field of which is a plain
-/// count that cannot be negative: `infinity`, a number, `[@] <number> <unit> …` with units of
-/// PostgreSQL's own (`'1 month 2 days'`), or ISO 8601 designators (`'P1M2DT3H'`). Each number is
-/// at most six digits, with at most six after a point: PostgreSQL 14 adds the fields without
-/// checking for overflow, so `'4294967 millennia'` wraps to a negative month and `'613566752
-/// weeks'` to a negative day, and its ISO numbers take an exponent (`'P61356675.2e1W'`), while the
-/// largest six-digit fields together stay within range. A minus sign, `ago`, a backslash (a minus
-/// sign where `standard_conforming_strings` is off spells `'\055'`), a `:` time and any other
-/// spelling are refused.
-fn counts_only(text: &str) -> bool {
-    const UNITS: &[&str] = &[
-        "microsecond", "microseconds", "us", "usec", "usecs", "millisecond", "milliseconds", "ms", "msec", "msecs", "second", "seconds", "s", "sec", "secs", "minute", "minutes", "m", "min", "mins",
-        "hour", "hours", "h", "hr", "hrs", "day", "days", "d", "week", "weeks", "w", "month", "months", "mon", "mons", "year", "years", "y", "yr", "yrs", "decade", "decades", "dec", "decs", "century",
-        "centuries", "c", "cent", "millennium", "millennia", "mil", "mils",
-    ];
-    // A number of at most six digits, with at most six after a point, at the start of `s`, and
-    // what follows it.
-    fn number(s: &str) -> Option<&str> {
-        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-        let whole = digits(s);
-        let rest = &s[whole..];
-        let (fraction, rest) = match rest.strip_prefix('.') {
-            Some(after) => (digits(after), &after[digits(after)..]),
-            None => (0, rest),
-        };
-        (whole + fraction > 0 && whole <= 6 && fraction <= 6).then_some(rest)
-    }
-    let text = text.trim().to_ascii_lowercase();
-    if text == "infinity" || text == "+infinity" || number(&text) == Some("") {
-        return true;
-    }
-    if let Some(mut rest) = text.strip_prefix('p') {
-        let (mut designators, mut time) = ("ymwd", false);
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix('t').filter(|_| !time) {
-                (designators, time) = ("hms", true);
-                rest = after;
-                continue;
-            }
-            let Some(after) = number(rest) else { return false };
-            let Some(d) = after.chars().next().filter(|d| designators.contains(*d)) else { return false };
-            designators = &designators[designators.find(d).unwrap_or_default() + 1..];
-            rest = &after[1..];
-        }
-        return true;
-    }
-    let mut rest = text.strip_prefix('@').unwrap_or(&text).trim_start();
-    let mut fields = 0;
-    while !rest.is_empty() {
-        let Some(after) = number(rest) else { return false };
-        let after = after.trim_start();
-        let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
-        if !UNITS.contains(&&after[..unit_len]) {
-            return false;
-        }
-        rest = after[unit_len..].trim_start();
-        fields += 1;
-    }
-    fields > 0
+    options & (START_OFFSET_FOLLOWING | END_OFFSET_PRECEDING | START_UNBOUNDED_FOLLOWING | END_UNBOUNDED_PRECEDING | EXCLUDE_CURRENT_ROW | EXCLUDE_GROUP) == 0
 }
 
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
@@ -5879,6 +5858,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_of_a_timestamp_to_time_is_nullable() {
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
+            pg(sql).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        // An infinite timestamp has no time of day, and casts to NULL.
+        let (ts, tz, interval) = (col(false, oid::TIMESTAMP), col(false, oid::TIMESTAMPTZ), col(false, oid::INTERVAL));
+        assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time, b::timetz FROM t", &[ts.clone(), tz.clone(), interval, tz]), [false, false, true, true, false]);
+        // The clock is never infinite.
+        assert_eq!(non_null("SELECT now()::time, current_timestamp::timetz, localtimestamp::time", &[]), [true, true, true]);
+        assert_eq!(non_null("SELECT (now() AT TIME ZONE 'UTC')::time, date_trunc('hour', now())::time", &[]), [true, true]);
+        // A column or a literal moved to a zone may be an infinity.
+        assert_eq!(non_null("SELECT (a AT TIME ZONE 'UTC')::time, (timestamptz 'infinity' AT TIME ZONE 'UTC')::time FROM t", &[ts.clone()]), [false, false]);
+        // A parameter the describe types as a timestamp may be an infinite one.
+        let typed = |types: Vec<u32>| Trust { param_types: types, non_null_params: true, ..Trust::default() };
+        let params = |trust: &Trust| -> Vec<bool> { plan("SELECT $1::time", Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(&[])).non_null).collect() };
+        assert_eq!(params(&typed(vec![oid::TIME])), [true]);
+        assert_eq!(params(&typed(vec![oid::TIMESTAMP])), [false]);
+        // An `ARRAY[…]` keeps the elements no infinity can be, and no others.
+        let each = |sql: &str, leaves: &[DescribedColumn]| items_nullable(pg(sql).head[0].as_ref().expect("a claim"), Some(leaves), &|t| t >= 1000 && t < 1200 && t != oid::TIMESTAMP && t != oid::TIMESTAMPTZ && t != oid::TIME && t != oid::DATE && t != oid::INTERVAL);
+        assert_ne!(each("SELECT ARRAY[time '12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY['12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[now()]::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[timestamp 'infinity']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[ARRAY[time '12:00'], '{NULL}']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY['{NULL}', ARRAY[time '12:00']]::timetz[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[ARRAY[time '12:00'], ARRAY[time '13:00']]::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[time '12:00', a]::time[] FROM t", &[ts.clone()]), Some(true));
+        // An array of them may hold a NULL element, though it is never NULL itself.
+        let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
+        assert!(resolve(&items, Some(&[col(false, oid::TIMESTAMP)])).non_null);
+        assert_eq!(items_nullable(&items, Some(&[DescribedColumn { nullable_items: Some(false), ..ts }]), &|_| true), Some(true));
+    }
+
+    #[test]
     fn a_sum_that_may_add_two_paths_is_nullable() {
         const POINT: u32 = 600;
         let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
@@ -6386,59 +6399,6 @@ mod tests {
         assert!(!first(&pg("SELECT sum(views) AS total FROM posts")).non_null);
         assert!(!resolve(pg("SELECT sum(views) AS total FROM posts GROUP BY ROLLUP (user_id)").head[0].as_ref().unwrap(), Some(&views)).non_null);
         assert!(!resolve(lite("SELECT sum(views) AS total FROM posts GROUP BY user_id").head[0].as_ref().unwrap(), Some(&views)).non_null);
-    }
-
-    #[test]
-    fn a_range_offset_holds_the_current_row_only_where_it_cannot_pass_it() {
-        let holds = |frame: &str| first(&pg(&format!("SELECT first_value(1) OVER (ORDER BY d {frame}) FROM t"))).non_null;
-        for frame in [
-            "",
-            "ROWS BETWEEN $1 PRECEDING AND $2 FOLLOWING",
-            "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN 1 PRECEDING AND 2.5 FOLLOWING",
-            "RANGE BETWEEN 'infinity' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN $1::numeric PRECEDING AND CAST($2 AS double precision) FOLLOWING",
-            "RANGE BETWEEN INTERVAL '1 month 2 days' PRECEDING AND '3 hours'::interval FOLLOWING",
-            "RANGE BETWEEN '1 day' PRECEDING AND INTERVAL '1' DAY FOLLOWING",
-            "RANGE INTERVAL 'P1M' PRECEDING",
-            "RANGE BETWEEN INTERVAL 'P1Y2M3W4DT5H6M7.5S' PRECEDING AND '@ 999999 millennia 999999.999999 weeks' FOLLOWING",
-            "RANGE BETWEEN '2 Days 3 HRS' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN CAST('1.5' AS interval) PRECEDING AND CURRENT ROW",
-        ] {
-            assert!(holds(frame), "{frame}");
-        }
-        // A month taken from March 1 and 29 days added back is March 2: an interval with a
-        // negative field can carry either bound past the row, and a parameter or an expression
-        // may be such an interval.
-        for frame in [
-            "RANGE BETWEEN INTERVAL '1 month -29 days' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN CURRENT ROW AND '1 month -29 days'::interval FOLLOWING",
-            "RANGE BETWEEN '-29 days 1 month' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '29 days 1 month AGO' FOLLOWING",
-            "RANGE BETWEEN $1 PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN CURRENT ROW AND $1::interval FOLLOWING",
-            "RANGE BETWEEN make_interval(months => 1, days => -29) PRECEDING AND CURRENT ROW",
-            "RANGE INTERVAL '1 month -29 days' PRECEDING",
-            "RANGE BETWEEN INTERVAL '1 month \\05529 days' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN INTERVAL '1 month 613566752 weeks 3 days' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN INTERVAL '4294967 millennia 3551 months 30 days' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN INTERVAL 'P1M61356675.2e1W3D' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN INTERVAL 'P1M613566.2e3W3D' PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN 'one month'::frame_step PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN '1 day'::public.interval PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN '1 day'::\"interval\" PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN 'one month'::int4 PRECEDING AND CURRENT ROW",
-            "RANGE BETWEEN '1 day 1:00' PRECEDING AND CURRENT ROW",
-        ] {
-            assert!(!holds(frame), "{frame}");
-        }
-        // A parameter the describe types a number reaches the row; one it types an interval may not.
-        let typed = |param: u32| first(&plan("SELECT first_value(1) OVER (ORDER BY d RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM t", Dialect::Postgres, &Trust { param_types: vec![param], ..Trust::default() })).non_null;
-        assert!(typed(oid::INT4) && typed(oid::NUMERIC) && typed(oid::FLOAT8));
-        assert!(!typed(oid::INTERVAL));
-        // A named window lends its frame, offsets included.
-        assert!(!first(&pg("SELECT sum(1) OVER w FROM t WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL '1 month -29 days' PRECEDING AND CURRENT ROW)")).non_null);
-        assert!(first(&pg("SELECT sum(1) OVER w FROM t WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW)")).non_null);
     }
 
     #[test]

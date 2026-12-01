@@ -1342,6 +1342,12 @@ fn array_has_null(text: &str, delimiter: char) -> bool {
     found
 }
 
+/// The fields as JSON parses an object that names one twice: the last of each name. An analysis
+/// that types such an object carries the naming rules' error, and the values are still checked.
+fn last_of_each_name(fields: &[reylo_engine_core::types::Field]) -> impl Iterator<Item = &reylo_engine_core::types::Field> {
+    fields.iter().enumerate().filter(move |(k, f)| !fields[k + 1..].iter().any(|g| g.name == f.name)).map(|(_, f)| f)
+}
+
 fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
     let at = if path.is_empty() { "the top" } else { path };
     match &ty.kind {
@@ -1366,7 +1372,7 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
         // A row value inside a document is an object of its fields, each key there.
         Kind::Struct(record) if !written_as_text(ty) => {
             let Some(obj) = json.as_object() else { return Some(format!("holds {json} at {at}, typed an object")) };
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else { return Some(format!("has no key {path}.{}", f.name)) };
                 // A null where the field's own schema admits one is the column's value.
                 if v.is_null() && !f.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, v)) {
@@ -1486,8 +1492,6 @@ struct SqliteTable {
     name: String,
     /// The visible columns, by name and declared type.
     columns: Vec<(String, String)>,
-    /// Whether the table is STRICT, which holds each column to its declared type.
-    strict: bool,
     /// The column that is an AUTOINCREMENT key, which never takes the largest integer: the next
     /// INSERT without a key would find the table full.
     autoincrement: Option<usize>,
@@ -1616,18 +1620,18 @@ fn value_text(v: &rusqlite::types::Value) -> String {
 /// table, whose rows are the virtual table's to write, and none of the tables libSQL keeps a vector
 /// index in, which are its own.
 fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, String> {
-    let listed: Vec<(String, String, String, bool)> = sqlite_rows(
+    let listed: Vec<(String, String, String)> = sqlite_rows(
         db,
-        "select l.name, l.type, coalesce(s.sql, ''), l.strict from pragma_table_list l left join sqlite_schema s on s.type = 'table' and s.name = l.name \
+        "select l.name, l.type, coalesce(s.sql, '') from pragma_table_list l left join sqlite_schema s on s.type = 'table' and s.name = l.name \
          where l.schema = 'main' and l.type in ('table', 'virtual') and l.name not like 'sqlite\\_%' escape '\\' order by s.rowid",
     )?
     .iter()
-    .map(|r| (value_text(&r[0]), value_text(&r[1]), value_text(&r[2]), r[3] == rusqlite::types::Value::Integer(1)))
+    .map(|r| (value_text(&r[0]), value_text(&r[1]), value_text(&r[2])))
     .collect();
     // libSQL's list of its vector indexes, each kept in a table named after it; none on SQLite.
     let vector_tables: HashSet<String> = sqlite_rows(db, "select name || '_shadow' from libsql_vector_meta_shadow").unwrap_or_default().iter().map(|r| value_text(&r[0]).to_ascii_lowercase()).chain(["libsql_vector_meta_shadow".to_string()]).collect();
     let mut out = Vec::new();
-    for (name, kind, sql, strict) in listed.into_iter().filter(|(name, _, _, _)| !vector_tables.contains(&name.to_ascii_lowercase())) {
+    for (name, kind, sql) in listed.into_iter().filter(|(name, _, _)| !vector_tables.contains(&name.to_ascii_lowercase())) {
         let columns: Vec<(String, String, bool, i64)> = sqlite_rows(db, &format!("select name, type, hidden, pk from pragma_table_xinfo('{}')", name.replace('\'', "''")))?
             .iter()
             .map(|r| (value_text(&r[0]), value_text(&r[1]), r[2] != rusqlite::types::Value::Integer(0), if let rusqlite::types::Value::Integer(pk) = r[3] { pk } else { 0 }))
@@ -1642,7 +1646,7 @@ fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, Strin
             Some(content) => Rows::Rebuilt(content),
             None => Rows::Inserted,
         };
-        out.push(SqliteTable { name, columns: columns.into_iter().map(|(n, t, _)| (n, t)).collect(), strict, autoincrement, rows });
+        out.push(SqliteTable { name, columns: columns.into_iter().map(|(n, t, _)| (n, t)).collect(), autoincrement, rows });
     }
     Ok(out)
 }
@@ -1711,7 +1715,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     .map(|(i, p)| {
                         let declared = sqlite_declared(&p["type"]);
                         let declared = declared.as_str();
-                        let mut values = sqlite_pool(declared, Scenario::Edges, false, true);
+                        let mut values = sqlite_pool(declared, Scenario::Edges, false);
                         if declared == "text" {
                             values.extend(vector_texts.iter().cloned());
                         }
@@ -1965,7 +1969,7 @@ fn built_value(ty: &Type, json: &Value, path: &str) -> Option<String> {
             if let Some(extra) = obj.keys().find(|k| !record.fields.iter().any(|f| &f.name == *k)) {
                 return Some(format!("has the key {extra:?} at {at}, which its type lacks"));
             }
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else { return Some(format!("lacks the key {:?} at {at}", f.name)) };
                 if v.is_null() {
                     if !f.nullable && !admits_null(&f.ty) {
@@ -2019,9 +2023,9 @@ fn run_sqlite_statement<D: SqliteDb + ?Sized>(db: &D, sql: &str, values: &[rusql
 
 /// The edge values of a declared SQLite type in a state, NULL first, by the affinity SQLite gives
 /// the name. The largest integer is in the edge state alone, and never in an AUTOINCREMENT key.
-/// Outside a STRICT table an INTEGER column, a 64-bit one too, also takes a REAL with a fraction,
-/// which it keeps as that REAL.
-fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool, strict: bool) -> Vec<rusqlite::types::Value> {
+/// A column of a table that is not STRICT is seeded with its declared type's values alone: the
+/// other kinds SQLite lets such a column hold are outside what its type promises.
+fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<rusqlite::types::Value> {
     use rusqlite::types::Value::{Blob, Integer, Null, Real, Text};
     let t = declared.to_ascii_lowercase();
     let text = || vec![Text("a".into()), Text("A".into()), Text(String::new()), Text("a ".into())];
@@ -2054,9 +2058,6 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool, strict: 
     }
     if t.contains("int") {
         out.extend([Integer(1), Integer(2), Integer(0), Integer(-1)]);
-        if !strict && !autoincrement {
-            out.push(Real(0.5));
-        }
         if edges {
             out.push(Integer(if autoincrement { AUTOINCREMENT_TOP } else { i64::MAX }));
         }
@@ -2163,7 +2164,7 @@ fn seed_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], scenario: S
             continue;
         }
         let columns = &table.columns;
-        let pools: Vec<Vec<rusqlite::types::Value>> = columns.iter().enumerate().map(|(i, (_, ty))| sqlite_pool(ty, scenario, table.autoincrement == Some(i), table.strict)).collect();
+        let pools: Vec<Vec<rusqlite::types::Value>> = columns.iter().enumerate().map(|(i, (_, ty))| sqlite_pool(ty, scenario, table.autoincrement == Some(i))).collect();
         let base: Vec<rusqlite::types::Value> = pools.iter().map(|p| p.get(1).cloned().unwrap_or(rusqlite::types::Value::Null)).collect();
         let mut rows = vec![base.clone(), vec![rusqlite::types::Value::Null; columns.len()]];
         for (i, pool) in pools.iter().enumerate() {
@@ -2389,23 +2390,19 @@ mod tests {
             assert!(!plain.iter().any(|v| EXTREMES.iter().any(|x| v.starts_with(x))), "{base}: {plain:?}");
             assert!(plain.len() > 1, "{base}: the plain state keeps a value");
         }
-        assert!(sqlite_pool("INTEGER", Scenario::Edges, false, true).contains(&Integer(i64::MAX)));
-        assert!(!sqlite_pool("INTEGER", Scenario::Plain, false, true).contains(&Integer(i64::MAX)));
-        assert!(sqlite_pool("REAL", Scenario::Edges, false, true).contains(&Real(1e308)));
-        assert!(!sqlite_pool("REAL", Scenario::Plain, false, true).contains(&Real(1e308)));
-        // Outside a STRICT table an INTEGER column takes a REAL with a fraction.
-        assert!(sqlite_pool("INTEGER", Scenario::Plain, false, false).contains(&Real(0.5)));
-        assert!(sqlite_pool("BIGINT", Scenario::Plain, false, false).contains(&Real(0.5)));
-        assert!(!sqlite_pool("INTEGER", Scenario::Plain, false, true).contains(&Real(0.5)));
+        assert!(sqlite_pool("INTEGER", Scenario::Edges, false).contains(&Integer(i64::MAX)));
+        assert!(!sqlite_pool("INTEGER", Scenario::Plain, false).contains(&Integer(i64::MAX)));
+        assert!(sqlite_pool("REAL", Scenario::Edges, false).contains(&Real(1e308)));
+        assert!(!sqlite_pool("REAL", Scenario::Plain, false).contains(&Real(1e308)));
     }
 
     #[test]
     fn an_autoincrement_key_never_takes_the_largest_integer() {
         for scenario in SCENARIOS {
-            let pool = sqlite_pool("INTEGER", scenario, true, false);
+            let pool = sqlite_pool("INTEGER", scenario, true);
             assert!(pool.iter().all(|v| !matches!(v, Integer(n) if *n > AUTOINCREMENT_TOP)), "{scenario:?}: {pool:?}");
         }
-        assert!(sqlite_pool("INTEGER", Scenario::Edges, true, false).contains(&Integer(AUTOINCREMENT_TOP)));
+        assert!(sqlite_pool("INTEGER", Scenario::Edges, true).contains(&Integer(AUTOINCREMENT_TOP)));
     }
 
     #[test]

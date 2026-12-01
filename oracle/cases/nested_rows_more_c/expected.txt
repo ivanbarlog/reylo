@@ -6,7 +6,7 @@ a45_view_derived.sql: one () -> { arr: (record{ pid: int8, big: int8? })[] }
 a46_view_outer_joined.sql: one () -> { arr: (public.post_comments{ pid: int8?, big: int8? }?)[] }
 a47_generated.sql: one () -> { arr: (public.gen{ id: int4, n: int4?, g: int4? })[] }
 a48_dropped_column.sql: one () -> { arr: (public.dropped{ id: int4, kept: text(¬NUL) })[] }
-a49_star_left_join.sql: one () -> { arr: (record{ id: int8, author_id: int8, title: text(¬NUL), id: int8?, post_id: int8?, body: text(¬NUL)?, big: int8?, d: int4? })[] }
+a49_star_left_join.sql: one () -> { arr: (record{ id: int8, author_id: int8, title: text(¬NUL), id: int8?, post_id: int8?, body: text(¬NUL)?, big: int8?, d: int4? })[] } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
 a50_star_using.sql: one () -> { arr: (record{ id: int8, author_id: int8, title: text(¬NUL), post_id: int8?, body: text(¬NUL)?, big: int8?, d: int4? })[] }
 a51_star_natural_full.sql: one () -> { arr: (record{ id: int8?, author_id: int8?, title: text(¬NUL)?, name: text(¬NUL)? }?)[] }
 a52_table_alias_colnames.sql: one () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? })[] }

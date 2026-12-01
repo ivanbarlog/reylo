@@ -12643,6 +12643,34 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A read that would write is told from any other that fails by the server's code, on the servers
+    /// `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and skipped without them.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_that_would_write_is_left_unsaid_for_that() {
+        use crate::db::{open_mysql, open_postgres, Db};
+        let name = format!("reylo_reads_{}", std::process::id());
+        let mut servers = Vec::new();
+        if let Ok(url) = std::env::var("REYLO_TEST_PG") {
+            let mut db = Db::Postgres(open_postgres(&url).await.unwrap());
+            db.exec(&format!("create sequence {name}")).await.unwrap();
+            servers.push((db, format!("select nextval('{name}')"), format!("drop sequence {name}")));
+        }
+        if let Ok(url) = std::env::var("REYLO_TEST_MYSQL") {
+            let mut db = Db::Mysql(open_mysql(&format!("{}/mysql", url.trim_end_matches('/'))).await.unwrap());
+            for sql in [format!("create database {name}"), format!("create table {name}.t (id int)"), format!("create function {name}.f() returns int deterministic modifies sql data begin insert into {name}.t values (1); return 1; end")] {
+                db.exec(&sql).await.unwrap();
+            }
+            servers.push((db, format!("select {name}.f() as f"), format!("drop database {name}")));
+        }
+        for (mut db, writes, clean) in servers {
+            let (write, other) = (super::read_rows(&mut db, writes, false).await, super::read_rows(&mut db, "select no_such_column".into(), false).await);
+            db.exec(&clean).await.unwrap();
+            assert!(matches!(&write, super::RowRead::Unread(why) if why == "reading the rows would write to this database"));
+            assert!(matches!(&other, super::RowRead::Unread(why) if why == "the read failed on this database"));
+        }
+    }
+
     #[test]
     fn an_index_cut_off_is_found_by_its_whole_name() {
         let f = |sql: &str| super::leftover_filter(sql).unwrap();

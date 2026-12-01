@@ -37,6 +37,7 @@ const SHOWN = [
   'aggregates',
   'aggregates:2',
   'window-functions',
+  'subqueries',
   'returning-inserts',
   'returning-inserts:2',
   'returning-inserts:4',
@@ -45,7 +46,6 @@ const SHOWN = [
   'json-schema',
   // The longest queries last, so that clicking through in order meets the short ones first.
   'oneof',
-  'subqueries:2',
   'bulk-inserts',
   'nested-fetching',
   'typed-json:2',
@@ -439,9 +439,9 @@ function ReyloRows() {
   ));
 }
 
-/** The Subqueries section's lateral join, a query an ORM can't write, over the type it returns. */
+/** The Subqueries section's first query, a column computed from related rows, over the type it returns. */
 function SqlFirst() {
-  const variant = EXAMPLES.find((e) => e.id === 'subqueries:2')?.variants.postgres;
+  const variant = EXAMPLES.find((e) => e.id === 'subqueries')?.variants.postgres;
   if (!variant) return null;
   return (
     <div className="ml-pair rh-import rh-sqlfirst" aria-hidden="true">

@@ -801,12 +801,12 @@ type BufferClass = { from(data: string, encoding: string): Uint8Array; isBuffer(
 const NodeBuffer = (globalThis as { Buffer?: BufferClass }).Buffer;
 // TextDecoder is a global in every runtime Reylo supports; it is typed here rather than through
 // the DOM lib or Node's, which a project that type-checks Reylo's sources need not have.
-const Utf8 = (globalThis as unknown as { TextDecoder: new (label?: string) => { decode(bytes: Uint8Array): string } }).TextDecoder;
+const Utf8 = (globalThis as unknown as { TextDecoder: new (label?: string, options?: { ignoreBOM?: boolean }) => { decode(bytes: Uint8Array): string } }).TextDecoder;
 let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 
-/** UTF-8 bytes as text: a Buffer's own toString where the bytes are one. */
+/** UTF-8 bytes as text: a Buffer's own toString where the bytes are one, and either way a leading U+FEFF is the value's, kept. */
 export function utf8(bytes: Uint8Array): string {
-  return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8")).decode(bytes);
+  return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8", { ignoreBOM: true })).decode(bytes);
 }
 const fromHex = (Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array }).fromHex;
 

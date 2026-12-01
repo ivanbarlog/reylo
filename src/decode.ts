@@ -13,9 +13,10 @@
 // - PGlite takes a per-query `parsers` table, which it merges over the instance's: the table names
 //   the statement's own oids, learned from its earlier runs, since PGlite copies the whole table on
 //   every query (a table of every oid cost +70% on a one-row query).
-// - postgres.js takes no decoder per query: `.raw()` hands over each value's bytes, past the app's
-//   `types` and value and column transforms, and Reylo builds the rows with the module's column
-//   names.
+// - postgres.js from 4.2 takes a query's own parsers and leaves the app's `types` and `transform` out
+//   of it, so each value comes as the server's text. Before, `.raw()` hands over each value's bytes,
+//   past `types` and the value and column transforms. Reylo builds the rows with the module's column
+//   names either way, picking each decoder once it has the result's whole list of columns.
 // - Bun.sql decodes in native code and takes nothing per query: Reylo converts the values it got
 //   (src/values.ts, `coerce`), by each column's kind, and by the result's own columns where Bun
 //   1.4.4 and later describe them.
@@ -224,9 +225,9 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
  * The module's column a result's field is: by position where the result has the module's count of
  * columns, else, after a migration under `select *` added or dropped one, by name, the last column of
  * each name, as a row holds it, for a field whose name no other field of the result has.
- * `rename` is a driver's own renaming of a result's names (postgres.js's `transform.column`), which
- * the module's names are matched under; where it isn't reachable (a postgres.js transaction or
- * reserved connection keeps no options), a renamed field matches nothing. A field no declaration
+ * `rename` is a driver's own renaming of a result's names (postgres.js's `transform.column` before
+ * 4.2), which the module's names are matched under; where it isn't reachable (a transaction or
+ * reserved connection of such a version keeps no options), a renamed field matches nothing. A field no declaration
  * matches is read by its type where the catalog says it, else as its text, never by a guess: a
  * name that only looks like a declared one may be a column a migration added beside it.
  */
@@ -410,7 +411,9 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   if (isPgNative(c)) throw refusePgNative();
   // pg's Pool, Neon's and @vercel/postgres's: query() checks a client out of the pool, and the
   // table goes with the query, so a `connect` listener's parsers do not apply either.
-  if ((typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) === true) throw refuseBinary();
+  // pg goes by truthiness (a JavaScript app's `binary: 1`), so this does: refused only once pg asked
+  // for a binary parser, a write would have committed before its error.
+  if (typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) throw refuseBinary();
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
   return pgFamily(c, (types) => c.query({ text, values, types }), columns, load);
 }
@@ -526,10 +529,17 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
 }
 
 // ---------------------------------------------------------------------------------------------
-// postgres.js: `.raw()`, and the rows built by Reylo.
+// postgres.js: from 4.2, each value as the server's text, past the app's `types` and `transform`;
+// before it, `.raw()`. Reylo builds the rows either way.
 
 type BufferLike = Uint8Array;
 const textOf = utf8;
+
+/** Whether a postgres.js query takes parsers of its own and leaves out the app's `transform`, which a method of each (4.2) tells: 4.1 has parsers() alone, and the app's transforms run on what they give. */
+const takesOwnParsers = (q: AnyClient) => typeof q.parsers === "function" && typeof q.transform === "function" && typeof q.values === "function";
+
+/** A postgres.js 4.2 query's rows, each value the server's text: every column's parser is Reylo's, which keeps it, and one function for every query, which postgres.js keeps its compiled row reader for. */
+const textRows = (q: AnyClient): Promise<(string | null)[][] & { columns?: { name: string; type: number }[] | null }> => q.values().parsers(() => keepText).transform(false);
 
 export async function postgresJs(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row?: RowBuilder): Promise<unknown[]> {
   // Prepared, as postgres.js prepares its own queries: its unsafe() prepares nothing by default,
@@ -539,6 +549,12 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   const pending = c.unsafe(text, params, { prepare: true });
   // postgres.js's own query has raw(). One without it comes from a wrapper, whose values the driver already converted.
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
+  // A query with no columns of its own names its rows from the result, which `transform(false)` would
+  // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
+  if (columns !== undefined && takesOwnParsers(pending)) {
+    const load: Load = async (sql) => await textRows(c.unsafe(sql));
+    return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true);
+  }
   const raw = await pending.raw();
   // A row transform (`transform: { row }`) runs on `.raw()` rows too, and leaves them not an array of each value's bytes.
   const transformed = `Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row, Reylo's too, so they would not have the types the query declares. Run Reylo's queries on a postgres() instance without transform.row.`;
@@ -576,19 +592,21 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
 
 /**
  * Rows from a `.raw()` result, an array of each value's bytes per row with the result's columns
- * (postgres.js's, and Bun.sql's from 1.4.4): each value by its column's decoder, the text the server
- * wrote, or for the columns `binary` names their binary form, which Reylo writes as that text first.
+ * (postgres.js's before 4.2, and Bun.sql's from 1.4.4), or with `text` one of each value's text
+ * (postgres.js's from 4.2): each value by its column's decoder, the text the server wrote, or for
+ * the columns `binary` names their binary form, which Reylo writes as that text first.
  */
-async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string): Promise<unknown[]> {
+async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false): Promise<unknown[]> {
   const fields: Field[] = (raw.columns ?? []).map((f) => ({ name: f.name, oid: f.type }));
   if (!raw.length) return [];
   for (const r of raw) {
-    if (!Array.isArray(r) || r.length !== fields.length || !r.every((v) => v === null || v instanceof Uint8Array)) throw new TypeError(transformed);
+    if (!Array.isArray(r) || r.length !== fields.length || !r.every((v) => v === null || (text ? typeof v === "string" : v instanceof Uint8Array))) throw new TypeError(transformed);
   }
   const decoders = await fieldDecoders(fields, columns, key, load, rename);
-  const fromBytes = fields.map((f, i): ((v: BufferLike) => unknown) => {
+  const read = fields.map((f, i): ((v: never) => unknown) => {
     const decode = decoders[i]!;
-    return binary?.(f.oid) ? binaryDecoder(f.oid, decode, f.name) : (v) => decode(textOf(v));
+    if (text) return decode;
+    return binary?.(f.oid) ? binaryDecoder(f.oid, decode, f.name) : (v: BufferLike) => decode(textOf(v));
   });
   // The module's names, which a `transform.column` of the app's does not rename; a query defined by
   // hand has the server's.
@@ -599,10 +617,10 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
   const decoded = new Array<unknown>(n);
   const out = new Array(raw.length);
   for (let r = 0; r < raw.length; r++) {
-    const values = raw[r] as (BufferLike | null)[];
+    const values = raw[r] as (BufferLike | string | null)[];
     for (let i = 0; i < n; i++) {
       const v = values[i];
-      decoded[i] = v === null || v === undefined ? null : fromBytes[i]!(v);
+      decoded[i] = v === null || v === undefined ? null : read[i]!(v as never);
     }
     out[r] = build(decoded);
   }

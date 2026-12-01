@@ -5,7 +5,7 @@ use crate::api::{Analysis, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::lex::{self, Lexed, Style};
 use crate::lexical::Rules;
-use crate::types::{Cardinality, Type};
+use crate::types::{Cardinality, Kind, Type};
 
 /// The statement's placeholders, or the bare analysis that reports why they cannot be read: a
 /// lex error, named and positional parameters mixed, or a parameter used more than once.
@@ -31,77 +31,40 @@ pub fn repeated(sql: &str, lexed: &Lexed) -> Vec<Diagnostic> {
     lex::repeated(sql, lexed).into_iter().map(|r| diag(r.message, r.start, r.end - r.start, 3)).collect()
 }
 
-/// Each call of one of `names` written with an odd number of arguments: the constructors of a JSON
-/// object take keys and values in pairs, and a database prepares a call with an odd count and
-/// refuses it only when it runs. Read from the text outside the lexer's strings and comments
-/// ([`Lexed::opaque`]); a name qualified with a schema is somebody else's function, and a
-/// `VARIADIC` argument is an array whose length the text does not say.
-pub fn odd_pairs(sql: &str, lexed: &Lexed, names: &[&str]) -> Vec<Diagnostic> {
-    let bytes = sql.as_bytes();
-    let opaque_at = |i: usize| lexed.opaque.iter().find(|(s, e)| *s <= i && i < *e).map(|(_, e)| *e);
-    // Postgres and SQLite read every byte past ASCII as part of a name (`café`, `éjson_build_object`).
-    // The scan steps byte by byte and compares bytes, so it never slices inside a character.
-    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+/// A call of a JSON object constructor, as the dialect's parse tree holds it: how many arguments it
+/// is given, whether one is `VARIADIC` (an array whose length the statement does not say), and
+/// where the statement writes its name, `(start, length)` in bytes, or the view the call is in,
+/// whose text is the view's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedCall {
+    pub name: String,
+    pub count: usize,
+    pub variadic: bool,
+    pub at: Option<(usize, usize)>,
+    pub view: Option<String>,
+}
+
+/// Each of `calls` given an odd number of arguments: the constructors of a JSON object take keys
+/// and values in pairs, and a database prepares a call with an odd count and refuses it only when
+/// it runs. The error is at the call's name, or over the whole statement for a call in a view.
+pub fn odd_pairs(sql: &str, calls: &[PairedCall]) -> Vec<Diagnostic> {
     let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = opaque_at(i) {
-            i = end;
+    // A database may hold one call in two places of its tree (a SET an UPDATE ... FROM copies, an
+    // alias a WHERE reads, a view read twice): it is one error.
+    let mut seen: Vec<&PairedCall> = Vec::new();
+    for call in calls.iter().filter(|c| !c.variadic && c.count % 2 == 1) {
+        if seen.contains(&call) {
             continue;
         }
-        let starts_word = is_name(bytes[i]) && (i == 0 || !(is_name(bytes[i - 1]) || bytes[i - 1] == b'.'));
-        let Some(name) = names.iter().find(|n| starts_word && bytes.get(i..i + n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n.as_bytes())) && !bytes.get(i + n.len()).is_some_and(|b| is_name(*b))) else {
-            i += 1;
-            continue;
-        };
-        let mut j = i + name.len();
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if bytes.get(j) != Some(&b'(') {
-            i += name.len();
-            continue;
-        }
-        // The arguments: the commas at the call's own depth, past every string and comment.
-        let (mut depth, mut commas, mut empty, mut variadic, mut k) = (0usize, 0usize, true, false, j);
-        while k < bytes.len() {
-            if let Some(end) = opaque_at(k) {
-                if depth == 1 {
-                    empty = false;
-                }
-                k = end;
-                continue;
+        seen.push(call);
+        let arguments = format!("{} argument{}", call.count, if call.count == 1 { "" } else { "s" });
+        match (call.at.filter(|&(start, length)| sql.get(start..start + length).is_some()), &call.view) {
+            (Some((start, length)), _) => found.push(diag(format!("{} takes keys and values in pairs, and this call has {arguments}, which the database refuses when it runs.", &sql[start..start + length]), start, length, 15)),
+            (None, view) => {
+                let place = view.as_ref().map_or(String::new(), |v| format!(" in the view {v}"));
+                found.push(diag(format!("{} takes keys and values in pairs, and its call{place} has {arguments}, which the database refuses when it runs.", call.name), 0, sql.trim_end().len(), 15));
             }
-            match bytes[k] {
-                b'(' | b'[' => {
-                    if depth == 1 {
-                        empty = false;
-                    }
-                    depth += 1;
-                }
-                b')' | b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                b',' if depth == 1 => commas += 1,
-                b if depth == 1 && !b.is_ascii_whitespace() => {
-                    empty = false;
-                    if !is_name(bytes[k - 1]) && bytes.get(k..k + 8).is_some_and(|w| w.eq_ignore_ascii_case(b"variadic")) && !bytes.get(k + 8).is_some_and(|b| is_name(*b)) {
-                        variadic = true;
-                    }
-                }
-                _ => {}
-            }
-            k += 1;
         }
-        let count = if empty { 0 } else { commas + 1 };
-        if k < bytes.len() && !variadic && count % 2 == 1 {
-            let written = &sql[i..i + name.len()];
-            found.push(diag(format!("{written} takes keys and values in pairs, and this call has {count} argument{}, which the database refuses when it runs.", if count == 1 { "" } else { "s" }), i, name.len(), 15));
-        }
-        i = j + 1;
     }
     found
 }
@@ -139,7 +102,8 @@ fn is_identifier(name: &str) -> bool {
 /// no name at all ([`Analysis::value`]), and among several columns such a name that is no
 /// identifier is an error. Two columns of one name are an error too, since a driver builds each row
 /// as an object keyed by name, which keeps the last of them, and nothing a type says of the first
-/// is true of the row.
+/// is true of the row. The same holds inside a column: a row value or a JSON object that names a
+/// field twice reaches JavaScript as an object that keeps one of them ([`repeated_field`]).
 pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Option<&[ResultTarget]>, at: &dyn Fn(usize) -> Option<(usize, usize)>) {
     // Only a list of this one expression: a `*` beside it may stand for no column today and for one
     // once the table has one.
@@ -169,9 +133,30 @@ pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Opti
             let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
             let message = format!("Columns {} and {} are both named \"{}\", and a row keeps only the last of them. Give one of them another name with `as`.", first + 1, i + 1, column.name);
             found.push(diag(message, start, length, 14));
+            refused[i] = true;
+        }
+    }
+    for (i, column) in analysis.columns.iter().enumerate() {
+        if refused[i] {
+            continue;
+        }
+        if let Some(name) = repeated_field(&column.ty) {
+            let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
+            let message = format!("Column {} holds a row or a JSON object that names \"{}\" twice, and JavaScript keeps only one of them. Give one of them another name.", i + 1, name);
+            found.push(diag(message, start, length, 14));
         }
     }
     analysis.diagnostics.extend(found);
+}
+
+/// The first name a row value or a JSON object inside `ty` gives two of its fields, at any depth.
+pub fn repeated_field(ty: &Type) -> Option<String> {
+    if let Kind::Struct(s) = &ty.kind {
+        if let Some((_, field)) = s.fields.iter().enumerate().find(|(k, f)| s.fields[..*k].iter().any(|g| g.name == f.name)) {
+            return Some(field.name.clone());
+        }
+    }
+    ty.inner().into_iter().find_map(repeated_field)
 }
 
 /// Each result column's target and its index, as far as the targets place it: from the left up to
@@ -449,34 +434,21 @@ mod tests {
 
     #[test]
     fn a_json_object_of_an_odd_count_of_arguments_is_an_error_at_its_name() {
-        let names = ["json_build_object", "jsonb_build_object"];
-        let at = |sql: &str| {
-            let lexed = lex::lex(sql, Dialect::Postgres).unwrap();
-            odd_pairs(sql, &lexed, &names).iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message.clone(), d.code)).collect::<Vec<_>>()
-        };
-        let found = at("select json_build_object('a', 1, 'b'), JSONB_BUILD_OBJECT('k')");
-        assert_eq!(found.iter().map(|(w, _, code)| (w.as_str(), *code)).collect::<Vec<_>>(), [("json_build_object", 15), ("JSONB_BUILD_OBJECT", 15)]);
+        let sql = "select json_build_object('a', 1, 'b'), JSONB_BUILD_OBJECT('k'), json_build_object('a', 1), jsonb_build_object(variadic x) from v";
+        let call = |name: &str, count: usize, variadic: bool, at: Option<(usize, usize)>, view: Option<&str>| PairedCall { name: name.into(), count, variadic, at, view: view.map(String::from) };
+        let calls = [
+            call("json_build_object", 3, false, Some((7, 17)), None),
+            call("jsonb_build_object", 1, false, Some((39, 18)), None),
+            call("json_build_object", 2, false, Some((64, 17)), None),
+            call("jsonb_build_object", 1, true, Some((91, 18)), None),
+            call("json_build_object", 1, false, None, Some("v")),
+            call("json_build_object", 3, false, Some((7, 17)), None),
+        ];
+        let found: Vec<_> = odd_pairs(sql, &calls).into_iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message, d.code)).collect();
+        assert_eq!(found.iter().map(|(w, _, code)| (w.as_str(), *code)).collect::<Vec<_>>(), [("json_build_object", 15), ("JSONB_BUILD_OBJECT", 15), (sql, 15)]);
         assert_eq!(found[0].1, "json_build_object takes keys and values in pairs, and this call has 3 arguments, which the database refuses when it runs.");
         assert!(found[1].1.contains("this call has 1 argument,"));
-        // Pairs, nested calls, commas inside strings, arrays and comments, no arguments at all,
-        // a VARIADIC array, another schema's function and a name inside a string are all fine.
-        for sql in [
-            "select json_build_object('a', f(1, 2), 'b,c', array[1, 2])",
-            "select json_build_object()",
-            "select json_build_object( )",
-            "select jsonb_build_object(variadic array['a', 'b'])",
-            "select app.json_build_object('a')",
-            "select 'json_build_object(1)' as t",
-            "select json_build_object('a', /* , */ 1)",
-            "select json_build_object('a', café, 'b', 1)",
-            "select éjson_build_object('a')",
-            "select json_build_objecté('a')",
-        ] {
-            assert!(at(sql).is_empty(), "{sql}");
-        }
-        // A name past ASCII among the arguments is one argument, and the scan never splits it.
-        assert_eq!(at("select json_build_object('a', café, 'b')").len(), 1);
-        assert_eq!(at("select json_build_object(variadicé, 'a', 1)").len(), 1);
+        assert_eq!(found[2].1, "json_build_object takes keys and values in pairs, and its call in the view v has 1 argument, which the database refuses when it runs.");
     }
 
     #[test]

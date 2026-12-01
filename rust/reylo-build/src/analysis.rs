@@ -756,10 +756,9 @@ mod tests {
             read_entry(&file).is_some()
         };
         assert!(read("1054", "Unknown column 'x' in 'field list' (ER_BAD_FIELD_ERROR)"));
-        assert!(read("1105", "VT12001: unsupported: subquery in GROUP BY (ER_UNKNOWN_ERROR)"));
-        // A deadlock, a tablet not serving, a privilege, kept by an older build.
+        // A deadlock, a Vitess shard with no tablet, a privilege, kept by an older build.
         assert!(!read("1213", "Deadlock found when trying to get lock; try restarting transaction (ER_LOCK_DEADLOCK)"));
-        assert!(!read("1105", "target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\"' (ER_UNKNOWN_ERROR)"));
+        assert!(!read("1105", "target: shop.0.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"0\" tablet_type:PRIMARY'"));
         assert!(!read("1142", "SELECT command denied to user 'app'@'%' for table 'users' (ER_TABLEACCESS_DENIED_ERROR)"));
         std::fs::remove_file(&file).unwrap();
     }

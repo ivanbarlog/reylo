@@ -54,7 +54,7 @@ object_cast_text_column.sql: many () -> { o: json { a: json? } }
 object_coalesce_other_type.sql: many () -> { o: json { n: varchar, m: varchar } }
 object_columns.sql: many () -> { o: json { id: int, name: varchar(≤20), email: varchar(≤40)? } }
 object_correlated_leaf.sql: many () -> { id: int, o: json { post: int, author: varchar(≤20), email: varchar(≤40)? }? }
-object_duplicate_key.sql: many () -> { o: json { id: varchar(≤40)? } }
+object_duplicate_key.sql: many () -> { o: json { id: int, id: varchar(≤40)? } } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
 object_dynamic_key.sql: many () -> { o: json? }
 object_every_type.sql: many () -> { o: json { flag: tinyint(1), score: decimal(10,2)?, ratio: double?, born: date?, seen: datetime?, at: time?, doc: json?, raw: varbinary(≤8)?, kind: enum?, bits: bit(boolean[8])?, y: year(0..2155)?, big: bigint?, tags: set{text}? } }
 object_expressions.sql: many () -> { o: json { next: bigint, upper: varchar?, len: bigint, half: decimal?, null: unknown?, one: bigint, text: varchar, now: datetime, sum: decimal? } }
@@ -101,5 +101,5 @@ object_truth_values.sql: many () -> { o: json { lit: boolean, cmp: boolean, eq: 
 object_two_same_alias.sql: many () -> { o: json { id: int }, o: json { name: varchar(≤20) } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
 object_window.sql: many () -> { o: json { id: int, rank: bigint, previous: boolean | int? } }
-repeated_key.sql: one () -> { v: json { a: unknown? } }
+repeated_key.sql: one () -> { v: json { a: bigint, a: unknown? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 scalar_guarded_by_object.sql: one () -> { o: varchar? }

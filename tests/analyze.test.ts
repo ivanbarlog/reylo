@@ -18,7 +18,7 @@ import { mysqlStandIn } from "./mysql-stand-in.ts";
 import { refusedLogin, Unreachable } from "../src/connection.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { DRIVERS, PG, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
+import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
 // test makes a database of its own there and drops it after. The driver is the labs', never the
@@ -261,11 +261,22 @@ test("on ClickHouse, an analysis made after a migration, by a session that still
   const setup = "CREATE TABLE u (b Int32) ENGINE = MergeTree ORDER BY tuple();\nCREATE TABLE t (a Nullable(Int32)) ENGINE = MergeTree ORDER BY tuple()";
   const a = await clickhouseDatabase("reylo_migrated_a", setup);
   const b = await clickhouseDatabase("reylo_migrated_b", setup);
+  const name = (url: string) => new URL(url.replace("clickhouse+", "")).pathname.slice(1);
+  // Each database is reached by an account granted it alone, as MySQL's are, for the same reason.
+  let ofA: Awaited<ReturnType<typeof clickhouseAccount>> | undefined;
+  let ofB: Awaited<ReturnType<typeof clickhouseAccount>> | undefined;
   try {
-    await migratedUnderASession((root, env) => Session.open(root, env), { url: a.url, run: (query) => a.client.command({ query }) }, b, "ALTER TABLE t MODIFY COLUMN a Int32 DEFAULT 0", "ALTER TABLE t MODIFY COLUMN a Nullable(Int32)");
+    ofA = await clickhouseAccount(a.client, `reylo_migrated_a_${process.pid}`, name(a.url));
+    ofB = await clickhouseAccount(b.client, `reylo_migrated_b_${process.pid}`, name(b.url));
+    await migratedUnderASession((root, env) => Session.open(root, env), { url: ofA.url, run: (query) => a.client.command({ query }) }, { url: ofB.url }, "ALTER TABLE t MODIFY COLUMN a Int32 DEFAULT 0", "ALTER TABLE t MODIFY COLUMN a Nullable(Int32)");
   } finally {
-    await a.drop();
-    await b.drop();
+    try {
+      await ofA?.drop();
+      await ofB?.drop();
+    } finally {
+      await a.drop();
+      await b.drop();
+    }
   }
 });
 

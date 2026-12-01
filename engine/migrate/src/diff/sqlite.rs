@@ -601,6 +601,17 @@ pub struct SqliteAlterer {
     schemas: std::cell::RefCell<Option<(Schema, Schema)>>,
     /// The tables each table's change makes again, by its id, as the plan's ordering asks.
     remade: std::cell::RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// The tables a rebuild written so far in the plan's order made at their target, whose own
+    /// change then writes nothing.
+    at_target: std::cell::RefCell<BTreeSet<String>>,
+}
+
+/// What the plan has written by the time a change runs, in the order it chose.
+struct Live<'a> {
+    /// The ops that run before it.
+    written: &'a super::Written,
+    /// The tables an earlier rebuild made at their target, to which this one adds its own.
+    at_target: &'a std::cell::RefCell<BTreeSet<String>>,
 }
 
 /// The affinity of a SQLite column's declared type, by SQLite's rules (datatype3.html, 3.1), as far as
@@ -630,7 +641,7 @@ impl SqliteAlterer {
         let schemas = self.schemas.borrow();
         let Some(both) = schemas.as_ref() else { return false };
         let (Some(from), Some(to)) = (both.0.objects.get(by), both.1.objects.get(by)) else { return false };
-        let out: BTreeSet<String> = alter_table(from, to, &|name| self.decided.of(name), Some(both)).unwrap_or_default().into_iter().collect();
+        let out: BTreeSet<String> = alter_table(from, to, &|name| self.decided.of(name), Some(both), None).unwrap_or_default().into_iter().collect();
         let dropped = |o: &&Object| out.contains(&format!("drop table {}", quote(&Info::of(o).name)));
         let made: BTreeSet<String> = both.0.objects.values().filter(|o| o.kind == Some(Kind::Table)).filter(dropped).map(|o| o.id.clone()).collect();
         let answer = made.contains(id);
@@ -657,6 +668,7 @@ impl Alterer for SqliteAlterer {
     fn schemas(&self, from: &Schema, to: &Schema) {
         *self.schemas.borrow_mut() = Some((from.clone(), to.clone()));
         self.remade.borrow_mut().clear();
+        self.at_target.borrow_mut().clear();
     }
 
     /// Every full-text index's rebuild runs once, after every other statement: where the plan's
@@ -803,11 +815,22 @@ impl Alterer for SqliteAlterer {
         Some(vec![format!("alter table {table} rename column {old} to {new}")])
     }
 
+    /// A table's change written where the plan's order puts it: a rebuild makes each table it makes
+    /// again from the text that table has then, so that no order the planner picks undoes a change
+    /// or copies a row into a key that isn't there.
+    fn alter_after(&self, from: &Object, to: &Object, written: &super::Written) -> Option<Vec<String>> {
+        if to.kind != Some(Kind::Table) {
+            return None;
+        }
+        let live = Live { written, at_target: &self.at_target };
+        alter_table(from, to, &|name| self.decided.of(name), self.schemas.borrow().as_ref(), Some(&live))
+    }
+
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         match to.kind? {
             // A column changes with its table, whose alter sees the whole of both.
             Kind::Column => Some(vec![]),
-            Kind::Table => alter_table(from, to, &|name| self.decided.of(name), self.schemas.borrow().as_ref()),
+            Kind::Table => alter_table(from, to, &|name| self.decided.of(name), self.schemas.borrow().as_ref(), None),
             _ => None,
         }
     }
@@ -941,7 +964,11 @@ type Renamed<'a> = &'a dyn Fn(&str) -> Option<Vec<(String, String)>>;
 
 /// The statements that take table `from` to `to`: `alter table` where SQLite can, else a rebuild.
 /// A column the planner renames is renamed after this, so the statements write it by its old name.
-fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(Schema, Schema)>) -> Option<Vec<String>> {
+fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(Schema, Schema)>, live: Option<&Live>) -> Option<Vec<String>> {
+    // An earlier rebuild in the plan's order made it at its target already.
+    if live.is_some_and(|l| l.at_target.borrow().contains(&from.id)) {
+        return Some(Vec::new());
+    }
     let s = shape(from, to, decided(from.id.strip_prefix("table ")?))?;
     let (a, b, target) = (&s.a, &s.b, &s.target);
     let table = quote(&a.name);
@@ -969,26 +996,107 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             }
         }
     }
-    // Each of them as it is made again: its text, the columns its rows copy and every column it names. One
-    // whose own change is a rebuild is made as the target has it, and the rest as they are.
+    // What each has when this rebuild runs, where the plan's order is known: its own text, or,
+    // where its change or an earlier rebuild took it to the target, the target's, under its new
+    // names once the plan has renamed them.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Now {
+        Old,
+        Target,
+        Renamed,
+    }
+    let now: Vec<Now> = children
+        .iter()
+        .map(|(x, y)| {
+            let Some(l) = live.filter(|l| l.written.altered.contains(&x.id) || l.at_target.borrow().contains(&x.id)) else { return Now::Old };
+            let name = x.id.strip_prefix("table ").unwrap_or_default();
+            let renamed = shape(x, y, decided(name)).map(|s| s.renamed).unwrap_or_default();
+            if renamed.keys().all(|new| l.written.altered.contains(&format!("column {name}.{new}"))) { Now::Renamed } else { Now::Target }
+        })
+        .collect();
+    // Each of them as it is made again: its text, the columns its rows copy and every column it
+    // names. One whose own change this rebuild makes (`defers`) is made as the target has it; so,
+    // where the order is known, is one whose change is a rebuild still to come, wherever every key
+    // its target names is there by then; and the rest as they are now.
+    let own_of = |x: &Object, y: &Object| x.id.strip_prefix("table ").and_then(|name| shape(x, y, decided(name))).filter(|s| s.rebuild);
+    let columns_of = |text: &str, generated: &dyn Fn(&str) -> bool| -> (Vec<String>, Vec<String>) {
+        let ps = parts(text);
+        (ps.iter().filter(|p| p.column.as_deref().is_some_and(|c| !generated(c))).map(|p| p.tokens[0].text.clone()).collect(), ps.iter().filter_map(|p| p.column.clone()).collect())
+    };
     let mut carried: Vec<(String, Vec<String>, Vec<String>, Option<Shape>)> = Vec::new();
-    for (x, y) in &children {
-        let deferring = schemas.is_some_and(|(f, t)| defers(f, t, &x.id, decided) || follows(f, t, &from.id, &x.id, decided));
-        let own = x.id.strip_prefix("table ").and_then(|name| shape(x, y, decided(name))).filter(|s| deferring && s.rebuild);
-        carried.push(match own {
-            Some(own) => (own.target.clone(), own.copied(), own.named(), Some(own)),
-            None => {
-                let (text, info) = (x.create.first()?.clone(), Info::of(x));
-                let ps = parts(&text);
-                let copied = ps.iter().filter(|p| p.column.as_deref().is_some_and(|c| !info.flag(c, 'g'))).map(|p| p.tokens[0].text.clone()).collect();
-                let named = ps.iter().filter_map(|p| p.column.clone()).collect();
+    for ((x, y), now) in children.iter().zip(&now) {
+        carried.push(match now {
+            Now::Renamed => {
+                let (text, info) = (y.create.first()?.clone(), Info::of(y));
+                let (copied, named) = columns_of(&text, &|c| info.flag(c, 'g'));
                 (text, copied, named, None)
             }
+            Now::Target => {
+                let own = x.id.strip_prefix("table ").and_then(|name| shape(x, y, decided(name)))?;
+                let (copied, named) = columns_of(&own.target, &|c| own.flag(c, 'g'));
+                (own.target.clone(), copied, named, None)
+            }
+            Now::Old => match own_of(x, y).filter(|_| schemas.is_some_and(|(f, t)| defers(f, t, &x.id, decided))) {
+                Some(own) => (own.target.clone(), own.copied(), own.named(), Some(own)),
+                None => {
+                    let (text, info) = (x.create.first()?.clone(), Info::of(x));
+                    let (copied, named) = columns_of(&text, &|c| info.flag(c, 'g'));
+                    (text, copied, named, None)
+                }
+            },
         });
     }
-    // Filled in the order their texts reference each other, and dropped in the reverse. The rebuilt
-    // table comes first: where it references one of the others, or the others reference each other
-    // in a circle, no order fills them.
+    // The tables it makes at their target, recorded once its statements are all written.
+    let mut pending: Vec<String> = Vec::new();
+    // Where the order is known, a table whose change is a rebuild still to come is made at its
+    // target here wherever each table its target names is at its own by then, or the plan leaves it
+    // as it is.
+    if let (Some(l), Some((f, t))) = (live, schemas) {
+        let names: BTreeMap<String, usize> = children.iter().enumerate().map(|(k, (x, _))| (fold(&Info::of(x).name), k)).collect();
+        let targeted: Vec<bool> = (0..children.len()).map(|k| carried[k].3.is_some() || now[k] != Now::Old).collect();
+        // A table a target reference names offers the key that reference binds to only where it is
+        // at its target by then, or the plan doesn't change it: otherwise what the key compares by,
+        // holds or is may still change.
+        let unchanged = |id: &str| f.objects.get(id).zip(t.objects.get(id)).is_some_and(|(was, is)| was.def == is.def);
+        let keys_then = |name: &str| -> Option<(Vec<BTreeSet<String>>, Option<Vec<String>>)> {
+            let id = format!("table {name}");
+            let at_target = match (name == fold(&a.name), names.get(name)) {
+                (true, _) => true,
+                (_, Some(&k)) => targeted[k],
+                _ => l.written.altered.contains(&id) || l.written.created.contains(&id) || l.at_target.borrow().contains(&id),
+            };
+            if !at_target && !unchanged(&id) {
+                return None;
+            }
+            let (is, was) = (t.objects.get(&id)?, f.objects.get(&id));
+            let mut keys = keys_of(t, is);
+            // A key the plan has yet to make, or to drop, is on the table no longer or not yet.
+            if !at_target {
+                let held = keys_of(f, was?);
+                keys.retain(|k| held.contains(k));
+            }
+            Some((keys, is.create.first().and_then(|sql| primary_key(sql))))
+        };
+        let stands = |text: &str| -> bool {
+            let tokens = tokenize(text, Dialect::Sqlite);
+            (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES").all(|k| {
+                let Some(name) = tokens.get(k + 1).and_then(qualifier) else { return true };
+                let Some((keys, primary)) = keys_then(&name) else { return false };
+                match tokens.get(k + 2).filter(|t| t.text == "(") {
+                    Some(_) => listed(&tokens[k + 2..]).is_some_and(|(cols, _)| keys.contains(&cols.into_iter().map(|(c, _)| c).collect())),
+                    None => primary.is_some(),
+                }
+            })
+        };
+        let upgrades: Vec<(usize, Shape)> = children.iter().enumerate().filter(|(k, _)| !targeted[*k]).filter_map(|(k, (x, y))| own_of(x, y).filter(|own| stands(&own.target)).map(|own| (k, own))).collect();
+        for (k, own) in upgrades {
+            carried[k] = (own.target.clone(), own.copied(), own.named(), Some(own));
+        }
+        pending.extend(children.iter().enumerate().filter(|(k, _)| carried[*k].3.is_some()).map(|(_, (x, _))| x.id.clone()));
+    }
+    // Filled in the order their texts reference each other, and dropped in the reverse of the
+    // order the texts they have now do. The rebuilt table comes first: where it references one of
+    // the others, or the others reference each other in a circle, no order fills them.
     let names: Vec<String> = children.iter().map(|(x, _)| fold(&Info::of(x).name)).collect();
     let references = |text: &str| -> BTreeSet<String> {
         let tokens = tokenize(text, Dialect::Sqlite);
@@ -1011,28 +1119,28 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     };
     let written: Vec<&str> = carried.iter().map(|(text, ..)| text.as_str()).collect();
     let (order, circular) = ordered(target, &written);
-    // The old tables are dropped too, which reference each other as they were: a child whose own
-    // change goes first (`follows`) by either text, whichever it has when this rebuild runs.
-    // Where those two texts make a circle, the target text it has once its change goes first.
-    let text = |o: &Object| o.create.first().cloned().unwrap_or_default();
-    let early: Vec<bool> = children.iter().map(|(x, _)| schemas.is_some_and(|(f, t)| follows(f, t, &from.id, &x.id, decided))).collect();
-    let either: Vec<String> = children.iter().zip(&early).map(|((x, y), &e)| if e { format!("{} {}", text(x), text(y)) } else { text(x) }).collect();
-    let first: Vec<String> = children.iter().zip(&early).map(|((x, y), &e)| text(if e { y } else { x })).collect();
-    let root = from.create.first().map_or("", String::as_str);
-    let (was_order, was_circular) = match ordered(root, &either.iter().map(String::as_str).collect::<Vec<_>>()) {
-        (_, true) if early.iter().any(|e| *e) => match ordered(root, &first.iter().map(String::as_str).collect::<Vec<_>>()) {
-            (order, false) => (order, false),
-            _ => ordered(root, &either.iter().map(String::as_str).collect::<Vec<_>>()),
-        },
-        answer => answer,
-    };
+    let was: Vec<String> = children
+        .iter()
+        .zip(&now)
+        .map(|((x, y), now)| match now {
+            Now::Old => x.create.first().cloned().unwrap_or_default(),
+            Now::Target => x.id.strip_prefix("table ").and_then(|name| shape(x, y, decided(name))).map(|s| s.target).unwrap_or_default(),
+            Now::Renamed => y.create.first().cloned().unwrap_or_default(),
+        })
+        .collect();
+    let (was_order, was_circular) = ordered(from.create.first().map_or("", String::as_str), &was.iter().map(String::as_str).collect::<Vec<_>>());
     let cycle = circular || was_circular;
-    // Dropped children first, by the old tables' references: each place in `family` below.
+    // Dropped children first, by the references the old tables have: each place in `family` below.
     let drops: Vec<usize> = std::iter::once(0).chain(was_order.iter().filter_map(|k| order.iter().position(|o| o == k).map(|at| at + 1))).rev().collect();
     let children: Vec<(&Object, &Object)> = order.iter().map(|&k| children[k]).collect();
+    let now: Vec<Now> = order.iter().map(|&k| now[k]).collect();
     let mut slots: Vec<Option<(String, Vec<String>, Vec<String>, Option<Shape>)>> = carried.into_iter().map(Some).collect();
     let carried: Vec<(String, Vec<String>, Vec<String>, Option<Shape>)> = order.iter().filter_map(|&k| slots[k].take()).collect();
-    let family: Vec<(Info, Info)> = std::iter::once((Info::of(from), Info::of(to))).chain(children.iter().map(|(x, y)| (Info::of(x), Info::of(y)))).collect();
+    // As each is before this rebuild: one already at its target is its target on both sides.
+    let before: Vec<(Info, Info)> = std::iter::once((Info::of(from), Info::of(to))).chain(children.iter().map(|(x, y)| (Info::of(x), Info::of(y)))).collect();
+    let family: Vec<(Info, Info)> = std::iter::once((Info::of(from), Info::of(to))).chain(children.iter().zip(&now).map(|((x, y), now)| if *now == Now::Old { (Info::of(x), Info::of(y)) } else { (Info::of(y), Info::of(y)) })).collect();
+    let current: Vec<bool> = std::iter::once(false).chain(now.iter().map(|n| *n != Now::Old)).collect();
+    let made_already = |id: &str| live.is_some_and(|l| l.written.created.contains(id));
     let changed = || carried.iter().filter_map(|(.., own)| own.as_ref());
 
     // What goes with them and the planner leaves be: the same on both sides, and on no column that
@@ -1042,7 +1150,18 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let kept = |x: &(String, String, String, String, usize), other: &Info| other.goes.iter().any(|y| y.0 == x.0 && y.1 == x.1) && !on_dropped(&x.0);
     let mut going: BTreeMap<String, &(String, String, String, String, usize)> = BTreeMap::new();
     let mut coming: BTreeMap<String, &(String, String, String, String, usize)> = BTreeMap::new();
-    for (x, y) in &family {
+    // What stands on one already at its target is what the target has that the plan made by now.
+    for ((x, y), &is_current) in before.iter().zip(&current) {
+        if is_current {
+            let standing = |i: &&(String, String, String, String, usize)| kept(i, x) || made_already(&i.0);
+            for item in y.goes.iter().filter(|i| !i.2.is_empty()).filter(standing) {
+                going.entry(item.0.clone()).or_insert(item);
+            }
+            for item in y.goes.iter().filter(standing) {
+                coming.entry(item.0.clone()).or_insert(item);
+            }
+            continue;
+        }
         for item in x.goes.iter().filter(|i| !i.2.is_empty() && kept(i, y)) {
             going.entry(item.0.clone()).or_insert(item);
         }
@@ -1092,7 +1211,16 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     };
     let (keys, coming): (Vec<_>, Vec<_>) = by_rank(coming).into_iter().partition(|(_, create)| is_key(create));
     let mut replaced: Vec<(usize, String)> = Vec::new();
-    for (x, y) in &family {
+    for ((x, y), &is_current) in before.iter().zip(&current) {
+        if is_current {
+            // One the plan makes on it later, which a copied row looks up meanwhile.
+            for item in y.goes.iter().filter(|i| !kept(i, x) && !made_already(&i.0) && is_key(&i.3)) {
+                if !replaced.iter().any(|(_, create)| *create == item.3) {
+                    replaced.push((item.4, item.3.clone()));
+                }
+            }
+            continue;
+        }
         for item in x.goes.iter().filter(|i| !kept(i, y) && is_key(&i.3)) {
             if !replaced.iter().any(|(_, create)| *create == item.3) {
                 replaced.push((item.4, item.3.clone()));
@@ -1183,6 +1311,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         out.extend(standing.iter().map(|name| format!("drop index {}", quote(name))));
         out.extend(coming.into_iter().map(|(_, create)| create));
         out.extend(std::iter::once(&s).chain(changed()).flat_map(|s| s.reindexed(schemas)));
+        if let Some(l) = live {
+            l.at_target.borrow_mut().extend(pending);
+        }
         return Some(out);
     }
     if cycle {
@@ -1249,6 +1380,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     again.sort();
     out.extend(again.into_iter().map(|(_, create)| create));
     out.extend(std::iter::once(&s).chain(changed()).flat_map(|s| s.reindexed(schemas)));
+    if let Some(l) = live {
+        l.at_target.borrow_mut().extend(pending);
+    }
     Some(out)
 }
 
@@ -1618,7 +1752,33 @@ fn new_key(text: &str, from: &Schema, parent: &Object) -> bool {
 fn follows(from: &Schema, to: &Schema, p: &str, x: &str, decided: Renamed) -> bool {
     let (Some(was), Some(is), Some(parent)) = (from.objects.get(x), to.objects.get(x), to.objects.get(p)) else { return false };
     let rebuilds = x.strip_prefix("table ").and_then(|name| shape(was, is, decided(name))).is_some_and(|s| s.rebuild);
-    rebuilds && !defers(from, to, x, decided) && lacks_key(was.create.first().map_or("", String::as_str), from, to, parent)
+    let (text, target) = (was.create.first().map_or("", String::as_str), is.create.first().map_or("", String::as_str));
+    rebuilds && !defers(from, to, x, decided) && (lacks_key(text, from, to, parent) || moves_key(text, target, from, parent))
+}
+
+/// Whether `text`, a table's, names a key of table `parent` whose columns the change alters (what a
+/// key compares by or holds), while `target`, the same table's after its own change, names only keys
+/// the parent has already: the change of that table then goes before the parent's, which would
+/// otherwise make the key compare otherwise under the reference still there.
+fn moves_key(text: &str, target: &str, from: &Schema, parent: &Object) -> bool {
+    let Some(old) = from.objects.get(&parent.id) else { return false };
+    let name = fold(&Info::of(parent).name);
+    let (now, is) = (old.create.first().and_then(|sql| primary_key(sql)), parent.create.first().and_then(|sql| primary_key(sql)));
+    let references = |sql: &str| -> Vec<Option<Vec<String>>> {
+        let tokens = tokenize(sql, Dialect::Sqlite);
+        (0..tokens.len())
+            .filter(|&k| tokens[k].upper() == "REFERENCES" && tokens.get(k + 1).and_then(qualifier).as_deref() == Some(name.as_str()))
+            .map(|k| match tokens.get(k + 2).filter(|t| t.text == "(") {
+                Some(_) => listed(&tokens[k + 2..]).map(|(cols, _)| cols.into_iter().map(|(c, _)| c).collect()),
+                None => now.clone(),
+            })
+            .collect()
+    };
+    let column = |o: &Object, c: &str| o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c))).map(|p| p.definition());
+    let altered = references(text).iter().any(|cols| cols.as_ref().is_none_or(|cols| cols.iter().any(|c| column(old, c) != column(parent, c))));
+    let held = keys_of(from, old);
+    let keys_stand = references(target).iter().all(|cols| cols.as_ref().is_some_and(|cols| held.contains(&cols.iter().cloned().collect()) && cols.iter().all(|c| column(old, c) == column(parent, c)) && (Some(cols) != now.as_ref() || now == is)));
+    altered && keys_stand
 }
 
 /// Whether `text` references table `parent` (as the target has it) by a key its target lacks: columns

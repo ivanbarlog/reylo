@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
-import { coerce, coercePostgres, columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, rowMasks, scalarKind, textDecoder, withinDimensions, writeJson } from "../src/values.ts";
+import { coerce, coercePostgres, columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, rowMasks, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import type { Columns } from "../src/values.ts";
@@ -614,7 +614,7 @@ test("SQLite: a value its column's type does not allow, which a table that is no
   await assert.rejects(execute(d1, { dialect: "sqlite", sql: "select s from loose", params: [], columns: [["s", "text"]] }) as Promise<unknown>, /Column "s" is typed string and holds a BLOB of 2 bytes/);
 });
 
-test("mysql2: per-query options and Reylo's typeCast, never decimalNumbers; a DECIMAL and JSON as their text, a date's dropped fraction and its T, TIME's digits", async () => {
+test("mysql2 before 3.25: per-query options and Reylo's typeCast, never decimalNumbers; a DECIMAL and JSON as their text, a date's dropped fraction and its T, TIME's digits", async () => {
   let sent: Record<string, any> = {};
   const field = (type: string, text: string | null) => ({ type, string: () => text, buffer: () => (text === null ? null : Buffer.from(text)) });
   const pool = {
@@ -699,7 +699,36 @@ test("mysql2: Reylo's typeCast only where it is needed, since mysql2 calls it fo
   await execute(pool({ jsonStrings: true }) as never, q([["n", "int"]]));
   await execute(pool({ typeCast: () => null }) as never, q([["n", "int"]]));
   await execute(pool(undefined) as never, q([["n", "int"]]));
-  assert.deepEqual(sent, [true, "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
+  // mysql2 goes by whether an option is truthy, as the 1 of `?decimalNumbers=1` is.
+  await execute(pool({ decimalNumbers: 1 }) as never, q([["amount", "decimal"]]));
+  await execute(pool({ jsonStrings: "yes" }) as never, q([["n", "int"]]));
+  assert.deepEqual(sent, [true, "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
+});
+
+test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers and jsonStrings turned off per query, the app's no reason for the typeCast, and the fractions as the driver gives them", async () => {
+  const sent: Record<string, unknown>[] = [];
+  const fields = [["at", 12, 3], ["latest", 7, 0], ["t", 11, 3]].map(([name, columnType, decimals]) => ({ name, columnType, decimals }));
+  // Fractions one digit short of the column's, which no mysql2 3.25 gives: Reylo adds none to them.
+  const pool = (config: Record<string, unknown>, connectAttributes = {}) => ({ pool: { config: { connectionConfig: { ...config, connectAttributes } } }, query: async () => [[], []], execute: async (options: Record<string, unknown>) => (sent.push(options), [[["2026-03-08 09:31:00.00", "2026-03-08 09:31:00", "10:00:00.50"]], fields]) });
+  const q = (columns: Columns): QueryModule<"mysql"> => ({ dialect: "mysql", sql: "select 1", params: [], columns });
+  const times: Columns = [["at", "timestamp"], ["latest", "timestamp"], ["t", "time"]];
+  const now = { noBackslashEscapes: false, decimalNumbers: true, jsonStrings: true };
+  const cast = async (config: Record<string, unknown>, columns = times, attributes = {}) => {
+    await execute(pool(config, attributes) as never, q(columns));
+    const { typeCast, decimalNumbers, jsonStrings } = sent.at(-1)!;
+    return [typeof typeCast === "function", decimalNumbers, jsonStrings];
+  };
+  assert.deepEqual(await cast(now), [false, false, false]);
+  assert.deepEqual(await cast({ noBackslashEscapes: true }), [false, false, false]);
+  assert.deepEqual(await cast(now, [["at", "timestamp"], ["latest", "timestamp"], ["t", "json"]]), [true, false, false], "a JSON column: mysql2 gives an integer past 2^53 inside a document as a string");
+  assert.deepEqual(await cast({ ...now, typeCast: () => null }), [true, false, false], "the app's own typeCast");
+  // mysql2 keeps an option as the app gave it, the 1 of `?noBackslashEscapes=1` too.
+  assert.deepEqual(await cast({ ...now, noBackslashEscapes: 1 }), [false, false, false]);
+  // An earlier mysql2, whatever version the app has it send the server.
+  const { noBackslashEscapes: _, ...before } = now;
+  assert.deepEqual(await cast(before, times, { _client_version: "3.25.0" }), [true, undefined, undefined]);
+  assert.deepEqual(await execute(pool(now) as never, q(times)), [{ at: "2026-03-08T09:31:00.00", latest: "2026-03-08T09:31:00", t: "10:00:00.50" }]);
+  assert.deepEqual(await execute(pool(before) as never, q(times)), [{ at: "2026-03-08T09:31:00.000", latest: "2026-03-08T09:31:00", t: "10:00:00.500" }]);
 });
 
 test("MySQL: a truth value is a boolean on every driver, whatever form it gives it in, and a BIGINT a BigInt; a TINYINT(1) holding 2 refused", async () => {
@@ -1079,4 +1108,9 @@ test("a driver's own array of JSON keeps its levels where each JSON value is sti
   assert.throws(() => withinDimensions(coercePostgres("json[]", [["1"]], "docs", ",", "text"), "json[]", "docs", undefined, true), /Column "docs" holds an array of 2 dimensions/);
   // Bun.sql's own decoder gives each JSON value decoded, so a JSON string that looks like a number stays a string.
   assert.deepEqual(coercePostgres("json[]", [["1"], { k: "2" }], "docs", ",", "decoded"), [["1"], { k: "2" }]);
+});
+
+test("bytes as text keep a leading U+FEFF, as the server's text has it, with a Buffer or without", () => {
+  const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61);
+  for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
 });

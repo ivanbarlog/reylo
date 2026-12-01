@@ -307,7 +307,7 @@ pub(crate) fn cannot_create(e: Error, may_create: bool) -> Error {
 /// whether the role may create databases elsewhere on it: ER_DBACCESS_DENIED_ERROR and
 /// ER_SPECIFIC_ACCESS_DENIED_ERROR are the role's missing CREATE; Vitess refuses every
 /// `create database` itself, as VT12001, under ER_NOT_SUPPORTED_YET (1235), or under the generic
-/// error code 1105, as older releases send it.
+/// error code 1105.
 #[cfg(feature = "cli")]
 fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
     match code {

@@ -1196,9 +1196,9 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
 
 /// The keys of a set operation's rows, each column compared as the operation's column is
 /// ([`Held::joined`]). Without ALL every operator returns distinct rows, so the whole row is a key,
-/// where the engine can tell what every column compares as. INTERSECT returns only rows of its left
-/// side, and EXCEPT a subset of them, with ALL or without, so those keep its keys whose every column
-/// both sides give one type: a conversion to another may make two of its values one, and ALL keeps
+/// where the engine can tell what every column compares as. A key of either side says nothing of the
+/// result: the operation compares its rows under the type and the collation both sides convert to,
+/// which may hold two of a key's values equal.
 /// both rows.
 fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'a SetExpr, right: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> Vec<Key> {
     let mut out = Vec::new();
@@ -1211,10 +1211,6 @@ fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'
         return out;
     }
     let joined: Vec<(String, Held)> = l.iter().zip(&r).map(|((name, a), (_, b))| (name.clone(), a.joined(b))).collect();
-    if matches!(op, ast::SetOperator::Intersect | ast::SetOperator::Except) {
-        let unconverted = |p: &Part| l.iter().position(|(name, _)| *name == p.name).is_some_and(|at| l[at].1.ty.is_some() && l[at].1.ty == r[at].1.ty);
-        out.extend(body_keys(left, ctes, enclosed, keys).into_iter().filter(|key| key.iter().all(unconverted)));
-    }
     if !all {
         out.extend(joined.into_iter().map(|(name, held)| held.class.map(|class| Part { name, class: Some(class) })).collect::<Option<Key>>());
     }
@@ -1433,17 +1429,7 @@ fn grouped_by<'a>(s: &'a Select, g: &'a Expr) -> Option<&'a Expr> {
 /// Every table a query reads anywhere in its FROM trees, as written: every name but one that each
 /// server reads as a WITH query ([`crate::mysql_names::with_query`]).
 pub(crate) fn tables_anywhere(q: &Query, schema: Option<&str>) -> Vec<String> {
-    tables_and_others(q, schema).0
-}
-
-/// [`tables_anywhere`], and whether the query also reads a table it leaves out, one named with a
-/// schema other than `schema`, or with any where there is none.
-pub(crate) fn tables_and_others(q: &Query, schema: Option<&str>) -> (Vec<String>, bool) {
-    struct Out {
-        tables: Vec<String>,
-        others: bool,
-    }
-    fn query(q: &Query, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Out) {
+    fn query(q: &Query, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Vec<String>) {
         let depth = ctes.len();
         if let Some(w) = &q.with {
             for c in &w.cte_tables {
@@ -1461,7 +1447,7 @@ pub(crate) fn tables_and_others(q: &Query, schema: Option<&str>) -> (Vec<String>
         body(&q.body, ctes, schema, out);
         ctes.truncate(depth);
     }
-    fn body(b: &SetExpr, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Out) {
+    fn body(b: &SetExpr, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Vec<String>) {
         match b {
             SetExpr::Select(s) => {
                 for twj in &s.from {
@@ -1491,14 +1477,13 @@ pub(crate) fn tables_and_others(q: &Query, schema: Option<&str>) -> (Vec<String>
             _ => {}
         }
     }
-    fn factor(f: &TableFactor, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Out) {
+    fn factor(f: &TableFactor, ctes: &mut Vec<String>, schema: Option<&str>, out: &mut Vec<String>) {
         match f {
             TableFactor::Table { name, args: None, .. } => match name.0.as_slice() {
-                [ObjectNamePart::Identifier(t)] if !matches!(crate::mysql_names::with_query(ctes.iter().map(String::as_str), &t.value), Reads::With(_)) => out.tables.push(t.value.clone()),
-                [ObjectNamePart::Identifier(_)] => {}
+                [ObjectNamePart::Identifier(t)] if !matches!(crate::mysql_names::with_query(ctes.iter().map(String::as_str), &t.value), Reads::With(_)) => out.push(t.value.clone()),
                 // The view's own schema as it is spelled ([`From::factor`]).
-                [ObjectNamePart::Identifier(s), ObjectNamePart::Identifier(t)] if schema == Some(s.value.as_str()) => out.tables.push(t.value.clone()),
-                _ => out.others = true,
+                [ObjectNamePart::Identifier(s), ObjectNamePart::Identifier(t)] if schema == Some(s.value.as_str()) => out.push(t.value.clone()),
+                _ => {}
             },
             TableFactor::Derived { subquery, .. } => query(subquery, ctes, schema, out),
             TableFactor::NestedJoin { table_with_joins, .. } => {
@@ -1510,9 +1495,9 @@ pub(crate) fn tables_and_others(q: &Query, schema: Option<&str>) -> (Vec<String>
             _ => {}
         }
     }
-    let mut out = Out { tables: Vec::new(), others: false };
+    let mut out = Vec::new();
     query(q, &mut Vec::new(), schema, &mut out);
-    out.tables.sort();
-    out.tables.dedup();
-    (out.tables, out.others)
+    out.sort();
+    out.dedup();
+    out
 }

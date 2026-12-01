@@ -36,6 +36,10 @@
 //! Each Postgres and MySQL statement is analyzed again under other session settings, and a case
 //! whose analysis changes fails: a descriptor never turns on the session.
 //!
+//! A run with a Postgres case also holds every built-in overload, on its server, of the operators,
+//! functions and casts the rules read to `oracle/overloads.txt`, and fails on one the file does not
+//! list (`overloads.rs`); `--bless` adds them, noted unchecked until they are read.
+//!
 //! `--analyses` names a JSON object of analyses keyed `<case>/<file>`, which the seeding checks
 //! in place of the engine's own: how a check that passes shows it can fail, run on the answers of
 //! an engine that had a defect. `--dump` writes that object, for the cases of every dialect.
@@ -80,6 +84,7 @@ mod clickhouse;
 mod errors;
 mod libsql;
 mod mysql;
+mod overloads;
 mod replay;
 mod seed;
 mod validity;
@@ -250,6 +255,15 @@ async fn oracle() -> ExitCode {
                     Ok(a) => admin = Some(a),
                     Err(e) => {
                         eprintln!("cannot connect to {url}: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                // Once a run, on the first Postgres case: every built-in overload the rules read.
+                match overloads::check(&admin.as_ref().expect("connected above").0, bless).await {
+                    Ok(true) => {}
+                    Ok(false) => failed += 1,
+                    Err(e) => {
+                        eprintln!("{e}");
                         return ExitCode::from(2);
                     }
                 }

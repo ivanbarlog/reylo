@@ -242,6 +242,27 @@ export async function clickhouseDatabase(prefix: string, setup?: string) {
   };
 }
 
+/**
+ * An account of a test's own on the test ClickHouse, granted `database` alone, with that database's URL for it. ClickHouse's schema fingerprint reads every database the session's account may reach, so a test that needs it to hold still runs its sessions as such an account, as {@link mysqlAccount}'s do. `system.dictionaries`, which the fingerprint reads, takes a grant of its own, and lists the dictionaries of the granted databases alone.
+ */
+export async function clickhouseAccount(admin: { command(of: { query: string }): Promise<unknown> }, user: string, database: string) {
+  const drop = () => admin.command({ query: `DROP USER IF EXISTS ${user}` });
+  await drop();
+  await admin.command({ query: `CREATE USER ${user} IDENTIFIED BY 'reylo'` });
+  try {
+    await admin.command({ query: `GRANT ALL ON ${database}.* TO ${user}` });
+    await admin.command({ query: `GRANT SELECT ON system.dictionaries TO ${user}` });
+  } catch (e) {
+    await drop();
+    throw e;
+  }
+  const url = new URL(CLICKHOUSE!);
+  url.username = user;
+  url.password = "reylo";
+  url.pathname = `/${database}`;
+  return { url: `clickhouse+${url.href}`, drop };
+}
+
 /** A diagnostic the content mapper reports. */
 export type Diagnostic = { messageText: string; start: number; length: number; code: number };
 

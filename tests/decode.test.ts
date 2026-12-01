@@ -283,6 +283,15 @@ test("pg Client: a type created after Reylo read the catalog comes back decoded,
 test("pg: a client set up with binary: true is refused, before the query and if pg asks for a binary parser", async () => {
   const db = database();
   await assert.rejects(execute(pgClient(db, { binary: true }), built, { id: 1 }) as Promise<unknown>, /binary: true .*pg 8 reads wrong/);
+  // Whatever pg takes for true, on a client and a pool alike, and before pg is called: a write would
+  // otherwise commit and then report an error.
+  for (const binary of [true, 1, "true"] as boolean[]) {
+    const client = pgClient(db, { binary });
+    const pool = pgPool(db);
+    pool.options.binary = binary;
+    for (const c of [client, pool]) await assert.rejects(Promise.resolve().then(() => execute(c, built, { id: 1 })), /binary: true .*pg 8 reads wrong/);
+    assert.deepEqual([client.calls, pool.clients], [[], []], `binary: ${JSON.stringify(binary)} is refused before the query`);
+  }
   // pg.defaults.binary, which the client does not show: pg asks the table for the binary format.
   const sneaky = pgClient(db, { binary: true });
   Object.defineProperty(sneaky, "binary", { get: () => false });
@@ -439,6 +448,45 @@ test("postgres.js: .raw() and Reylo's text parsers, the rows built with the modu
   const [bare] = (await execute(postgresJs(db) as never, probe, { id: 1 })) as Record<string, unknown>[];
   assert.deepEqual(bare!.ROLES, declared.roles);
   await assert.rejects(execute(postgresJs(db, (r) => [...r, "ROW-TRANSFORMED"]) as never, built, { id: 1 }) as Promise<unknown>, /transform\.row rewrites every row/);
+});
+
+/** postgres.js's query from `from`: 4.1 has parsers() without transform(), and the app's transforms run on what they give. */
+function postgresJsQuery(db: Db, from: "4.1" | "4.2", calls: string[]) {
+  return {
+    typed: (value: unknown, type: number) => ({ value, type }),
+    unsafe: (text: string) => {
+      const answer = db.answer(text);
+      let keep: ((c: object, i: number) => (v: string) => unknown) | undefined;
+      let untransformed = false;
+      const columns = answer.fields.map((f) => ({ name: f.name, type: f.dataTypeID, parser: (v: string) => `app:${v}` }));
+      const query = {
+        raw: () => (calls.push("raw"), Promise.resolve(Object.assign(answer.raw.map((r) => r.map((v) => (v === null ? null : Buffer.from(v)))), { columns }))),
+        values: () => (calls.push("values"), query),
+        parsers: (f: typeof keep) => ((keep = f), calls.push("parsers"), query),
+        ...(from === "4.2" ? { transform: (on: boolean) => (calls.push(`transform(${on})`), (untransformed = on === false), query) } : {}),
+        then: (ok: (v: unknown) => unknown, no: (e: unknown) => unknown) =>
+          Promise.resolve()
+            .then(() => Object.assign(answer.raw.map((r) => r.map((v, i) => (v === null ? null : untransformed ? keep!(columns[i]!, i)(v) : `app:${v}`))), { columns }))
+            .then(ok, no),
+      };
+      return query;
+    },
+  };
+}
+
+test("postgres.js: from 4.2 each value is the server's text, past the app's types and transforms; before it, .raw()", async () => {
+  const calls: string[] = [];
+  const [row] = (await execute(postgresJsQuery(database(), "4.2", calls) as never, built, { id: 1 })) as Record<string, unknown>[];
+  same(row, declared);
+  assert.deepEqual([...new Set(calls)], ["values", "parsers", "transform(false)"]);
+  calls.length = 0;
+  const [bare] = (await execute(postgresJsQuery(database(), "4.2", calls) as never, probe, { id: 1 })) as Record<string, unknown>[];
+  assert.deepEqual(bare!.roles, declared.roles);
+  assert.deepEqual([...new Set(calls)], ["raw"], "a query with no columns names its rows from the result, so it keeps .raw(), and the app's names");
+  calls.length = 0;
+  const [old] = (await execute(postgresJsQuery(database(), "4.1", calls) as never, built, { id: 1 })) as Record<string, unknown>[];
+  same(old, declared);
+  assert.deepEqual([...new Set(calls)], ["raw"]);
 });
 
 test("Bun.sql: its values are given their kinds after the fact", async () => {

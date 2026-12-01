@@ -2590,18 +2590,13 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
 /// The keys of a set operation's rows. Without ALL every operator returns distinct rows, so the
 /// whole row is a key, where each column passes one table column through on both sides and the
 /// two are of one type ([`passed_through`]): the rows are distinct under the operation's collation,
-/// and so under any as strict. INTERSECT returns only rows of its left side, and EXCEPT a subset of
-/// them, with ALL or without, so those keep its keys, where each of their columns is its left
-/// side's column unchanged ([`unchanged`]). UNION ALL has none.
+/// and so under any as strict. A key of either side says nothing of the result: the operation
+/// compares its rows under the type and the collation both sides convert to, which may hold two
+/// of a key's values equal. UNION ALL has none.
 fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
-    use protobuf::SetOperation as Op;
     let mut keys = Vec::new();
-    let names = output_names(left);
-    if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-        let kept = |p: &Part| names.iter().flatten().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unchanged(left, right, at, dialect, trust, catalog));
-        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(kept)));
-    }
     if !s.all {
+        let names = output_names(left);
         let whole = || -> Option<Key> {
             names
                 .as_ref()?
@@ -2633,20 +2628,6 @@ fn passed_through(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dia
     (left_type.is_some() && left_type == ty(&other_relation, &other_column)).then_some(((relation, column), (other_relation, other_column)))
 }
 
-/// Whether output column `at` of a set operation is its left side's column unchanged: both sides
-/// pass a column of one type through ([`passed_through`]), and the right side's brings no
-/// nondeterministic collation the left side's lacks. Otherwise the operation may convert the left
-/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), or
-/// compare them under the right side's collation, which an implicit one takes over the default and
-/// under which two of them may be equal ('a' and 'A' under a case-insensitive one), and the left
-/// side's keys hold no more.
-fn unchanged(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
-    passed_through(left, right, at, dialect, trust, catalog).is_some_and(|((relation, column), (other_relation, other_column))| {
-        let deterministic = |r: &str, c: &str| relation_column_is_deterministic(catalog, r, c);
-        deterministic(&other_relation, &other_column) || !deterministic(&relation, &column)
-    })
-}
-
 /// The result keys of one rewritten SELECT: each set of output columns, by name, no two of its rows
 /// agree on all of, a NULL counting as equal to another NULL. `columns` are the statement's output
 /// columns in order, each with whether it may be NULL. Each key in output order, none inside
@@ -2655,8 +2636,7 @@ fn unchanged(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect,
 /// a type two of whose values may read alike.
 ///
 /// - Without ALL, UNION, INTERSECT and EXCEPT return distinct rows: the whole output is a key.
-///   INTERSECT and EXCEPT, with ALL or without, return only rows of their left side, which keep its
-///   keys. UNION ALL has none.
+///   No key of either side is one of the result's ([`set_keys`]). UNION ALL has none.
 /// - GROUP BY returns one row per group: its expressions, where each is an output column, are a key
 ///   (not under GROUPING SETS, ROLLUP or CUBE). A group of NULLs is one group, so the columns may be
 ///   NULL.
@@ -2699,20 +2679,8 @@ pub fn result_keys(sql: &str, trust: &Trust, catalog: &Catalog, columns: &[(Stri
 /// The keys of a SELECT's rows as [`result_keys`] reads them, each a list of output positions.
 fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(String, bool)]) -> Vec<Vec<usize>> {
     let whole: Vec<usize> = (0..columns.len()).collect();
-    if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        use protobuf::SetOperation as Op;
-        let mut keys = Vec::new();
-        if !s.all {
-            keys.push(whole);
-        }
-        // A set operation's columns are its left side's, by position and by name, where each is
-        // the left side's column unchanged ([`unchanged`]).
-        if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-            let scoped = catalog.scoped(s.with_clause.as_ref(), None);
-            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unchanged(left, right, at, Dialect::Postgres, trust, &scoped)));
-            keys.extend(kept.collect::<Vec<_>>());
-        }
-        return keys;
+    if s.larg.is_some() && s.rarg.is_some() {
+        return if s.all { Vec::new() } else { vec![whole] };
     }
     if !s.values_lists.is_empty() || s.into_clause.is_some() {
         return Vec::new();
@@ -4843,21 +4811,21 @@ mod tests {
             "select q.code from (select u.id, u.code, (row('x', 'y')::plain_pair).* from ck_u u except all select (row(1, 'a')::ci_pair).*, t.plain, t.plain as tail from ck_t t) q where q.code = 'a'",
             // A column list renames the second `code` alone, which a lookup by name would read as the first.
             "select q.code from (select u.code from ck_u u except all select s.chosen from (select t.plain as code, t.ci as code from ck_t t) s (plain, chosen)) q where q.code = 'a'",
+            // No key of either side is the result's, under any collation.
+            "select q.code from (select u.code from ck_u u except all select t.plain from ck_t t) q where q.code = 'a'",
+            "select q.ci from (select t.ci from ck_t t except all select u.code from ck_u u) q where q.ci = 'a'",
         ] {
             refused(at(sql), "", sql);
         }
         for sql in [
             // Without ALL the rows are distinct under the right side's collation, and so bytewise.
             "select q.code from (select u.code from ck_u u except select t.ci from ck_t t) q where q.code = 'a'",
-            "select q.code from (select u.code from ck_u u except all select t.plain from ck_t t) q where q.code = 'a'",
-            // A key under the collation itself holds under it, beside a side under the default.
-            "select q.ci from (select t.ci from ck_t t except all select u.code from ck_u u) q where q.ci = 'a'",
         ] {
             assert_eq!(at(sql), Ok(()), "{sql}");
         }
         let key_of = |sql: &str| result_keys(sql, &Trust::default(), &c, &[("code".to_string(), false)], &[true]);
         assert_eq!(key_of("select u.code from ck_u u except all select t.ci from ck_t t"), Vec::<Vec<String>>::new());
-        assert_eq!(key_of("select u.code from ck_u u except all select t.plain from ck_t t"), vec![vec!["code".to_string()]]);
+        assert_eq!(key_of("select u.code from ck_u u except all select t.plain from ck_t t"), Vec::<Vec<String>>::new());
     }
 
     fn at_most(sql: &str) -> Result<(), String> {
@@ -5588,8 +5556,8 @@ mod tests {
         assert_eq!(key_of("select distinct on (title) p.author_id as title, p.title as t from posts p", &[("title", false), ("t", true)]), key(&["title"]));
         assert_eq!(key_of("select p.title from posts p union select u.name from users u", &[("title", true)]), key(&["title"]));
         assert_eq!(key_of("select p.title from posts p union all select u.name from users u", &[("title", true)]), None);
-        assert_eq!(key_of("select p.id from posts p except all select u.id from users u", &[("id", false)]), key(&["id"]));
-        // A side converted to a common type may make two of its keys equal.
+        // A side's key is none of the result's: a common type or collation may make two of its values equal.
+        assert_eq!(key_of("select p.id from posts p except all select u.id from users u", &[("id", false)]), None);
         assert_eq!(key_of("select p.id from posts p except all select 0::float8 where false", &[("id", false)]), None);
         assert_eq!(key_of("select p.id from posts p except all select p.score from posts p", &[("id", false)]), None);
         assert_eq!(key_of("select * from (values (1), (1)) v (x)", &[("x", true)]), None);

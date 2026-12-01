@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
+import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { sqlModule } from "../src/loader.ts";
 import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, MYSQL, pgLive, mysqlLive, INDEX, MODULE, postgresDatabase, closeSessions, plain, mysqlDatabase, driver } from "./helpers.ts";
@@ -470,6 +471,60 @@ test("Postgres: rows that leave out different keys go in one insert, each such r
     await sql.end();
     await admin.unsafe(`drop database if exists ${name}`);
     await admin.end();
+  }
+});
+
+/** `sql` analyzed on `conn`, a live session: every query it needs is asked there, and each describe is a prepare there. */
+async function analyzedOn(conn: any, sql: string) {
+  const engine = await loadEngine("mysql");
+  const io: EngineIo = {
+    async describe(text) {
+      try {
+        const s = await conn.prepare(text);
+        const columns = s.statement.columns.map((c: any) => ({ name: c.name, type: c.columnType, flags: c.flags, charset: c.characterSet, length: c.columnLength, decimals: c.decimals, schema: c.schema, org_table: c.orgTable, org_name: c.orgName }));
+        const params = s.statement.parameters.map((c: any) => ({ type: c.columnType, flags: c.flags, charset: c.characterSet }));
+        await s.close();
+        return { kind: "mysql", columns, params };
+      } catch (e) {
+        throw Object.assign(new Error((e as Error).message), { code: String((e as { errno: number }).errno) });
+      }
+    },
+    async query(text, values) {
+      const [rows] = await conn.query({ sql: text, values, rowsAsArray: true });
+      return rows;
+    },
+  };
+  return await engine.analyze(sql, "mysql", io);
+}
+
+test("MySQL: a cast inside what the session reads as a string is sent as it is written, and one outside it is written as MySQL's, whatever the sql_mode", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_structured_strings");
+  const u = new URL(own.url);
+  const conn = await driver("mysql2/promise").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  // Each statement under a mode, the text the server is sent, and its row.
+  const cases: [mode: string, sql: string, sent: string, values: unknown[], row: unknown[]][] = [
+    ["NO_BACKSLASH_ESCAPES", "select 'a\\' as s, ':p::text' as t -- '", "select 'a\\' as s, ':p::text' as t -- '", [], ["a\\", ":p::text"]],
+    ["NO_BACKSLASH_ESCAPES", "select 'C:\\' as p, :id::int as n", "select 'C:\\' as p, CAST(? AS SIGNED) as n", [5], ["C:\\", 5]],
+    ["NO_BACKSLASH_ESCAPES", "select 'a\\' as s, ':r::rows(n int)' as t -- '", "select 'a\\' as s, ':r::rows(n int)' as t -- '", [], ["a\\", ":r::rows(n int)"]],
+    ["", "select ':p::text' as t, :id::int as n", "select ':p::text' as t, CAST(? AS SIGNED) as n", [5], [":p::text", 5]],
+    ["ANSI_QUOTES", "select 1 as \"a:p::text\\\", :id::int as n", "select 1 as \"a:p::text\\\", CAST(? AS SIGNED) as n", [5], [1, 5]],
+    ["ANSI_QUOTES", "select 1 as \"a:p::text\", :id::int as n", "select 1 as \"a:p::text\", CAST(? AS SIGNED) as n", [5], [1, 5]],
+  ];
+  try {
+    for (const [mode, sql, sent, values, row] of cases) {
+      await conn.query(`set session sql_mode = '${mode}'`);
+      const a = await analyzedOn(conn, sql);
+      assert.deepEqual(a.diagnostics, [], `${mode}: ${sql}`);
+      const [rows] = await conn.execute({ sql: a.rewritten.sql, rowsAsArray: true }, values);
+      assert.deepEqual(rows, [row], `${mode}: ${sql}`);
+      // The text the server was given, by its own record of this session's statement.
+      const [given] = await conn.query({ sql: "select sql_text from performance_schema.prepared_statements_instances where owner_thread_id = ps_current_thread_id() order by statement_id desc limit 1", rowsAsArray: true });
+      assert.deepEqual([a.rewritten.sql, given], [sent, [[sent]]], mode);
+    }
+  } finally {
+    await conn.end();
+    await closeSessions();
+    await own.drop();
   }
 });
 

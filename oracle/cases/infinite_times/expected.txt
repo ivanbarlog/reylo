@@ -1,0 +1,3 @@
+arrays.sql: many () -> { mixed: time?[], kept: time[], literals: time[], clocks: timetz(offset)[], texts: time[] }
+nested.sql: many () -> { spelled: time?[], nested: time[] }
+times.sql: many () -> { of_timestamp: time?, of_timestamptz: time?, zoned: timetz(offset)?, of_text: time, literal: time, clock: time, utc_clock: time, hour: time, utc_column: time?, each: time?[] }

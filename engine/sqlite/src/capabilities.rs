@@ -1,21 +1,19 @@
 //! What running a SQLite statement may do ([`Capabilities`]), an upper bound: the tables it reads
-//! and writes as SQLite resolved them, through views too, and, from the database's schema, the
-//! tables a foreign key's action writes, the `sqlite_sequence` an AUTOINCREMENT table's insert
-//! writes, and a trigger's body, which the engine does not read and so may touch any table.
+//! and writes as SQLite resolved them, through views too, the `sqlite_sequence` an AUTOINCREMENT
+//! table's insert writes and the code of a virtual table's module, as SQLite holds each table, and,
+//! from the database's schema, the tables a foreign key's action writes, and a trigger's body,
+//! which the engine does not read and so may touch any table.
 
-use crate::sqlite_tree::{Node, Sel, Tree};
+use crate::sqlite_tree::{Node, PragmaInfo, Sel, Tree};
 use reylo_engine_core::api::{Analysis, Scope};
 use crate::host::Host;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::types::{Access, Capabilities, CapabilityTables, StatementKind};
 use serde_json::Value;
 
-/// One row `('trigger', table)` for each trigger, `('autoincrement', table)` for each table with an
-/// AUTOINCREMENT key, `('virtual', table, sql)` for each virtual table, and `('key', child, parent,
-/// on update, on delete)` for each foreign key.
+/// One row `('trigger', table)` for each trigger, and `('key', child, parent, on update, on
+/// delete)` for each foreign key.
 pub const SCHEMA_QUERY: &str = "select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
-    union all select 'autoincrement', name, null, null, null from sqlite_schema where type = 'table' and sql like '%autoincrement%' \
-    union all select 'virtual', name, lower(sql), null, null from sqlite_schema where type = 'table' and sql like 'create virtual table%' \
     union all select 'key', m.name, f.\"table\", f.on_update, f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'";
 
 /// SQLite's own functions, as its core, its date and time, math, JSON, window and aggregate
@@ -56,6 +54,21 @@ pub fn of_statement(t: &Tree) -> Capabilities {
     if let Some(dml) = &t.dml {
         capabilities.touch(dml.table.clone(), Access::Write);
     }
+    // A virtual table of a module the application registers runs code the engine does not read;
+    // a write to one SQLite builds in writes the tables that hold its index, which the statement
+    // does not name.
+    if t.virtual_tables.values().any(|m| !BUILT_IN_MODULES.iter().any(|b| b.eq_ignore_ascii_case(m))) {
+        unread(&mut capabilities);
+    }
+    if let Some(dml) = &t.dml {
+        if t.virtual_tables.contains_key(&dml.table) {
+            capabilities.unknown_tables();
+        }
+        // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
+        if dml.kind == "insert" && t.tables.get(&dml.table).is_some_and(|info| info.autoincrement) {
+            capabilities.touch("sqlite_sequence", Access::Write);
+        }
+    }
     for f in &functions {
         let name = f.to_ascii_lowercase();
         if name == "load_extension" {
@@ -85,42 +98,23 @@ const SCHEMA_PRAGMAS: &[&str] = &[
 /// The PRAGMAs among them that take a table or an index to describe, in parentheses.
 const TABLE_ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list"];
 
-/// A PRAGMA's name, lowercased and its schema left off: `integrity_check` in
-/// `PRAGMA main.integrity_check(t)`.
-fn pragma_name(sql: &str) -> String {
-    // Past the comments before the statement, which may hold the word itself.
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(line) = rest.strip_prefix("--") {
-            rest = line.split_once('\n').map_or("", |(_, after)| after).trim_start();
-        } else if let Some(block) = rest.strip_prefix("/*") {
-            rest = block.split_once("*/").map_or("", |(_, after)| after).trim_start();
-        } else {
-            break;
-        }
-    }
-    let lower = rest.to_ascii_lowercase();
-    let after = lower.strip_prefix("pragma").unwrap_or("").trim_start();
-    let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
-    name.rsplit('.').next().unwrap_or("").to_string()
-}
-
-/// What a command (DDL, a PRAGMA, a transaction's control) does, by its first keyword.
-pub fn of_command(sql: &str, kind: &str) -> Capabilities {
+/// What a command (DDL, a PRAGMA, a transaction's control) does, by its first keyword, and for a
+/// PRAGMA, by its name and whether it is given a value, as SQLite read them (`pragma`).
+pub fn of_command(sql: &str, kind: &str, pragma: Option<&PragmaInfo>) -> Capabilities {
     let mut capabilities = Capabilities::default();
     match kind {
         "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => capabilities.transaction = true,
         "pragma" => {
-            let name = pragma_name(sql);
+            let name = pragma.map_or("", |p| p.name.as_str());
             // A value sets something: on the connection (`foreign_keys`), or in the file
             // (`user_version`, `journal_mode`); a table to describe is no value.
-            let sets = sql.contains('=') || sql.contains('(') && !TABLE_ARGUMENT_PRAGMAS.contains(&name.as_str());
+            let sets = pragma.is_some_and(|p| p.value) && !TABLE_ARGUMENT_PRAGMAS.contains(&name);
             capabilities.session = sets;
             capabilities.ddl = sets;
             // Any PRAGMA but one of a setting or the schema may read every table's rows
             // (`integrity_check`, `foreign_key_check`) or change the file (`optimize`, which may run
             // ANALYZE, `wal_checkpoint`, `incremental_vacuum`), with or without an argument.
-            if !SCHEMA_PRAGMAS.contains(&name.as_str()) {
+            if !SCHEMA_PRAGMAS.contains(&name) {
                 capabilities.ddl = true;
                 capabilities.unknown_tables();
             }
@@ -160,17 +154,14 @@ fn vacuums_into(sql: &str) -> bool {
 /// The modules SQLite builds in, whose virtual tables run no code of the application's.
 const BUILT_IN_MODULES: &[&str] = &["fts3", "fts4", "fts5", "rtree", "rtree_i32", "geopoly"];
 
-/// The statement's capabilities, with what the database's schema adds: a trigger on a table it
-/// writes runs code the engine does not read, and so does a virtual table of a module the
-/// application registers; a write to a built-in virtual table writes the tables that hold its index,
-/// which the statement does not name; a foreign key's action writes the table that refers to it,
-/// and its check reads the other side; an AUTOINCREMENT table's insert counts in `sqlite_sequence`.
+/// The statement's capabilities, with what the database's schema adds to a write: a trigger on a
+/// table it writes runs code the engine does not read; a foreign key's action writes the table
+/// that refers to it, and its check reads the other side.
 pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let Some(mut capabilities) = analysis.capabilities.clone() else { return Some(None) };
     let CapabilityTables::Named(tables) = &capabilities.tables else { return Some(Some(capabilities)) };
     let written: Vec<String> = tables.iter().filter(|(_, access)| **access == Access::Write).map(|(name, _)| name.clone()).collect();
-    let named: Vec<String> = tables.keys().cloned().collect();
-    if named.is_empty() {
+    if written.is_empty() {
         return Some(Some(capabilities));
     }
     let Ok(rows) = host.query(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
@@ -180,24 +171,6 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let text = |row: &Vec<Value>, k: usize| row.get(k).and_then(Value::as_str).map(str::to_ascii_lowercase);
     let tagged = |tag: &'static str| rows.iter().filter(move |row| row.first().and_then(Value::as_str) == Some(tag));
     let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-    for row in tagged("virtual") {
-        let (Some(table), Some(sql)) = (text(row, 1), text(row, 2)) else { continue };
-        if !named.iter().any(|n| is(n, &table)) {
-            continue;
-        }
-        let module = sql.split_once(" using ").map(|(_, rest)| rest.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string()).unwrap_or_default();
-        if !BUILT_IN_MODULES.contains(&module.as_str()) {
-            unread(&mut capabilities);
-            return Some(Some(capabilities));
-        }
-        if written.iter().any(|w| is(w, &table)) {
-            capabilities.unknown_tables();
-            return Some(Some(capabilities));
-        }
-    }
-    if written.is_empty() {
-        return Some(Some(capabilities));
-    }
     // An INSERT changes no key a foreign key refers to but as a REPLACE, which deletes the row it
     // conflicts with (`INSERT OR REPLACE`, `REPLACE`, or a key the table declares ON CONFLICT
     // REPLACE, as SQLite parsed it), or an upsert's UPDATE; a delete and an update may, and a key's
@@ -205,10 +178,6 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let insert = analysis.kind == Some(StatementKind::Insert);
     let cascades = !insert || crate::sqlite::may_cascade(analysis, host)?;
     let acts = |action: Option<String>| action.is_some_and(|a| matches!(a.as_str(), "cascade" | "set null" | "set default"));
-    // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
-    if insert && written.iter().any(|w| tagged("autoincrement").any(|row| text(row, 1).is_some_and(|t| is(&t, w)))) {
-        capabilities.touch("sqlite_sequence", Access::Write);
-    }
     let mut reached: Vec<String> = Vec::new();
     let mut queue = written;
     while let Some(table) = queue.pop() {

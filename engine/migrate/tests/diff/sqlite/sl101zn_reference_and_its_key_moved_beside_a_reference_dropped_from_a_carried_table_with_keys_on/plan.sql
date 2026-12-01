@@ -18,7 +18,3 @@ drop table a;
 alter table new_a rename to a;
 alter table new_c rename to c;
 alter table new_z rename to z;
-create table new_c (id integer primary key, code int references a (id), zid int not null, bid int references b (code));
-insert into new_c (id, code, zid, bid) select id, code, zid, bid from c;
-drop table c;
-alter table new_c rename to c;

@@ -10,8 +10,8 @@
 // cardinality as `.run()` does. One thing `.run()` does needs its client, and a Standard Query,
 // which has none, does not do it: on MySQL it keeps a DATETIME's, TIMESTAMP's or TIME's fraction
 // digits as the driver read them, which are the column's own over the text protocol, while
-// mysql2's binary protocol drops trailing zeros (`.000`) that `.run()` writes back from the
-// column's metadata. A ClickHouse query alone maps no values: it binds none in a list and reads
+// mysql2's binary protocol drops, before 3.25, trailing zeros (`.000`) that `.run()` writes back
+// from the column's metadata. A ClickHouse query alone maps no values: it binds none in a list and reads
 // none raw, so its `encode`, `decode` and `output` throw and it has no `columns` (`standardQuery`).
 import { codecsOf, compile, jsonNumbersOf, rawStatement, sentText, type Dialect, type QueryModule } from "./execute.ts";
 import type { StandardTypedV1 } from "./standard.ts";

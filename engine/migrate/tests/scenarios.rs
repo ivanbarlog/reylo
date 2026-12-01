@@ -5540,11 +5540,61 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     p.file("20991230000002_counts_rows.sql", "insert into counts values (1, 1), (2, 2);");
     p.relock();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
-    p.file("20991231000000_by_hand_keys.sql", "alter table counts enable keys;");
+    let mut tries = vec![("enable", "alter table counts enable keys;".to_string(), "counts", Some("counts")), ("rename_enable", "alter table counts rename to tallies, enable keys;".to_string(), "tallies", Some("counts"))];
+    tries.extend([("disable", "disable keys", "counts"), ("rename_to", "rename to tallies", "tallies"), ("rename_as", "rename as tallies", "tallies"), ("rename", "rename tallies", "tallies"), ("last", "enable keys, disable keys", "counts")].map(|(name, change, after)| (name, format!("alter table counts {change};"), after, None)));
+    // No other engine rebuilds: InnoDB and MEMORY answer that they have nothing to enable.
+    // Nor does MyISAM where its keys are already active.
+    let cache = "create table cache (id int not null, primary key (id)) engine=memory;\ncreate table calm (id int not null, v int, primary key (id), key (v)) engine=myisam;";
+    p.schema(&format!("{users}{counts}\n{cache}\n"));
+    for (n, table) in cache.lines().enumerate() {
+        p.file(&format!("2099123000000{}_cache.sql", n + 3), table);
+    }
+    p.file("20991230000005_calm_rows.sql", "insert into calm values (1, 1), (2, 2);");
     p.relock();
-    p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"_by_hand_keys\.sql\n      ! It blocks reads and writes to counts while it reads every row");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    tries.extend([("innodb", "alter table users enable keys;".to_string(), "counts", None), ("memory", "alter table cache enable keys;".to_string(), "counts", None), ("active", "alter table calm enable keys;".to_string(), "counts", None), ("active_last", "alter table calm disable keys, enable keys;".to_string(), "counts", None)]);
+    for (name, change, after, warns) in tries {
+        p.schema(&format!("{users}{}\n{cache}\n", counts.replace("table counts", &format!("table {after}"))));
+        let file = format!("20991231000000_by_hand_{name}.sql");
+        p.file(&file, &change);
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{name}: {}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&file), "{name}: {said}");
+        match warns {
+            Some(table) => assert!(said.contains(&format!("{file}\n      ! It blocks reads and writes to {table} while it reads every row")), "{name}: {said}"),
+            None => assert!(!said.contains(&format!("{file}\n      !")), "{name}: {said}"),
+        }
+        std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
+    }
+}
+
+/// A change under `lock tables` that MySQL can't make instantly for InnoDB's limits on a row's fields
+/// (4158) and size (4157) rebuilds the table, so the dry run says what it blocks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let fields = |drop: &str, add: &str| format!("create table wide (id int not null, {}{add}, primary key (id));\n", (1..1017).map(|n| format!("c{n} int")).filter(|c| *c != format!("{drop} int")).collect::<Vec<_>>().join(", "));
+    let row = |last: &str| format!("create table big (id int not null, {}, {last} char(250), primary key (id)) default character set latin1;\n", (0..30).map(|n| format!("c{n} char(255)")).collect::<Vec<_>>().join(", "));
+    let base = [fields("", ""), row("d")].concat();
+    p.schema(&base);
+    for (n, table) in [fields("", ""), row("d")].iter().enumerate() {
+        p.file(&format!("2026010100000{n}_base.sql"), table);
+    }
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    for (table, change, schema) in [("wide", "add column x int, drop column c5", [fields("c5", ", x int"), row("d")].concat()), ("big", "add column e char(250), drop column d", [fields("", ""), row("e")].concat())] {
+        let file = format!("20991231000000_{table}.sql");
+        p.schema(&schema);
+        p.file(&file, &format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;"));
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{table}: {}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&format!("! It blocks reads and writes to {table} while it reads every row")), "{table}: {said}");
+        std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
+    }
 }
 
 mod adversarial {
