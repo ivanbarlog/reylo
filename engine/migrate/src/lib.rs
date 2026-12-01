@@ -219,7 +219,7 @@ mod tests {
         let read = |e: &super::Error| (e.code.clone().unwrap_or_default(), e.timed_out(), e.waited_for_a_lock());
         let table = format!("reylo_codes_{}", std::process::id());
         if let Ok(url) = std::env::var("REYLO_TEST_PG") {
-            let (mut a, mut b) = (Db::Postgres(open_postgres(&url).await.unwrap()), Db::Postgres(open_postgres(&url).await.unwrap()));
+            let (mut a, mut b) = (Db::Postgres(open_postgres(&url).await.unwrap(), false), Db::Postgres(open_postgres(&url).await.unwrap(), false));
             b.exec(&format!("create table {table} (id int); set statement_timeout = 100; set lock_timeout = 0")).await.unwrap();
             assert_eq!(read(&b.rows("select pg_sleep(20)::text as n").await.unwrap_err()), ("57014".into(), true, false));
             a.exec(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap();

@@ -12652,7 +12652,7 @@ mod tests {
         let name = format!("reylo_reads_{}", std::process::id());
         let mut servers = Vec::new();
         if let Ok(url) = std::env::var("REYLO_TEST_PG") {
-            let mut db = Db::Postgres(open_postgres(&url).await.unwrap());
+            let mut db = Db::Postgres(open_postgres(&url).await.unwrap(), false);
             db.exec(&format!("create sequence {name}")).await.unwrap();
             servers.push((db, format!("select nextval('{name}')"), format!("drop sequence {name}")));
         }
