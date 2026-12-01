@@ -9463,58 +9463,14 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             where c.relkind in ('v', 'm') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
-    // The table columns each view reads, by their names now, after the renames ran.
-    let reads = db
-        .rows(
-            r"select distinct format('%I.%I', vn.nspname, v.relname) as rel, format('%I.%I', tn.nspname, t.relname) || '.' || quote_ident(ta.attname) as source
-            from pg_depend d join pg_rewrite r on r.oid = d.objid join pg_class v on v.oid = r.ev_class join pg_namespace vn on vn.oid = v.relnamespace
-            join pg_class t on t.oid = d.refobjid join pg_namespace tn on tn.oid = t.relnamespace join pg_attribute ta on ta.attrelid = t.oid and ta.attnum = d.refobjsubid
-            where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0 and v.relkind in ('v', 'm') and v.oid <> t.oid",
-        )
-        .await?;
-    // Each view column of a renamed column's name, on a view that reads that column, with every name
-    // the renames give it: two columns the view reads, of that name, renamed apart leave it
-    // ambiguous, and the view is made again as the plan writes it. A view column renamed so is a
-    // renamed column in turn, for each view that reads it, until none follows.
-    // `(source, old, new)`: the column a view reads, by its name now, and the rename it follows.
-    let mut pending: Vec<(String, String, String)> = renamed.iter().map(|(old, new_id)| (new_id.strip_prefix("column ").unwrap_or(new_id).to_string(), bare(old), bare(new_id))).collect();
-    let mut done: Vec<(String, String)> = Vec::new();
-    // A view's columns renamed to one name, as two it reads by different paths may be, leave it to be
-    // made again: the second rename would fail, with the first in place on a database that commits each.
-    let mut taken: Vec<(String, String)> = Vec::new();
-    while !pending.is_empty() {
-        let mut follow: Vec<(String, &str, String, Vec<String>)> = Vec::new();
-        for (source, old, new) in pending.drain(..) {
-            let reads_it = |rel: &str| reads.iter().any(|r| r.text("rel") == rel && r.text("source") == source);
-            for v in views.iter().filter(|v| quote_ident(v.text("name")) == old && reads_it(v.text("rel"))) {
-                let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
-                let id = format!("{word} {rel}");
-                let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
-                if !differs || done.iter().any(|(r, o)| r == rel && *o == old) || views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
-                    continue;
-                }
-                match follow.iter_mut().find(|(r, _, o, _)| r.as_str() == rel && o.as_str() == old) {
-                    Some((_, _, _, names)) => {
-                        if !names.iter().any(|n| *n == new) {
-                            names.push(new.clone());
-                        }
-                    }
-                    None => follow.push((rel.to_string(), word, old.clone(), vec![new.clone()])),
-                }
-            }
-        }
-        let claimed: Vec<(String, String)> = follow.iter().filter_map(|(rel, _, _, names)| match names.as_slice() { [new] => Some((rel.clone(), new.clone())), _ => None }).collect();
-        for (rel, word, old, names) in follow {
-            done.push((rel.clone(), old.clone()));
-            if let [new] = names.as_slice() {
-                let at = (rel.clone(), new.clone());
-                if claimed.iter().filter(|c| **c == at).count() > 1 || taken.contains(&at) {
-                    continue;
-                }
-                taken.push(at);
+    for (old, new) in renamed {
+        let (old, new) = (bare(old), bare(new));
+        for v in views.iter().filter(|v| quote_ident(v.text("name")) == old) {
+            let (rel, word) = (v.text("rel"), if v.text("kind") == "m" { "materialized view" } else { "view" });
+            let id = format!("{word} {rel}");
+            let differs = now.objects.get(&id).zip(target.schema.objects.get(&id)).is_some_and(|(a, b)| a.def != b.def);
+            if differs && !views.iter().any(|w| w.text("rel") == rel && quote_ident(w.text("name")) == new) {
                 out.push(format!("alter {word} {rel} rename column {old} to {new}"));
-                // The views that read this one's column read it by its name until the rename runs.
-                pending.push((format!("{rel}.{old}"), old.clone(), new.clone()));
             }
         }
     }
@@ -9576,7 +9532,9 @@ async fn columns_renamed_first(db: &mut Db, plan: &crate::diff::Plan, current: &
     }
     let mut now = crate::diff::read(db).await?;
     let following = following_renames(db, &now, target, &first).await?;
-    if !following.is_empty() && run_or_undo(db, &sql(&following), live).await? {
+    // Not on Aurora DSQL, where what runs stays: one of them failing would leave the others in place,
+    // so the views they follow are made again as the plan writes them.
+    if !following.is_empty() && !db.is_dsql() && run_or_undo(db, &sql(&following), live).await? {
         ran.extend(following);
         now = crate::diff::read(db).await?;
     }

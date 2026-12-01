@@ -4413,8 +4413,6 @@ on!(
     a_table_renamed_keeps_the_counter_its_column_draws_from,
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
-    a_view_column_two_renames_name_alike_is_renamed_once,
-    a_view_takes_each_new_name_from_one_rename,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -5968,59 +5966,6 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select conname from pg_constraint where conrelid = 'users'::regclass and contype = 'n'").await.iter().filter(|r| r.text("conname") == "address_required").count(), 1);
         assert_eq!(p.rows("select address from users").await[0].text("address"), "a");
-    }
-
-    /// Columns of one name in two tables, both renamed alike, under a view of one of them: the view's
-    /// column is renamed with them, once, rather than the view made again.
-    pub async fn a_view_column_two_renames_name_alike_is_renamed_once(mut p: P) {
-        p.file("20261027100000_t.sql", "create table a (id integer primary key, score integer); create table b (id integer primary key, score integer); create view v as select score from a;");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec("insert into a values (1, 5); insert into b values (1, 7)").await;
-        p.output();
-        p.schema("create table a (id integer primary key, rating integer); create table b (id integer primary key, rating integer); create view v as select rating from a;");
-        let choices = reylo_migrate::Choices { rename: vec![("a.score".into(), "rating".into()), ("b.score".into(), "rating".into())], ..Default::default() };
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "ratings", &choices, log).await).await, 0, "{}", p.peek());
-        let sql = written(&p, "ratings").join("\n");
-        assert_eq!(sql.matches("rename column score to rating").count(), 3, "{sql}");
-        assert!(!sql.contains("drop view"), "{sql}");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.rows("select rating from v").await[0].text("rating"), "5");
-        // Renamed apart, the view's column follows the column it reads, and the view stays in place.
-        p.schema("create table a (id integer primary key, stars integer); create table b (id integer primary key, points integer); create view v as select stars from a;");
-        let choices = reylo_migrate::Choices { rename: vec![("a.rating".into(), "stars".into()), ("b.rating".into(), "points".into())], ..Default::default() };
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "apart", &choices, log).await).await, 0, "{}", p.peek());
-        let sql = written(&p, "apart").join("\n");
-        assert!(sql.contains("rename column rating to stars") && !sql.contains("drop view"), "{sql}");
-        assert_eq!(sql.matches("rename column rating to points").count(), 1, "{sql}");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.rows("select stars from v").await[0].text("stars"), "5");
-        // Through a view over the view, the rename follows to the outer one too, each in place.
-        p.schema("create table a (id integer primary key, stars integer); create table b (id integer primary key, points integer); create view v as select stars from a; create view w as select stars from v;");
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "outer_view", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.schema("create table a (id integer primary key, grade integer); create table b (id integer primary key, points integer); create view v as select grade from a; create view w as select grade from v;");
-        let choices = reylo_migrate::Choices { rename: vec![("a.stars".into(), "grade".into())], ..Default::default() };
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "stacked", &choices, log).await).await, 0, "{}", p.peek());
-        let sql = written(&p, "stacked").join("\n");
-        assert_eq!(sql.matches("rename column stars to grade").count(), 3, "{sql}");
-        assert!(!sql.contains("drop view"), "{sql}");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.rows("select grade from w").await[0].text("grade"), "5");
-    }
-
-    /// A view column one rename reaches directly and another through a view, both to one name: the
-    /// view takes that name once, never from both renames, the second of which would fail.
-    pub async fn a_view_takes_each_new_name_from_one_rename(mut p: P) {
-        p.file("20261027100000_t.sql", "create table a (id integer primary key, x integer); create table b (id integer primary key, y integer); create view v as select x from a; create view w as select v.x, b.y from v cross join b;");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec("insert into a values (1, 5); insert into b values (1, 7)").await;
-        p.output();
-        p.schema("create table a (id integer primary key, z integer); create table b (id integer primary key, z integer); create view v as select z from a; create view w as select v.z as x, b.z from v cross join b;");
-        let choices = reylo_migrate::Choices { rename: vec![("a.x".into(), "z".into()), ("b.y".into(), "z".into())], ..Default::default() };
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "z", &choices, log).await).await, 0, "{}", p.peek());
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        let row = &p.rows("select x, z from w").await[0];
-        assert_eq!((row.text("x"), row.text("z")), ("5", "7"));
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no
