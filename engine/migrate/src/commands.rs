@@ -9446,6 +9446,13 @@ async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> 
     Ok(false)
 }
 
+/// Whether a statement [`following_renames`] wrote renames a view's or a materialized view's column.
+#[cfg(feature = "cli")]
+fn renames_a_view(statement: &str) -> bool {
+    let lower = statement.trim_start().to_ascii_lowercase();
+    lower.starts_with("alter view ") || lower.starts_with("alter materialized view ")
+}
+
 /// What follows the column renames `renamed` (each an old column's id and the new one's) once they
 /// ran on `db`, which then reads as `now`, as statements, where the target names it after the new
 /// column: a view's or a materialized view's column of the old column's name, which the server
@@ -9532,9 +9539,11 @@ async fn columns_renamed_first(db: &mut Db, plan: &crate::diff::Plan, current: &
     }
     let mut now = crate::diff::read(db).await?;
     let following = following_renames(db, &now, target, &first).await?;
-    // Not on Aurora DSQL, where what runs stays: one of them failing would leave the others in place,
-    // so the views they follow are made again as the plan writes them.
-    if !following.is_empty() && !db.is_dsql() && run_or_undo(db, &sql(&following), live).await? {
+    // On Aurora DSQL, where what runs stays, a view's rename is left out, since one failing would leave
+    // the others in place: the views are made again as the plan writes them. A sequence's rename stays,
+    // since making a sequence again would start its counter over.
+    let following: Vec<String> = if db.is_dsql() { following.into_iter().filter(|s| !renames_a_view(s)).collect() } else { following };
+    if !following.is_empty() && run_or_undo(db, &sql(&following), live).await? {
         ran.extend(following);
         now = crate::diff::read(db).await?;
     }
