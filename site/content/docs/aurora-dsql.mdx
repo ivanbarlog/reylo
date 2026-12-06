@@ -156,9 +156,91 @@ What that needs:
 - Each command makes two or three, and builds each `async` index in each. So `reylo migrate new` and `dev` take about two minutes, where Postgres takes seconds.
 - Clusters count against your region's quota, 20 by default.
 
-Deploys and status checks make no shadow, so a deploy role needs `dsql:DbConnectAdmin` alone.
+Deploys and status checks make no shadow, so a deploy role needs `dsql:DbConnectAdmin` alone ([IAM policies](#iam-policies)).
 
 Introspection writes the schema only as Reylo's own SQL, checked on a shadow cluster. It can't fall back on `pg_dump`, which DSQL refuses.
+
+## IAM policies
+
+Three identities touch a cluster, each with its own policy. Replace the placeholders with your region, account and cluster:
+
+```json tab="Deploy"
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "dsql:DbConnectAdmin",
+      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/<cluster-id>"
+    }
+  ]
+}
+```
+
+```json tab="Development"
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "dsql:DbConnectAdmin",
+      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/<cluster-id>"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["dsql:CreateCluster", "dsql:TagResource"],
+      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["dsql:GetCluster", "dsql:DeleteCluster", "dsql:DbConnectAdmin"],
+      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/reylo": "shadow" } }
+    }
+  ]
+}
+```
+
+```json tab="Application"
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "dsql:DbConnect",
+      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/<cluster-id>"
+    }
+  ]
+}
+```
+
+Deploy is for a pipeline, which runs `reylo migrate deploy` and `status`. Development is for a person, who also makes [shadow clusters](#shadow-clusters). Application is for the role your code runs as, which signs in as a database role.
+
+## Database roles
+
+Each IAM role of an application maps to a database role, which an administrator makes outside the migrations:
+
+```sql
+create role app_read with login;
+aws iam grant app_read to 'arn:aws:iam::<account-id>:role/<application-role>';
+grant select on users to app_read;
+```
+
+A shadow cluster has no `app_read`, so a migration can't grant to it. List the role under `migrate.exclude`, and Reylo leaves its privileges out of every check:
+
+```yaml title=".reylo.yaml"
+migrate:
+  exclude:
+    roles: [app_read, app_readwrite]
+```
+
+A privilege granted to any other role is still a change made outside the migrations.
+
+Grant on named tables. A grant on every table of the schema reaches `__reylo_migrations` too. A role that may write it can change which migrations ran, so take the privileges back:
+
+```sql
+revoke all on __reylo_migrations from app_read, app_readwrite;
+```
 
 ## Limits
 
