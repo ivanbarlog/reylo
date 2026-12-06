@@ -11416,7 +11416,7 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
     };
     // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
     if db.is_dsql() {
-        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.")));
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.").fix("Write schema.sql by hand, then make a migration for each statement", &["reylo migrate new <name>"])));
     }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
