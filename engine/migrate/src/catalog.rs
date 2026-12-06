@@ -246,7 +246,7 @@ fn pg_tool_table(c: &str) -> String {
 }
 
 /// The schemas another tool keeps for itself in a Postgres database, as a condition on the schema's
-/// name, `n.nspname`, which [`PG_USER_NS`] leaves out with all they hold: Hasura's `hdb_catalog` (and
+/// name, `n.nspname`, which [`user_ns`] leaves out with all they hold: Hasura's `hdb_catalog` (and
 /// `hdb_views`, which Hasura 1 kept), Neon's `neon_migration` and the `neon` schema of its extension,
 /// Bucardo's `bucardo`, a Slony cluster's `_<cluster>`, and Zero's: its app's schema, each shard's
 /// `<app>_<n>`, and the shard's `/cdc` and `/cvr`. Each but Hasura's is told by what it holds, since
@@ -263,14 +263,15 @@ macro_rules! pg_tool_schema {
           or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'replicas')
           or exists (select 1 from pg_namespace tz where tsch.nspname in (tz.nspname || '/cdc', tz.nspname || '/cvr')
             and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'replicas'))
-          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))
-          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n')))"
+          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))"
     };
 }
 
 /// Whether the schema named by `nspname`, an expression, is another tool's ([`pg_tool_schema`]).
 pub(crate) fn pg_tool_schema(nspname: &str) -> String {
-    pg_tool_schema!().replace("n.nspname", nspname)
+    // The text leaves its parenthesis open, for the project's own schemas to come after.
+    let tools = pg_tool_schema!().replace("n.nspname", nspname);
+    format!("{tools} or {})", crate::exclude::pg_named("schemas", nspname))
 }
 
 /// Whether the `pg_class` row `c`, in the schema `n` (its `pg_namespace` row), is a relation every
@@ -386,9 +387,10 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
     if db.dialect() != Dialect::Postgres {
         return Ok(Vec::new());
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
-            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {} and {}
+            "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
               and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
@@ -795,20 +797,23 @@ fn json(text: &str) -> String {
 
 /// The schemas of a Postgres database that no platform owns and no history table keeps, by name.
 pub async fn user_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let rows = db.rows(&format!("select n.nspname as name from pg_namespace n where {ns} and {} and {} order by 1", not_platform_schema("n"), pg_not_history_schema("n"))).await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
-pub(crate) const PG_USER_NS: &str = concat!(
-    r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ",
-    pg_tool_schema!()
-);
+/// The condition for a schema `n` that is no system's and no other tool's, by name.
+pub(crate) fn user_ns() -> String {
+    pg_user_ns("n.nspname")
+}
 
-/// [`PG_USER_NS`] of the schema `nspname` names, an expression: a temporary schema's objects are its
+/// [`user_ns`] of the schema `nspname` names, an expression: a temporary schema's objects are its
 /// session's, and gone when it ends, so no fingerprint a run stores may hold them.
 pub(crate) fn pg_user_ns(nspname: &str) -> String {
-    PG_USER_NS.replace("n.nspname", nspname)
+    format!(
+        r"({nspname} not in ('pg_catalog', 'information_schema') and {nspname} not like 'pg\_toast%' and {nspname} not like 'pg\_temp%' and not {})",
+        pg_tool_schema(nspname)
+    )
 }
 
 /// Whether the statistics object `x` (a `pg_statistic_ext` row) is on a table every read keeps: on no
@@ -996,6 +1001,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
             "select pg_get_userbyid(c.relowner)::text as owner,
@@ -1003,7 +1009,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
               case when n.nspname = 'public' then quote_ident(c.relname) else format('%I.%I', n.nspname, c.relname) end as name,
               format('%I.%I', n.nspname, c.relname) as qualified
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {PG_USER_NS} and {} and {} and {} and {}
+            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {user_ns} and {} and {} and {} and {}
               and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
             order by 1, n.nspname <> 'public', 3",
             pg_not_history("c"),
@@ -1463,7 +1469,7 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
 
 fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
@@ -2192,7 +2198,7 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let user_casts = user_cast(db.is_dsql(), "x");
     let made_with = |table: &str| format!("not exists (select 1 from pg_depend dep where dep.classid = '{table}'::regclass and dep.objid = x.oid and dep.deptype = 'i')");
     let in_ns = |table: &str, nsp: &str, owner: &str| format!("select '{table}'::regclass as classid, x.oid as objid from {table} x join pg_namespace n on n.oid = x.{nsp} where {ns} and {} and {}", not_extension(table, "x"), not_platform(&format!("x.{owner}")));
@@ -2270,7 +2276,7 @@ pub(crate) fn runner() -> String {
 /// relation's own row type), schemas, collations, publications and foreign servers; none an
 /// extension or a platform owns, and no history table's or another tool's.
 pub(crate) fn owned_objects() -> String {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let kept_x = on_a_kept_table("x");
     [
         // A sequence a column owns (`serial`) has its table's owner, and moves with it; a partition

@@ -685,11 +685,7 @@ fn mysql_row(row: &mysql_async::Row) -> Row {
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
     let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))?;
-    // What the running command leaves out, for the catalog's queries on this session to read.
     let exclude = crate::exclude::current();
-    if let Some(set) = crate::exclude::pg_settings(&exclude, false) {
-        client.batch_execute(&set).await.map_err(pg_error)?;
-    }
     if crate::exclude::may_leave_out_partitions(&exclude) {
         let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
         let named: Vec<(String, String)> = rows.iter().map(|r| (r.get::<_, String>("part"), r.get::<_, String>("root"))).collect();
@@ -1732,7 +1728,8 @@ impl Owned {
 /// server, often the target's own, is given one only by whoever runs it.
 #[cfg(feature = "cli")]
 async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, version: i64) -> Result<Owned, Error> {
-    use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, PG_USER_NS, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
+    use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, user_ns, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
+    let user_ns = user_ns();
     let named = PLATFORM_ROLES.iter().map(|r| literal(r)).collect::<Vec<_>>().join(", ");
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
@@ -1743,7 +1740,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
             select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0 from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
             union all
             select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where p.prokind in ('f', 'p') and {PG_USER_NS} and {} and {} and {}
+              where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
             theirs("n.nspowner"),
             not_extension("pg_namespace", "n"),

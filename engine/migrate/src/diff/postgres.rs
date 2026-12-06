@@ -8,7 +8,7 @@
 //! the two, since the server's rendering of an expression is not always one it reads back to itself.
 
 use super::{Alterer, Change, Kind, Object, Schema, TypeClass};
-use crate::catalog::{not_extension, not_platform, not_platform_schema, pg_not_history, pg_not_history_schema, project_extension, project_relation, PG_USER_NS};
+use crate::catalog::{not_extension, not_platform, not_platform_schema, pg_not_history, pg_not_history_schema, project_extension, project_relation};
 use crate::db::{Db, Row};
 use crate::{Dialect, Error};
 use regex::Regex;
@@ -289,8 +289,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     // in no schema (an extension, a cast, a publication, an event trigger, a foreign server) is.
     let named = platform.map(|list| format!("array[{}]::name[]", list.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", ")));
     let ns = match &named {
-        Some(list) => format!("{PG_USER_NS} and n.nspname = any({list})"),
-        None => PG_USER_NS.to_string(),
+        Some(list) => format!("{} and n.nspname = any({list})", crate::catalog::user_ns()),
+        None => crate::catalog::user_ns(),
     };
     let ns = ns.as_str();
     let not_platform = |owner: &str| if platform.is_some() { "true".to_string() } else { not_platform(owner) };
@@ -2061,7 +2061,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         ("''", "null::json", "'[]'::json")
     };
     // Another tool's schemas and tables are in no publication's list, and another tool's publication is read as none.
-    let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {PG_USER_NS})"));
+    let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {})", crate::catalog::user_ns()));
     let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
     // Postgres 18 publishes a table's stored generated columns where a publication says so.
     let generated = if version >= 180000 { "p.pubgencols = 's'" } else { "false" };
@@ -3241,7 +3241,7 @@ pub async fn index_names(db: &mut Db) -> Result<BTreeMap<String, BTreeSet<String
     let rows = db
         .rows(&format!(
             "select format('%I.%I', tn.nspname, t.relname) as rel, c.relname as name from pg_index i join pg_class c on c.oid = i.indexrelid join pg_class t on t.oid = i.indrelid join pg_namespace tn on tn.oid = t.relnamespace where {}",
-            crate::catalog::PG_USER_NS.replace("n.nspname", "tn.nspname")
+            crate::catalog::pg_user_ns("tn.nspname")
         ))
         .await?;
     for r in rows {

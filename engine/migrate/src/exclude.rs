@@ -1,8 +1,7 @@
 //! What a project's `migrate.exclude` names (engine/core's [`Exclude`]): the objects every read of a
 //! database leaves out, as it leaves out a migration tool's history. A command runs inside [`scope`]
-//! with the project's lists, and every read takes them from there: on Postgres, each session Reylo
-//! opens is given them as settings ([`SETTINGS`]), which the catalog's queries read, so that a target
-//! and its shadows read alike; on MySQL and SQLite, the queries are written with them.
+//! with the project's lists, and every read takes them from there: each query is written with them,
+//! so that a target and its shadows read alike.
 
 use crate::Dialect;
 use reylo_engine_core::config::Exclude;
@@ -22,39 +21,17 @@ pub(crate) fn current() -> Arc<Exclude> {
     CURRENT.try_with(Arc::clone).unwrap_or_default()
 }
 
-/// The Postgres session settings that carry each list, each a pattern per line ([`like`]).
-pub(crate) const SETTINGS: [(&str, &str); 8] = [
-    ("schemas", "reylo.exclude_schemas"),
-    ("tables", "reylo.exclude_tables"),
-    ("triggers", "reylo.exclude_triggers"),
-    ("functions", "reylo.exclude_functions"),
-    ("procedures", "reylo.exclude_procedures"),
-    ("publications", "reylo.exclude_publications"),
-    ("event_triggers", "reylo.exclude_event_triggers"),
-    ("roles", "reylo.exclude_roles"),
-];
-
-/// The statement that gives a Postgres session `exclude`'s lists: those it holds, or, where `every`,
-/// all of them, an empty one taking off what an earlier run left on a session. None where it would
-/// set nothing.
-pub(crate) fn pg_settings(exclude: &Exclude, every: bool) -> Option<String> {
-    let lists = exclude.lists();
-    let set: Vec<String> = SETTINGS
-        .iter()
-        .filter_map(|(key, setting)| {
-            let list = lists.iter().find(|(k, _)| k == key)?.1;
-            let value = list.iter().map(|p| like(p)).collect::<Vec<_>>().join("\n");
-            (every || !list.is_empty()).then(|| format!("set_config({}, {}, false)", crate::db::literal(setting), crate::db::literal(&value)))
-        })
-        .collect();
-    (!set.is_empty()).then(|| format!("select {}", set.join(", ")))
-}
-
-/// A condition that holds where `name`, an expression, matches one of the patterns the Postgres
-/// session setting of `key` carries.
+/// A condition that holds where `name`, an expression, matches one of the patterns the project's
+/// list `key` holds ([`like`]), written into the query: Aurora DSQL has no session setting to carry
+/// them, and the one text serves every Postgres. Where the list is empty, it never holds.
 pub(crate) fn pg_named(key: &str, name: &str) -> String {
-    let setting = SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or_default();
-    format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
+    let current = current();
+    let list = current.lists().into_iter().find(|(k, _)| *k == key).map(|(_, list)| list).unwrap_or_default();
+    if list.is_empty() {
+        return "false".into();
+    }
+    let patterns: Vec<String> = list.iter().map(|p| format!("E'{}'", like(p).replace('\\', "\\\\").replace('\'', "''"))).collect();
+    format!("({name} like any (array[{}]))", patterns.join(", "))
 }
 
 /// A condition that holds where `grantee`, an expression for the oid of the role a privilege is granted
@@ -240,6 +217,15 @@ mod tests {
         assert!(check(&roles, Dialect::Postgres).is_ok());
         assert_eq!(check(&roles, Dialect::Mysql).unwrap_err(), "migrate.exclude.roles names roles, which MySQL has none of");
         assert!(check(&roles, Dialect::Sqlite).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_list_is_written_into_the_condition_it_names() {
+        assert_eq!(pg_named("roles", "r"), "false");
+        let exclude = Exclude { roles: vec!["app_*".into(), "o'k_x".into()], ..Exclude::default() };
+        let condition = scope(exclude, async { pg_named("roles", "r") }).await;
+        assert_eq!(condition, r"(r like any (array[E'app\\_%', E'o''k\\_x']))");
+        assert_eq!(scope(Exclude { tables: vec!["t".into()], ..Exclude::default() }, async { pg_named("roles", "r") }).await, "false");
     }
 
     #[test]

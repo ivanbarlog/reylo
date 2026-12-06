@@ -255,34 +255,19 @@ async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
 }
 
 /// Runs `run` with what the project leaves out ([`Options::exclude`]): every read takes it from the
-/// scope, and a Postgres session from its settings, which are taken off again once the run ends,
-/// since the host's connection outlives it.
+/// scope.
 async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, Error> {
     crate::exclude::check(&opts.exclude, db.dialect()).map_err(Error::new)?;
-    // Every list, so that one an earlier run left on the host's session, cut short, is replaced.
-    let pg = db.dialect() == Dialect::Postgres;
-    if pg {
-        if let Some(set) = crate::exclude::pg_settings(&opts.exclude, true) {
-            db.exec(&set).await?;
+    // Boxed, so that a host's own stack holds none of the run.
+    let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = Box::pin(async move {
+        partitions_named_alone(db, opts).await?;
+        if deploy {
+            deploy_host(db, opts).await
+        } else {
+            status_host(db, opts).await
         }
-    }
-    let result = match partitions_named_alone(db, opts).await {
-        Ok(()) => {
-            // Boxed, so that a host's own stack holds none of the run.
-            let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
-            crate::exclude::scope(opts.exclude.clone(), run).await
-        }
-        Err(e) => Err(e),
-    };
-    if pg && !opts.exclude.is_empty() {
-        if let Some(clear) = crate::exclude::pg_settings(&Default::default(), true) {
-            let cleared = db.exec(&clear).await;
-            if result.is_ok() {
-                cleared?;
-            }
-        }
-    }
-    result
+    });
+    crate::exclude::scope(opts.exclude.clone(), run).await
 }
 
 /// The refusal of a partition the project's lists leave out without its partitioned table
@@ -4774,7 +4759,10 @@ fn holds_sql(lines: &[String], new: &NewDatabase) -> bool {
                 let name = crate::catalog::name_at(rest);
                 // And on a platform's, `postgres`'s `USAGE`, as Supabase grants it.
                 let given = |grantee: &str, privilege: &str| {
-                    name == "public" && ((grantee == "PUBLIC" && (privilege == "USAGE" || (privilege == "CREATE" && new.public_create))) || (new.platform && grantee == crate::catalog::PLATFORM_CREATOR && privilege == "USAGE"))
+                    name == "public"
+                        && ((grantee == "PUBLIC" && (privilege == "USAGE" || (privilege == "CREATE" && new.public_create)))
+                            || (new.platform && grantee == crate::catalog::PLATFORM_CREATOR && privilege == "USAGE")
+                            || (new.dsql && matches!(grantee, "admin" | "pg_dsql_admin") && matches!(privilege, "USAGE*" | "CREATE*")))
                 };
                 rest[name.len()..].trim().split(',').filter_map(|g| g.rsplit_once(':')).any(|(grantee, privilege)| !given(grantee, privilege) && !platform(grantee))
             } else if l.starts_with(crate::catalog::DEFAULT_PRIVILEGES) {
@@ -4794,6 +4782,9 @@ struct NewDatabase {
     platform: bool,
     /// Whether a new database's `public` grants PUBLIC `CREATE`, as before Postgres 15.
     public_create: bool,
+    /// Whether the server is Aurora DSQL, whose new database's `public` grants `admin` and
+    /// `pg_dsql_admin` `USAGE` and `CREATE` with the grant option.
+    dsql: bool,
     /// On Supabase, whether the database changed what its Data API's roles are granted by default
     /// or on `public` ([`Api::changes`]), which holds no line of its own.
     api_changed: bool,
@@ -4809,7 +4800,7 @@ async fn new_database(db: &mut Db) -> Result<NewDatabase, Error> {
     let platform = r.text("platform") == "true";
     let public_create = r.text("public_create") == "true";
     let api_changed = !Api::read(db, platform).await?.changes.is_empty();
-    Ok(NewDatabase { platform, public_create, api_changed })
+    Ok(NewDatabase { platform, public_create, dsql: db.is_dsql(), api_changed })
 }
 
 /// Whether a migration that fails can leave part of what it did: on MySQL, whose statements commit as
@@ -11346,7 +11337,7 @@ async fn stated_grants(server: &mut Server, opts: &Options, files: &[Migration],
 #[cfg(feature = "cli")]
 async fn api_grants(db: &mut Db) -> Result<Vec<(String, String, Vec<(String, bool)>, String)>, Error> {
     let roles = crate::catalog::PLATFORM_API_ROLES.iter().map(|r| crate::db::literal(r)).collect::<Vec<_>>().join(", ");
-    let schemas = format!("{} and {}", crate::catalog::PG_USER_NS, crate::catalog::not_platform_schema("n"));
+    let schemas = format!("{} and {}", crate::catalog::user_ns(), crate::catalog::not_platform_schema("n"));
     // Every name with its schema, whatever search_path the SQL left the session with.
     db.exec("set search_path = ''").await?;
     let rows = db
@@ -11416,7 +11407,7 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
     };
     // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
     if db.is_dsql() {
-        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.").fix("Write schema.sql by hand, then make a migration for each statement", &["reylo migrate new <name>"])));
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.").note("A role another tool manages has no counterpart on a shadow cluster: leave it out with migrate.exclude.roles in .reylo.yaml.").fix("Write schema.sql by hand, then make a migration for each statement", &["reylo migrate new <name>"])));
     }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
@@ -11502,7 +11493,7 @@ async fn published_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
             crate::catalog::platform_names(),
             crate::db::literal(crate::catalog::PLATFORM_PUBLICATION),
             crate::catalog::pg_tool_publication("p"),
-            crate::catalog::PG_USER_NS
+            crate::catalog::user_ns()
         ))
         .await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
@@ -11522,7 +11513,7 @@ async fn schemas_to_name(db: &mut Db) -> Result<Vec<String>, Error> {
                  and not (d.classid = 'pg_class'::regclass and d.objid in (select pc.oid from pg_class pc where not {})))
                or (n.nspname <> 'public' and not exists (select 1 from pg_depend d where d.refclassid = 'pg_namespace'::regclass and d.refobjid = n.oid)))
              order by 1",
-            crate::catalog::PG_USER_NS,
+            crate::catalog::user_ns(),
             crate::catalog::not_platform_schema("n"),
             crate::catalog::pg_not_history("pc")
         ))
@@ -12009,7 +12000,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 .rows(&format!(
                     "select format('\"%s\".\"%s\"', replace(n.nspname, '\"', '\"\"'), replace(c.relname, '\"', '\"\"')) as p
                     from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S', 'v', 'm', 'f') and {} and not {}",
-                    crate::catalog::PG_USER_NS,
+                    crate::catalog::user_ns(),
                     crate::catalog::pg_not_history("c")
                 ))
                 .await?;
@@ -12191,7 +12182,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             } else {
                 ("''", "null")
             };
-            let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {})", crate::catalog::PG_USER_NS));
+            let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {})", crate::catalog::user_ns()));
             let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
             // Whether a publication publishes its tables' stored generated columns is Postgres 18's.
             let generated = if version >= 180000 { "case when p.pubgencols = 's' then ', publish_generated_columns = stored' else '' end" } else { "''" };
@@ -14434,6 +14425,11 @@ mod tests {
         assert!(!holds_sql(&platform, &supabase));
         assert!(holds_sql(&platform, &stock), "anon is a role of the project's on a server of no platform");
         assert!(!holds_sql(&lines(&["schema public", "grant schema public PUBLIC:USAGE"]), &stock));
+        let dsql = NewDatabase { dsql: true, ..NewDatabase::default() };
+        let admin = lines(&["schema public", "grant schema public PUBLIC:USAGE,admin:CREATE*,admin:USAGE*,pg_dsql_admin:CREATE*,pg_dsql_admin:USAGE*"]);
+        assert!(!holds_sql(&admin, &dsql), "a new DSQL database grants its administrators `public`");
+        assert!(holds_sql(&admin, &stock));
+        assert!(holds_sql(&lines(&["schema public", "grant schema public admin:CREATE*,app:USAGE"]), &dsql));
         assert!(holds_sql(&lines(&["schema public", "grant schema public PUBLIC:CREATE,PUBLIC:USAGE"]), &stock));
         assert!(!holds_sql(&lines(&["schema public", "grant schema public PUBLIC:CREATE,PUBLIC:USAGE"]), &NewDatabase { public_create: true, ..NewDatabase::default() }));
         assert!(holds_sql(&lines(&["schema public", "schema reports", "grant schema reports PUBLIC:USAGE"]), &stock));
