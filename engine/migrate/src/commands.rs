@@ -12095,10 +12095,11 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                                   where n.nspname = {name} and n.nspowner <> (select oid from pg_roles where rolname = current_user) and {}
                                 union all
                                 select 1, format('GRANT %s ON SCHEMA %I TO %s%s', x.privilege_type, n.nspname, case when x.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(x.grantee)) end, case when x.is_grantable then ' WITH GRANT OPTION' else '' end)
-                                  from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {name} and x.grantee <> n.nspowner and {}
+                                  from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {name} and x.grantee <> n.nspowner and {} and {}
                                 order by k, s",
                                 crate::catalog::not_platform_schema("n"),
-                                crate::catalog::not_platform_schema("n")
+                                crate::catalog::not_platform_schema("n"),
+                                crate::exclude::pg_grantee_kept("x.grantee")
                             ))
                             .await?
                         {
@@ -12123,7 +12124,8 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let grants = |acl: &str, owner: &str, on: &str, name: &str| {
                 format!(
                     "coalesce((select array_agg(format('GRANT %s ON {on} %I TO %s%s', x.privilege_type, {name}, case when x.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(x.grantee)) end,
-                        case when x.is_grantable then ' WITH GRANT OPTION' else '' end) order by x.grantee, x.privilege_type) from aclexplode({acl}) x where x.grantee <> {owner}), '{{}}')"
+                        case when x.is_grantable then ' WITH GRANT OPTION' else '' end) order by x.grantee, x.privilege_type) from aclexplode({acl}) x where x.grantee <> {owner} and {}), '{{}}')",
+                    crate::exclude::pg_grantee_kept("x.grantee")
                 )
             };
             let mut foreign: Vec<String> = Vec::new();

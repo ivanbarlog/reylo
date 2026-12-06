@@ -146,6 +146,11 @@ pub struct Exclude {
     /// MySQL's events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+    /// Postgres's roles that something else manages, as a platform's access step does: the
+    /// privileges granted to them, on every kind of object and in default privileges. The roles
+    /// themselves are no part of what Reylo reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 impl Exclude {
@@ -154,7 +159,7 @@ impl Exclude {
     }
 
     /// Each list, by its key.
-    pub fn lists(&self) -> [(&'static str, &[String]); 8] {
+    pub fn lists(&self) -> [(&'static str, &[String]); 9] {
         [
             ("schemas", &self.schemas),
             ("tables", &self.tables),
@@ -164,6 +169,7 @@ impl Exclude {
             ("publications", &self.publications),
             ("event_triggers", &self.event_triggers),
             ("events", &self.events),
+            ("roles", &self.roles),
         ]
     }
 }

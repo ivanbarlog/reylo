@@ -3297,10 +3297,11 @@ fn acl(acl: &str, kind: char, owner: &str) -> String {
 }
 
 fn acl_in(acl: &str, kind: char, owner: &str, schema: Option<&str>) -> String {
+    let kept = crate::exclude::pg_grantee_kept("x.grantee");
     let explode = |of: &str| {
         format!(
             "(select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
-               from aclexplode({of}) x where x.grantee <> {owner})"
+               from aclexplode({of}) x where x.grantee <> {owner} and {kept})"
         )
     };
     let object = match kind {
@@ -3313,7 +3314,7 @@ fn acl_in(acl: &str, kind: char, owner: &str, schema: Option<&str>) -> String {
     };
     let implied = format!(
         "(select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
-           from pg_default_acl d, aclexplode(d.defaclacl) x where d.defaclrole = {owner} and d.defaclobjtype = '{object}' and d.defaclnamespace in (0, {}) and x.grantee <> {owner})",
+           from pg_default_acl d, aclexplode(d.defaclacl) x where d.defaclrole = {owner} and d.defaclobjtype = '{object}' and d.defaclnamespace in (0, {}) and x.grantee <> {owner} and {kept})",
         schema.unwrap_or("0")
     );
     // What the owner has taken from itself, and how a statement names it: the role the plan runs

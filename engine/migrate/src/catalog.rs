@@ -1069,10 +1069,11 @@ pub(crate) fn not_extension(catalog: &str, alias: &str) -> String {
 /// on an extension the project made is the project's.
 pub(crate) fn extension_member_privileges() -> String {
     let platforms = format!("({} and pg_get_userbyid(a.grantee) = '{PLATFORM_DASHBOARD_ROLE}')", platform_extension("x", "xn"));
+    let kept = crate::exclude::pg_grantee_kept("a.grantee");
     let explode = |of: &str| {
         format!(
             "(select json_agg(json_build_object('grantee', case when a.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(a.grantee)) end, 'privilege', a.privilege_type, 'grantable', a.is_grantable) order by a.grantee, a.privilege_type)
-               from aclexplode(coalesce({of}, acldefault(m.kind, m.owner))) a where a.grantee <> m.owner and not {platforms})"
+               from aclexplode(coalesce({of}, acldefault(m.kind, m.owner))) a where a.grantee <> m.owner and not {platforms} and {kept})"
         )
     };
     format!(
@@ -1121,9 +1122,10 @@ pub(crate) fn privilege_target(kind: &str) -> &'static str {
 /// out and its default (`acldefault`) read where it has none of its own, so that a revoke from
 /// PUBLIC shows: `kind` is `acldefault`'s letter for the object.
 fn acl(column: &str, owner: &str, kind: char) -> String {
+    let kept = crate::exclude::pg_grantee_kept("x.grantee");
     format!(
         "(select string_agg(distinct format('%s:%s%s', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end, x.privilege_type, case when x.is_grantable then '*' else '' end), ',')
-           from aclexplode(coalesce({column}, acldefault('{kind}', {owner}))) x where x.grantee <> {owner})"
+           from aclexplode(coalesce({column}, acldefault('{kind}', {owner}))) x where x.grantee <> {owner} and {kept})"
     )
 }
 
@@ -1505,6 +1507,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
     let table_am = table_access_method(dsql);
+    let kept = crate::exclude::pg_grantee_kept("x.grantee");
     for r in reads
         .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
@@ -1516,7 +1519,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
               case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as partkey,
               (select format('%I.%I', tn.nspname, ty.typname) from pg_type ty join pg_namespace tn on tn.oid = ty.typnamespace where ty.oid = c.reloftype) as of_type,
               (select string_agg(distinct format('%s:%s%s', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end, x.privilege_type, case when x.is_grantable then '*' else '' end), ',')
-                 from aclexplode(c.relacl) x where x.grantee <> c.relowner) as acl,
+                 from aclexplode(c.relacl) x where x.grantee <> c.relowner and {kept}) as acl,
               {} as owner_lacks,
               obj_description(c.oid, 'pg_class') as comment,
               case when c.relkind in ('r', 'p') then case c.relreplident when 'f' then 'full' when 'n' then 'nothing'
@@ -1622,7 +1625,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
                 and not (left(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63))) = left(c.relname || '_' || a.attname || '_not_null', 63)
                   and substr(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63)) + 1) ~ '^[0-9]*$')) as nn_named,
               (select string_agg(distinct format('%s:%s%s', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end, x.privilege_type, case when x.is_grantable then '*' else '' end), ',')
-                 from aclexplode(a.attacl) x where x.grantee <> c.relowner) as acl
+                 from aclexplode(a.attacl) x where x.grantee <> c.relowner and {kept}) as acl
             from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid
             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
             where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {}

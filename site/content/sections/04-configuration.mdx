@@ -251,9 +251,11 @@ migrate:
     tables: [public.sync_state, public.etl_*]
     # postgres names a trigger with its table
     triggers: [public.orders.audit_*]
+    # privileges granted to these roles are another tool's
+    roles: [app_*]
 ```
 
-On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
+On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's, an event trigger's or a role's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
 
 | Key | Postgres | MySQL | SQLite |
 | --- | --- | --- | --- |
@@ -265,6 +267,9 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 | `publications` | ✓ | | |
 | `event_triggers` | ✓ | | |
 | `events` | | ✓ | |
+| `roles`, the privileges granted to them | ✓ | | |
+
+Privileges granted to a role in `roles` are left out, on every object and in default privileges. A privilege granted to any other role is still a change made outside the migrations.
 
 Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
 
