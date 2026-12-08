@@ -170,7 +170,7 @@ Reylo leaves `__reylo_migrations_lock` out alongside the migration history table
 
 ## Shadow clusters
 
-A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo makes it in your cluster's region, tags it `reylo=shadow`, makes your cluster's roles in it, and deletes it when the command ends.
+A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo makes it in your cluster's region, tags it `reylo=shadow`, and deletes it when the command ends. It also creates your cluster's roles on the shadow before migrations run.
 
 What that needs:
 
