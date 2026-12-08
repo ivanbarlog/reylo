@@ -184,7 +184,7 @@ Introspection writes the schema only as Reylo's own SQL, checked on a shadow clu
 
 ## IAM policies
 
-Three identities touch a cluster, each with its own policy. Replace the placeholders with your region, account and cluster:
+Two identities touch a cluster, each with its own policy. Replace the placeholders with your region, account and cluster:
 
 ```json tab="Deploy"
 {
@@ -194,30 +194,6 @@ Three identities touch a cluster, each with its own policy. Replace the placehol
       "Effect": "Allow",
       "Action": "dsql:DbConnectAdmin",
       "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/<cluster-id>"
-    }
-  ]
-}
-```
-
-```json tab="Development"
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": "dsql:DbConnectAdmin",
-      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/<cluster-id>"
-    },
-    {
-      "Effect": "Allow",
-      "Action": ["dsql:CreateCluster", "dsql:TagResource"],
-      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/*"
-    },
-    {
-      "Effect": "Allow",
-      "Action": ["dsql:GetCluster", "dsql:DeleteCluster", "dsql:DbConnectAdmin"],
-      "Resource": "arn:aws:dsql:<region>:<account-id>:cluster/*",
-      "Condition": { "StringEquals": { "aws:ResourceTag/reylo": "shadow" } }
     }
   ]
 }
@@ -236,7 +212,7 @@ Three identities touch a cluster, each with its own policy. Replace the placehol
 }
 ```
 
-Deploy is for a pipeline, which runs `reylo migrate deploy` and `status`. Development is for a person, who also makes [shadow clusters](#shadow-clusters). Application is for the role your code runs as, which signs in as a database role.
+Deploy is for a pipeline, which runs `reylo migrate deploy` and `status`. Application is for the role your code runs as, which signs in as a database role.
 
 ## Database roles
 
