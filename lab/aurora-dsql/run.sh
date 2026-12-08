@@ -17,7 +17,8 @@ work=""
 other=""
 kept=""
 cleanup() {
-  [ -n "$kept" ] && cp "$kept" "$here/reylo/schema.sql" && rm -f "$here"/reylo/migrations/*_reviews*.sql
+  [ -n "$kept" ] && cp "$kept" "$here/reylo/schema.sql" && rm -f "$here"/reylo/migrations/*_reviews*.sql "$here"/reylo/migrations/*_reader*.sql
+  rm -f "$here/.reylo.yaml"
   [ -n "$work" ] && rm -rf "$work"
   [ -n "$other" ] && rm -rf "$other"
   return 0
@@ -25,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Starts from an empty database: what an earlier run left is dropped.
-"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists __reylo_migrations" "drop table if exists __reylo_migrations_lock" >/dev/null
+"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists tool_state" "drop table if exists __reylo_migrations" "drop table if exists __reylo_migrations_lock" "drop role if exists reylo_lab_reader" >/dev/null
 
 echo "== a refused schema changes nothing"
 printf 'create table tags (id serial primary key, labels text[]);\n' > /tmp/reylo-dsql-refused.sql
@@ -39,6 +40,14 @@ cp /tmp/reylo-dsql-schema.sql reylo/schema.sql
 echo "== deploy, with an index built async waited for"
 "$reylo" migrate deploy
 "$reylo" migrate status
+
+echo "== migrate.exclude leaves out a table another tool keeps"
+"$reylo" run "create table tool_state (id int primary key)" >/dev/null
+if "$reylo" migrate status >/dev/null 2>&1; then echo "migrate status passed a table made outside the migrations" >&2; exit 1; fi
+printf 'migrate:\n  exclude:\n    tables: [public.tool_state]\n' > .reylo.yaml
+"$reylo" migrate status
+rm .reylo.yaml
+"$reylo" run "drop table tool_state" >/dev/null
 
 echo "== the type check and .run() over pg with an IAM token"
 nub run typecheck
@@ -62,10 +71,17 @@ if [ "${1:-}" = "--shadows" ]; then
   "$reylo" migrate status | grep -q "Unchanged since its last migration"
   echo "== db introspect writes SQL DSQL runs"
   "$reylo" db introspect | grep -q "create index async reviews_book_idx"
+  echo "== a grant to a role made outside the migrations replays on shadow clusters"
+  "$reylo" run "create role reylo_lab_reader with login" >/dev/null
+  printf '\ngrant select on books to reylo_lab_reader;\n' >> reylo/schema.sql
+  "$reylo" migrate new reader
+  grep -qi "grant select on .*books to reylo_lab_reader" reylo/migrations/*_reader*.sql
+  "$reylo" migrate dev
+  "$reylo" migrate status | grep -q "Unchanged since its last migration"
   "$reylo" run "drop table reviews" >/dev/null
 fi
 
-"$reylo" run "drop table if exists reviews" "drop table books" "drop table authors" "drop table __reylo_migrations" >/dev/null
+"$reylo" run "drop table if exists reviews" "drop table books" "drop table authors" "drop table __reylo_migrations" "drop role if exists reylo_lab_reader" >/dev/null
 [ "$(count "select count(*) from __reylo_migrations_lock")" = 0 ] || { echo "a run left its hold on the database" >&2; exit 1; }
 
 # A project of its own, on a history of its own: what two deploys at once, a failed index build, and
