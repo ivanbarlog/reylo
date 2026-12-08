@@ -4768,7 +4768,6 @@ on!(
     a_guess_within_a_guessed_table_keeps_its_line_under_a_search_path,
     a_database_time_zone_does_not_change_defaults,
     grants_compare_without_their_grantor,
-    privileges_granted_to_excluded_roles_are_no_drift,
     a_migration_that_creates_a_role_is_refused,
     a_role_grant_is_refused_by_deploy_too,
     a_role_in_schema_sql_is_refused_before_any_shadow,
@@ -4865,7 +4864,6 @@ on!(
     init_creates_the_extensions_its_schema_uses,
     init_writes_the_default_privileges_and_grants_a_migration_made,
     init_writes_a_database_of_grants_alone,
-    init_writes_no_privilege_of_an_excluded_role,
     init_writes_the_event_triggers_it_compares,
     init_writes_the_publications_it_compares,
     a_project_begun_on_supabase_runs_on_a_new_supabase_database,
@@ -8130,46 +8128,6 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "expected no drift from the grantor alone:\n{}", p.peek());
     }
 
-    /// The privileges granted to the roles `migrate.exclude.roles` names belong to whatever manages
-    /// those roles, so a deploy and a status check pass over them, in every kind of object and in
-    /// default privileges, and report the drift they report without the key for any other role, and
-    /// for any other change.
-    pub async fn privileges_granted_to_excluded_roles_are_no_drift(mut p: P) {
-        p.changes_server().await;
-        let id = std::process::id();
-        let (managed, other) = (format!("madv_managed_{id}"), format!("madv_unmanaged_{id}"));
-        for role in [&managed, &other] {
-            p.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await;
-        }
-        p.file("20261027100000_t.sql", "create table t (id int primary key);");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec(&format!("grant select on t to {managed}; grant usage on schema public to {managed}; grant execute on all functions in schema public to {managed}; alter default privileges in schema public grant select on tables to {managed}")).await;
-        assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), &format!(r"✗ This database was changed outside its migrations\n  \+ grant t {managed}:SELECT"));
-        p.exclude = reylo_engine_core::config::Exclude { roles: vec![format!("madv_managed_{id}")], ..Default::default() };
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.status().await, 0, "{}", p.peek());
-        // A change in what is deployed records a fingerprint that leaves them out too.
-        p.file("20261027110000_u.sql", "create table u (id int primary key);");
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        // Another role's privilege, and another kind of change, are drift still.
-        p.exec(&format!("grant select on u to {other}")).await;
-        assert_eq!(p.migrate().await, 1);
-        let out = p.output();
-        assert_has!(&out, &format!(r"\+ grant u {other}:SELECT"));
-        assert!(!out.contains(&managed), "{out}");
-        p.exec(&format!("revoke select on u from {other}; alter table u add column stray int")).await;
-        assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), r"\+ column u\.stray integer");
-        // What a database's last deploy recorded was read under the key, so a project without it
-        // has no fingerprint to compare with, and says so.
-        p.exec("alter table u drop column stray").await;
-        p.exclude = Default::default();
-        assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Couldn't check whether this database still matches its migrations");
-    }
-
     pub async fn a_migration_that_creates_a_role_is_refused(mut p: P) {
         p.changes_server().await;
         let role = format!("madv_role_{}", std::process::id());
@@ -10871,24 +10829,6 @@ create trigger kids_note after insert on kids begin update parents set name = na
         assert_has!(introspect(&p.opts()).await, r"(?m)^grant create on schema public to madv_ops_read;$");
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
         assert_has!(std::fs::read_to_string(p.dir.join("migrations/init.sql")).unwrap(), r"(?m)^grant create on schema public to madv_ops_read;$");
-    }
-
-    /// What `migrate.exclude.roles` names has no privilege in what init writes, so a database whose
-    /// roles another tool makes starts a project that runs where those roles don't exist.
-    pub async fn init_writes_no_privilege_of_an_excluded_role(mut p: P) {
-        p.changes_server().await;
-        let id = std::process::id();
-        let (managed, kept) = (format!("madv_tool_{id}"), format!("madv_ops_{id}"));
-        for role in [&managed, &kept] {
-            p.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await;
-        }
-        p.exec(&format!("create table users (id int primary key); grant select on users to {managed}, {kept}; grant usage on schema public to {managed}; alter default privileges in schema public grant select on tables to {managed}")).await;
-        p.exclude = reylo_engine_core::config::Exclude { roles: vec![format!("madv_tool_{id}")], ..Default::default() };
-        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
-        let init = std::fs::read_to_string(p.dir.join("migrations/init.sql")).unwrap();
-        assert_has!(&init, &format!(r"(?m)^grant select on table users to {kept};$"));
-        assert!(!init.contains(&managed), "{init}");
-        assert_eq!(p.status().await, 0, "{}", p.peek());
     }
 
     pub async fn an_extension_in_a_schema_of_its_own_is_dumped_after_it(mut p: P) {

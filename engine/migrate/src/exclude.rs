@@ -34,12 +34,6 @@ pub(crate) fn pg_named(key: &str, name: &str) -> String {
     format!("({name} like any (array[{}]))", patterns.join(", "))
 }
 
-/// A condition that holds where `grantee`, an expression for the oid of the role a privilege is granted
-/// to, is PUBLIC or a role the project's `roles` list leaves alone: the privilege is Reylo's to read.
-pub(crate) fn pg_grantee_kept(grantee: &str) -> String {
-    format!("({grantee} = 0 or not {})", pg_named("roles", &format!("pg_get_userbyid({grantee})")))
-}
-
 /// The partitions that the project's lists have every read of a Postgres session leave out without a
 /// partitioned table above them, at any depth, or the other way round, each as the relation left out
 /// and the one kept, as the catalog tells them ([`crate::catalog::pg_left_out_relation`]). A wipe empties a
@@ -146,7 +140,7 @@ pub(crate) fn named(name: &str, patterns: &[String]) -> String {
 /// The keys each dialect has objects for, and a refusal of a list it has none of.
 pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
     let has: &[&str] = match dialect {
-        Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers", "roles"],
+        Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
         Dialect::Mysql => &["tables", "triggers", "functions", "procedures", "events"],
         Dialect::Sqlite => &["tables"],
         // SQL Server's reader leaves nothing out by name yet, so every list is refused there.
@@ -213,19 +207,15 @@ mod tests {
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
         assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
-        let roles = Exclude { roles: vec!["app_*".into()], ..Exclude::default() };
-        assert!(check(&roles, Dialect::Postgres).is_ok());
-        assert_eq!(check(&roles, Dialect::Mysql).unwrap_err(), "migrate.exclude.roles names roles, which MySQL has none of");
-        assert!(check(&roles, Dialect::Sqlite).is_err());
     }
 
     #[tokio::test]
     async fn a_list_is_written_into_the_condition_it_names() {
-        assert_eq!(pg_named("roles", "r"), "false");
-        let exclude = Exclude { roles: vec!["app_*".into(), "o'k_x".into()], ..Exclude::default() };
-        let condition = scope(exclude, async { pg_named("roles", "r") }).await;
+        assert_eq!(pg_named("schemas", "r"), "false");
+        let exclude = Exclude { schemas: vec!["app_*".into(), "o'k_x".into()], ..Exclude::default() };
+        let condition = scope(exclude, async { pg_named("schemas", "r") }).await;
         assert_eq!(condition, r"(r like any (array[E'app\\_%', E'o''k\\_x']))");
-        assert_eq!(scope(Exclude { tables: vec!["t".into()], ..Exclude::default() }, async { pg_named("roles", "r") }).await, "false");
+        assert_eq!(scope(Exclude { tables: vec!["t".into()], ..Exclude::default() }, async { pg_named("schemas", "r") }).await, "false");
     }
 
     #[test]

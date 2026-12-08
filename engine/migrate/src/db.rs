@@ -1921,9 +1921,8 @@ async fn schema_grants(target: &mut Db, schemas: &[String]) -> Result<Vec<String
         let rows = target
             .rows(&format!(
                 "select format('grant %s on schema %I to %s%s', x.privilege_type, n.nspname, case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, case when x.is_grantable then ' with grant option' else '' end) as g
-                from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {} and x.grantee <> n.nspowner and {}",
-                literal(schema),
-                crate::exclude::pg_grantee_kept("x.grantee")
+                from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {} and x.grantee <> n.nspowner",
+                literal(schema)
             ))
             .await?;
         out.extend(rows.iter().map(|r| r.text("g").to_string()));
@@ -2987,11 +2986,10 @@ pub(crate) fn default_privileges_read() -> String {
         "select format('%s', d.defaclrole::regrole) as role, d.defaclrole = {} as mine,
           case when d.defaclnamespace <> 0 then format('%I', n.nspname) end as schema, d.defaclobjtype as kind,
           format('%s', (select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
-             from aclexplode(d.defaclacl) x where x.grantee <> d.defaclrole and {})) as acl
+             from aclexplode(d.defaclacl) x where x.grantee <> d.defaclrole)) as acl
         from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
         where {} and (d.defaclnamespace = 0 or {})",
         crate::catalog::runner(),
-        crate::exclude::pg_grantee_kept("x.grantee"),
         crate::catalog::not_platform("d.defaclrole"),
         // In a platform's schema, they are the platform's (Supabase's own in `storage`).
         crate::catalog::not_platform_schema("n")

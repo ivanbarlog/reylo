@@ -11669,7 +11669,7 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
     };
     // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
     if db.is_dsql() {
-        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.").note("A role another tool manages has no counterpart on a shadow cluster: leave it out with migrate.exclude.roles in .reylo.yaml.").fix("Write schema.sql by hand, then make a migration for each statement", &["reylo migrate new <name>"])));
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.").fix("Write schema.sql by hand, then make a migration for each statement", &["reylo migrate new <name>"])));
     }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
@@ -12348,11 +12348,10 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                                   where n.nspname = {name} and n.nspowner <> (select oid from pg_roles where rolname = current_user) and {}
                                 union all
                                 select 1, format('GRANT %s ON SCHEMA %I TO %s%s', x.privilege_type, n.nspname, case when x.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(x.grantee)) end, case when x.is_grantable then ' WITH GRANT OPTION' else '' end)
-                                  from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {name} and x.grantee <> n.nspowner and {} and {}
+                                  from pg_namespace n, aclexplode(n.nspacl) x where n.nspname = {name} and x.grantee <> n.nspowner and {}
                                 order by k, s",
                                 crate::catalog::not_platform_schema("n"),
-                                crate::catalog::not_platform_schema("n"),
-                                crate::exclude::pg_grantee_kept("x.grantee")
+                                crate::catalog::not_platform_schema("n")
                             ))
                             .await?
                         {
@@ -12377,8 +12376,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let grants = |acl: &str, owner: &str, on: &str, name: &str| {
                 format!(
                     "coalesce((select array_agg(format('GRANT %s ON {on} %I TO %s%s', x.privilege_type, {name}, case when x.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(x.grantee)) end,
-                        case when x.is_grantable then ' WITH GRANT OPTION' else '' end) order by x.grantee, x.privilege_type) from aclexplode({acl}) x where x.grantee <> {owner} and {}), '{{}}')",
-                    crate::exclude::pg_grantee_kept("x.grantee")
+                        case when x.is_grantable then ' WITH GRANT OPTION' else '' end) order by x.grantee, x.privilege_type) from aclexplode({acl}) x where x.grantee <> {owner}), '{{}}')"
                 )
             };
             let mut foreign: Vec<String> = Vec::new();
