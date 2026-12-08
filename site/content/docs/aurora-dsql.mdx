@@ -170,7 +170,7 @@ Reylo leaves `__reylo_migrations_lock` out alongside the migration history table
 
 ## Shadow clusters
 
-A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo makes it in your cluster's region, tags it `reylo=shadow`, and deletes it when the command ends.
+A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo makes it in your cluster's region, tags it `reylo=shadow`, makes your cluster's roles in it, and deletes it when the command ends.
 
 What that needs:
 
@@ -245,23 +245,12 @@ Each IAM role of an application maps to a database role, which an administrator 
 ```sql
 create role app_read with login;
 aws iam grant app_read to 'arn:aws:iam::<account-id>:role/<application-role>';
+```
+
+Its grants go in a migration, as on any Postgres. Each shadow cluster is given your cluster's roles before the migrations run:
+
+```sql title="20261207120000_app_read.sql"
 grant select on users to app_read;
-```
-
-A shadow cluster has no `app_read`, so a migration can't grant to it. List the role under `migrate.exclude`, and Reylo leaves its privileges out of every check:
-
-```yaml title=".reylo.yaml"
-migrate:
-  exclude:
-    roles: [app_read, app_readwrite]
-```
-
-A privilege granted to any other role is still a change made outside the migrations.
-
-Grant on named tables. A grant on every table of the schema reaches `__reylo_migrations` too. A role that may write it can change which migrations ran, so take the privileges back:
-
-```sql
-revoke all on __reylo_migrations from app_read, app_readwrite;
 ```
 
 ## Limits

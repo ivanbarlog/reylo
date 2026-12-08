@@ -2039,8 +2039,11 @@ pub enum Server {
     Sqlite { libsql: bool, turso: Option<(std::path::PathBuf, Vec<String>)> },
     /// Shadows of an Aurora DSQL database: each a cluster of its own, made for the run in the
     /// target's region and deleted once it ends, since a DSQL cluster holds one database and makes
-    /// no other. `user` is the role each connects as, signed for as the target's is.
-    Dsql { plane: crate::dsql::ControlPlane, user: String },
+    /// no other. `user` is the role each connects as, signed for as the target's is. `roles` are the
+    /// target's, each with whether it may log in: a role is its server's, and each shadow is a server
+    /// of its own, so it is given the target's, which the project's grants name, as a shadow database
+    /// on the target's own server has them.
+    Dsql { plane: crate::dsql::ControlPlane, user: String, roles: Vec<(String, bool)> },
     Sqlserver {
         /// A connection to `master`, which creates and drops the shadows and holds each one's lock.
         admin: Box<reylo_engine::sqlserver::Conn>,
@@ -2108,7 +2111,9 @@ impl Server {
         }
         if let Some(region) = target.is_dsql().then(|| reylo_engine::postgres::dsql_region_of(url)).flatten() {
             let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
-            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(&region), user });
+            let roles = target.rows(r"select rolname as name, rolcanlogin::text as login from pg_roles where rolname not like 'pg\_%' order by 1").await?;
+            let roles = roles.iter().map(|r| (r.text("name").to_string(), r.text("login") == "true")).collect();
+            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(&region), user, roles });
         }
         match target.dialect() {
             Dialect::Postgres => {
@@ -2373,10 +2378,19 @@ impl Server {
                     }
                 }
             }
-            Server::Dsql { plane, user } => {
+            Server::Dsql { plane, user, roles } => {
                 let (id, endpoint) = plane.create().await?;
-                match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
-                    Ok(client) => Ok(Shadow { db: Db::Postgres(client, true), name: id }),
+                let made = async {
+                    let mut db = Db::Postgres(crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await?, true);
+                    // The target's roles a new cluster lacks, made before any migration grants to one.
+                    let has = db.rows("select rolname as name from pg_roles").await?;
+                    for (role, login) in roles.iter().filter(|(role, _)| !has.iter().any(|r| r.text("name") == role)) {
+                        db.exec(&format!("create role {}{}", ident(role), if *login { " with login" } else { "" })).await?;
+                    }
+                    Ok::<Db, Error>(db)
+                };
+                match made.await {
+                    Ok(db) => Ok(Shadow { db, name: id }),
                     Err(e) => {
                         plane.delete(&id).await;
                         Err(e)
