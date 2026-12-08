@@ -30,6 +30,7 @@
     "./next": "./src/next.ts",
     "./jest": "./src/jest.ts",
     "./effect": "./src/effect.ts",
+    "./generator": "./src/generator.ts",
     "./module": "./src/module.ts"
   },
   "imports": {

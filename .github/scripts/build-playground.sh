@@ -19,7 +19,7 @@ tmp=${RUNNER_TEMP:-$(mktemp -d)}
 # The toolchain rust-toolchain.toml pins, which engine/build.sh builds with, and the target in it.
 rustup toolchain install
 rustup target add wasm32-wasip2
-curl -fsSL -o "$tmp/$WASI_SDK.tar.gz" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$WASI_SDK.tar.gz"
+curl -fsSL --retry 5 --retry-all-errors -o "$tmp/$WASI_SDK.tar.gz" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$WASI_SDK.tar.gz"
 echo "$WASI_SDK_SHA256  $tmp/$WASI_SDK.tar.gz" | sha256sum -c -
 mkdir -p engine/.wasi-sdk && tar -xzf "$tmp/$WASI_SDK.tar.gz" -C engine/.wasi-sdk
 export WASI_SDK_PATH="$PWD/engine/.wasi-sdk/$WASI_SDK"

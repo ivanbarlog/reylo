@@ -374,16 +374,25 @@ fn cases(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// A case's `min_version` file: the version a line holds alone, below which the case is skipped,
 /// and each `<file> <version>` line, below which that statement is.
 fn min_versions(case: &Path) -> (i32, Vec<(String, i32)>) {
+    let names: Vec<String> = statements(case).into_iter().map(|(file, _)| file).collect();
+    let text = fs::read_to_string(case.join("min_version")).unwrap_or_default();
+    parse_min_versions(&text, &names).unwrap_or_else(|e| panic!("{}: {e}", case.display()))
+}
+
+/// `min_version`'s text, read against the case's statements: a line that names none of them
+/// would skip nothing, on any server, so it is refused.
+fn parse_min_versions(text: &str, statements: &[String]) -> Result<(i32, Vec<(String, i32)>), String> {
     let mut min = 0;
-    let mut statements = Vec::new();
-    for line in fs::read_to_string(case.join("min_version")).unwrap_or_default().lines() {
+    let mut skipped = Vec::new();
+    for line in text.lines() {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
             [version] => min = version.parse().unwrap_or(0),
-            [file, version] => statements.push((file.to_string(), version.parse().unwrap_or(0))),
+            [file, version] if statements.iter().any(|s| s == file) => skipped.push((file.to_string(), version.parse().unwrap_or(0))),
+            [file, _] => return Err(format!("min_version names {file}, which is no statement of the case")),
             _ => {}
         }
     }
-    (min, statements)
+    Ok((min, skipped))
 }
 
 /// The server a case runs on, as the case's files see it: its series, whose own files stand in
@@ -1154,6 +1163,16 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn min_version_names_only_statements() {
+        let statements = ["a.sql".to_string(), "b.sql".to_string()];
+        assert_eq!(parse_min_versions("160000\na.sql 180000\n", &statements), Ok((160000, vec![("a.sql".to_string(), 180000)])));
+        // A file of the case that is no statement, a name without its extension, and a path to a statement all skip nothing.
+        for line in ["setup.sql 180000", "expected.txt 180000", "a 180000", "./a.sql 180000"] {
+            assert!(parse_min_versions(line, &statements).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn a_mutation_puts_its_value_at_its_pointer() {

@@ -115,6 +115,22 @@ impl Session {
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// Runs a catalog query on this session and returns its rows as JSON values.
+    pub async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
+        let mut result = answers::rows(&mut self.connection.client, sql, &[]).await;
+        if matches!(result, Err(ref e) if e.kind == HostErrorKind::Lost) && self.connection.lost().await {
+            self.connection.reopen().await.map_err(|answer| Failure::of(&answer))?;
+            result = answers::rows(&mut self.connection.client, sql, &[]).await;
+        }
+        match result {
+            Ok(Ok(rows)) => Ok(rows),
+            Ok(Err(e)) => Err(Failure::Error(e.message)),
+            Err(e) if e.kind == HostErrorKind::Locked => Err(Failure::Locked(e.message)),
+            Err(e) if e.kind == HostErrorKind::Lost => Err(Failure::Unreachable(e.message)),
+            Err(e) => Err(Failure::Error(e.message)),
+        }
+    }
 }
 
 /// Runs statements that return nothing, as a session's settings.

@@ -1,0 +1,1 @@
+select array[label] as labels, array[price] as prices, array[span] as spans, array[spans] as multiranges, array[place] as places, array[addr] as addrs, array[maybe_label] as maybe_labels, array[coalesce(maybe_label, 'front'::shelf)] as filled from stock

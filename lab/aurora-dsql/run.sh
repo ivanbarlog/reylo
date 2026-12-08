@@ -12,17 +12,20 @@ case "$DATABASE_URL" in *.dsql.*.on.aws*) ;; *) echo "DATABASE_URL names no Auro
 # cluster is a throwaway one, so CI is unset for the whole run.
 unset CI
 here="$PWD"
+count() { "$reylo" run "$1" | sed -n 4p | tr -d ' '; }
 work=""
+other=""
 kept=""
 cleanup() {
   [ -n "$kept" ] && cp "$kept" "$here/reylo/schema.sql" && rm -f "$here"/reylo/migrations/*_reviews*.sql
   [ -n "$work" ] && rm -rf "$work"
+  [ -n "$other" ] && rm -rf "$other"
   return 0
 }
 trap cleanup EXIT
 
 # Starts from an empty database: what an earlier run left is dropped.
-"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists __reylo_migrations" >/dev/null
+"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists __reylo_migrations" "drop table if exists __reylo_migrations_lock" >/dev/null
 
 echo "== a refused schema changes nothing"
 printf 'create table tags (id serial primary key, labels text[]);\n' > /tmp/reylo-dsql-refused.sql
@@ -63,13 +66,13 @@ if [ "${1:-}" = "--shadows" ]; then
 fi
 
 "$reylo" run "drop table if exists reviews" "drop table books" "drop table authors" "drop table __reylo_migrations" >/dev/null
+[ "$(count "select count(*) from __reylo_migrations_lock")" = 0 ] || { echo "a run left its hold on the database" >&2; exit 1; }
 
 # A project of its own, on a history of its own: what two deploys at once, a failed index build, and
 # a refused push leave.
 work="$(mktemp -d)"
 mkdir -p "$work/reylo/migrations"
-count() { "$reylo" run "$1" | sed -n 4p | tr -d ' '; }
-"$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" >/dev/null
+"$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" "drop table if exists one" "drop table if exists two" "drop table if exists three" >/dev/null
 
 echo "== two deploys at once run a data migration once"
 printf 'create table counter (id int primary key, n int not null);\n' > "$work/reylo/migrations/20261129000000_counter.sql"
@@ -93,6 +96,37 @@ if "$reylo" migrate deploy; then echo "a unique index over duplicates was built"
 printf 'create index async dup_label on dup (label);\n' > reylo/migrations/20261129000500_dup_label.sql
 "$reylo" migrate deploy
 
+echo "== two deploys at once from checkouts with different pending migrations: one runs, the other changes nothing"
+other="$(mktemp -d)"
+mkdir -p "$other/reylo/migrations"
+cp reylo/migrations/* "$other/reylo/migrations/"
+printf 'create table one (id int primary key);\n' > reylo/migrations/20261129000600_one.sql
+printf 'create table two (id int primary key);\n' > "$other/reylo/migrations/20261129000600_two.sql"
+"$reylo" migrate deploy > first.log 2>&1 & first=$!
+(cd "$other" && "$reylo" migrate deploy) > second.log 2>&1 & second=$!
+wait "$first" || true
+wait "$second" || true
+# The later of the two is refused while the first runs, or finds a migration its files don't have once it's done.
+ran="$(count "select count(*) from __reylo_migrations where name in ('20261129000600_one.sql', '20261129000600_two.sql')")"
+made="$(count "select count(*) from pg_class where relname in ('one', 'two') and relkind = 'r'")"
+[ "$ran" = 1 ] && [ "$made" = 1 ] || { echo "both deploys ran their migrations ($ran recorded, $made tables made)" >&2; cat first.log second.log >&2; exit 1; }
+[ "$(count "select count(*) from __reylo_migrations_lock")" = 0 ] || { echo "a deploy left its hold on the database" >&2; cat first.log second.log >&2; exit 1; }
+"$reylo" run "drop table if exists one" "drop table if exists two" "delete from __reylo_migrations where name in ('20261129000600_one.sql', '20261129000600_two.sql')" >/dev/null
+rm reylo/migrations/20261129000600_one.sql
+
+echo "== a run cut off holds the database until reylo migrate release frees it"
+"$reylo" run "insert into __reylo_migrations_lock (id, holder, host, pid) values (1, 'gone', 'a-crashed-runner', 1)" >/dev/null
+printf 'create table three (id int primary key);\n' > reylo/migrations/20261129000700_three.sql
+if "$reylo" migrate deploy > held.log 2>&1; then echo "a deploy ran beside a run holding the database" >&2; cat held.log >&2; exit 1; fi
+grep -q "Another reylo migrate run is using this database" held.log || { cat held.log >&2; exit 1; }
+grep -q "on a-crashed-runner (process 1)" held.log || { cat held.log >&2; exit 1; }
+[ "$(count "select count(*) from pg_class where relname = 'three'")" = 0 ] || { echo "the refused deploy changed the database" >&2; exit 1; }
+"$reylo" migrate release | grep -q "Released this database from the run started at"
+"$reylo" migrate release | grep -q "No run is using this database"
+"$reylo" migrate deploy
+"$reylo" run "drop table three" "delete from __reylo_migrations where name = '20261129000700_three.sql'" >/dev/null
+rm reylo/migrations/20261129000700_three.sql
+
 if [ "${1:-}" = "--shadows" ]; then
   echo "== db push waits for an index it adds alone"
   cat reylo/migrations/*_counter.sql reylo/migrations/*_dup.sql reylo/migrations/*_dup_label.sql > reylo/schema.sql
@@ -105,5 +139,5 @@ if [ "${1:-}" = "--shadows" ]; then
   "$reylo" run "select label from dup" >/dev/null
 fi
 cd "$here"
-"$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" "drop table __reylo_migrations" >/dev/null
+"$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" "drop table __reylo_migrations" "drop table if exists __reylo_migrations_lock" >/dev/null
 echo "ok"

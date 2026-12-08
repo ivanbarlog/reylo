@@ -787,6 +787,15 @@ impl Db {
         false
     }
 
+    /// Whether the database is a libSQL server's (Turso Cloud's), reached over HTTP.
+    pub fn is_libsql_server(&self) -> bool {
+        #[cfg(feature = "cli")]
+        if matches!(self, Db::Libsql(_)) {
+            return true;
+        }
+        false
+    }
+
     /// Whether the database is an Amazon Aurora DSQL cluster's: decided by the endpoint its URL connects
     /// to, never by what its catalog holds, since an ordinary Postgres database may have a `sys.jobs`
     /// of its own. A connection a host holds is never one.

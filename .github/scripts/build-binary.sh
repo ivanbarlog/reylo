@@ -55,7 +55,7 @@ if ! command -v rustup > /dev/null; then
     *-windows-*)
       host=x86_64-pc-windows-msvc
       [ "$(uname -m)" = aarch64 ] && host=aarch64-pc-windows-msvc
-      curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
+      curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
       "$RUNNER_TEMP/rustup-init.exe" -y --profile minimal --default-toolchain none
       ;;
     *) curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none ;;

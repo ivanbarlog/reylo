@@ -12289,6 +12289,37 @@ fn reylo_run_refuses_a_file_that_is_not_there() {
     })
 }
 
+/// A libSQL server holds no lock a session can take, so a run holds it with a row of
+/// `__reylo_migrations_lock`, which it deletes as it ends. A run cut off leaves the row, and every
+/// run after it, on any machine, is refused with when and where it started, changing nothing, until
+/// `reylo migrate release` deletes it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_turso_run_holds_the_database_with_a_row_until_it_ends() {
+    let Some(mut p) = P::turso().await else { return };
+    p.file("20261027100000_t.sql", "create table t (id integer primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select count(*) as n from __reylo_migrations_lock").await[0].text("n"), "0", "the run deleted its row");
+    // A run cut off on another machine.
+    p.exec("insert into __reylo_migrations_lock (id, holder, host, pid) values (1, 'gone', 'a-crashed-runner', 1)").await;
+    p.file("20261027110000_u.sql", "create table u (id integer primary key);");
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    let out = p.output();
+    assert_has!(&out, r"✗ Another reylo migrate run is using this database\n +It started at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC on a-crashed-runner \(process 1\) and hasn't finished\.");
+    assert_has!(&out, r"reylo migrate release --url <url>");
+    assert!(p.try_rows("select 1 from u").await.is_err(), "the refused run changed nothing");
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"Another reylo migrate run is using this database");
+    p.status().await;
+    assert_has!(p.output(), r"Another reylo migrate run has used this database since [^\n]+ on a-crashed-runner");
+    assert_eq!(p.run(async |o, log| reylo_migrate::release_database(o, log).await).await, 0);
+    assert_has!(p.output(), r"✓ Released this database from the run started at [^\n]+ on a-crashed-runner \(process 1\)");
+    assert_eq!(p.run(async |o, log| reylo_migrate::release_database(o, log).await).await, 0);
+    assert_has!(p.output(), r"✓ No run is using this database");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql", "20261027110000_u.sql"]);
+}
+
 /// A libSQL server ends a stream left idle: one outside a transaction is opened again, with the
 /// pragmas the connection set (a migration turns foreign keys off before its transaction, so that a
 /// table it rebuilds cascades nothing), and one inside a transaction is an error, since the server

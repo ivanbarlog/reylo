@@ -118,7 +118,7 @@ On a DSQL endpoint, Reylo Migrate works within its rules:
 - An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
 - A new table's foreign keys go in its `create table`. One added to a table that exists is `not valid`: DSQL validates none, but each holds for every row written after it.
 - A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
-- A migration one deploy has started holds every other deploy back, since DSQL has no advisory locks.
+- One run uses a database at a time. Each command that changes the schema or its history writes a row in `__reylo_migrations_lock` and deletes it when the run ends. A second run started meanwhile is refused without waiting.
 
 Write an index this way in `schema.sql` too:
 
@@ -145,6 +145,28 @@ $ reylo migrate new add_events
 
 Nothing was changed.
 ```
+
+A run started while another is using the database is refused:
+
+```terminal
+$ reylo migrate deploy
+✗ Another reylo migrate run is using this database
+  It started at 2026-12-07 10:42:13 UTC on ci-runner-7 (process 4121) and hasn't finished.
+  Try again once it finishes.
+  If it was interrupted and nothing else is running, free the database:
+    reylo migrate release --url <url>
+
+Nothing was changed.
+```
+
+A killed run, such as a crash, a Ctrl-C or a cancelled CI job, leaves its row behind. There is no automatic timeout, so a slow run can never overlap the next. Once nothing else is running, free the database with [`reylo migrate release`](/docs/migrate/cli#release):
+
+```terminal
+$ reylo migrate release
+✓ Released this database from the run started at 2026-12-07 10:42:13 UTC on ci-runner-7 (process 4121)
+```
+
+Reylo leaves `__reylo_migrations_lock` out alongside the migration history table.
 
 ## Shadow clusters
 

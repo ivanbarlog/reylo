@@ -26,6 +26,7 @@
 
 mod analyze;
 mod compact_json;
+mod generators;
 mod lint;
 mod lsp;
 mod matched;
@@ -51,8 +52,9 @@ Commands:
     --format rust          Print each statement's Rust module for sqlx
   lint <paths>             Find filters and joins without an index
     --url <url>            Use this database instead of the project's
-  generate <generator>     Write one typed file from your .sql files
-    --out <file>           The file to write
+  generate [generator]     Run generators from .reylo.yaml, or a built-in generator
+    --out <file>           The file to write (built-in generators)
+    --url <url>            Use this database instead of the project's
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -66,9 +68,10 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-const GENERATE_USAGE: &str = "Usage: reylo generate <generator> [<file.sql | directory | 'glob'> ...] --out <file>
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...] [--url <url>]
+       reylo generate <typescript | rust-sqlx> [<file.sql | directory | 'glob'> ...] --out <file>
 
-Writes every .sql file's query into one file, typed by the project's database.
+Runs generators configured under `generators:` in .reylo.yaml, or a built-in generator.
 
 Generators:
   typescript                Each query as an export, with .run() and its types; runs from the
@@ -76,15 +79,15 @@ Generators:
   rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query] writes them, for
                             the crate's reylo dependency
 
-Each query is named after its file, in any directory: get_user.sql is getUser in TypeScript and
-get_user in Rust, and two files with one name fail. A directory is searched for .sql files,
-skipping node_modules, dist, build, out, target, coverage, hidden directories and what git
-ignores (unless git ignores the directory itself). A glob in quotes is expanded by Reylo.
+Third-party generators (configured in .reylo.yaml):
+  generators:
+    zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
 
-The typescript generator takes paths. With none, rust-sqlx reads every .sql file under the
-crate's src/, or at a workspace's root under each member's. A query edited since it was generated fails
-to compile in Rust until it is generated again. Exits with 1 when any statement fails, writing
-nothing.";
+With no generator name, `reylo generate` runs every generator declared under `generators:`.
+Passing paths or globs scopes the `queries` array to matching .sql files and sets `scoped: true`.
+Each generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying the
+database `schema` and analyzed `queries`, writes its own files, and replies with one JSON-RPC
+response line on stdout. Exits with 1 when any statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
@@ -108,6 +111,7 @@ Commands:
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -144,7 +148,7 @@ fn usage(group: &str) -> &'static str {
 }
 
 /// Every command of those groups, as it's typed.
-const COMMANDS: [&str; 12] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
+const COMMANDS: [&str; 13] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate release", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
 
 /// Names another tool gives these commands, and the one each is here.
 const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate", "migrate new"), ("pull", "db introspect")];
@@ -153,7 +157,7 @@ const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate"
 /// takes dim. Piped, it is the text alone.
 fn painted_usage(group: &str) -> String {
     use reylo_migrate::commands::paint;
-    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( <\S+)?(\s{2}.*)$").unwrap();
+    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( [<\[]\S+)?(\s{2}.*)$").unwrap();
     let lines = usage(group).lines().map(|line| {
         if let Some(rest) = line.strip_prefix("Usage: ") {
             return format!("{} {rest}", paint("bold", "Usage:"));
@@ -518,7 +522,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")));
     }
     // These start from the database; the rest need a project to work on.
-    if !matches!(command, "migrate init" | "migrate history pull" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
+    if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
         let home = opts.schema.parent().unwrap_or(&opts.root);
         return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()));
     }
@@ -550,6 +554,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "migrate history pull" => reylo_migrate::history_pull(&opts, &mut log).await,
             "migrate status" => reylo_migrate::status(&opts, &mut log).await,
             "migrate lock" => reylo_migrate::lock_from_history(&opts, &mut log).await,
+            "migrate release" => reylo_migrate::release_database(&opts, &mut log).await,
             "migrate dev" => reylo_migrate::dev(&opts, in_ci, &mut log).await,
             "migrate deploy" if has("dry-run") => reylo_migrate::dry_run_then(&opts, then, &mut log).await,
             "migrate deploy" => reylo_migrate::deploy(&opts, &mut log).await,
@@ -582,20 +587,18 @@ fn ci(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0"))
 }
 
-/// `reylo generate <generator> [paths] [--out <file>]`.
+/// `reylo generate [generator] [paths...] [--url <url>] [--out <file>]`.
 fn generate_command(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{GENERATE_USAGE}");
-        return if args.is_empty() { 2 } else { 0 };
+        return 0;
     }
-    let generator = args[0].as_str();
-    if generator == "typescript" {
+    if let Some("typescript") = args.first().map(String::as_str) {
         eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
         return 2;
     }
-    if generator != "rust-sqlx" {
-        eprintln!("reylo generate: no generator {generator}: use typescript or rust-sqlx (reylo generate --help)");
-        return 2;
+    if args.first().map(String::as_str) != Some("rust-sqlx") {
+        return generators::run(args);
     }
     if !args[1..].iter().any(|a| a == "--out" || a == "-o" || a.starts_with("--out=")) {
         eprintln!("reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)");

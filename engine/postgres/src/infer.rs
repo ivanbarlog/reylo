@@ -149,6 +149,26 @@ pub const POSTGRES_FRAME_VALUES: &[&str] = &["first_value", "last_value"];
 /// `enum_range`, which answers an array of an enum's labels in order, never NULL nor holding one,
 /// whatever its arguments (which only say the type, and the bounds where they are not NULL).
 pub const POSTGRES_ENUM_RANGE: &str = "enum_range";
+/// The constructors of the built-in range types, each named as its type, with the type's oid: a
+/// NULL bound is an unbounded end and a NULL flags argument an error, so a call answers a range
+/// whatever its arguments. A range type of a user's has a constructor of its name too, which is
+/// a function of the user's.
+pub const POSTGRES_RANGE_CONSTRUCTORS: &[(&str, u32)] = &[("int4range", 3904), ("numrange", 3906), ("tsrange", 3908), ("tstzrange", 3910), ("daterange", 3912), ("int8range", 3926)];
+/// The constructors of the built-in multirange types, each named as its type, with the type's
+/// oid: of no argument the empty one, and of ranges, or of an array of them, NULL for a NULL
+/// argument and an error for a NULL range among them.
+pub const POSTGRES_MULTIRANGE_CONSTRUCTORS: &[(&str, u32)] =
+    &[("int4multirange", 4451), ("nummultirange", 4532), ("tsmultirange", 4533), ("tstzmultirange", 4534), ("datemultirange", 4535), ("int8multirange", 4536)];
+
+/// The type a built-in range or multirange constructor returns, where `name` and `arity` are
+/// one's.
+fn constructed(name: &str, arity: usize) -> Option<(u32, bool)> {
+    if let Some((_, oid)) = POSTGRES_RANGE_CONSTRUCTORS.iter().find(|(n, _)| *n == name) {
+        return matches!(arity, 2 | 3).then_some((*oid, true));
+    }
+    let (_, oid) = POSTGRES_MULTIRANGE_CONSTRUCTORS.iter().find(|(n, _)| *n == name)?;
+    (arity <= 1).then_some((*oid, arity == 0))
+}
 /// The set-returning functions among the ones the rules read, every name of the lists above with
 /// a built-in overload that is `proretset` on PostgreSQL 18, and `unnest`: a target that calls one
 /// may be no row or several ([`one_value`]).
@@ -183,14 +203,15 @@ const POSTGRES_JSONB_NULL_CASTS: &[&str] = &["bool", "numeric", "int2", "int4", 
 /// there on may be a domain over any type.
 const FIRST_USER_OID: u32 = 16384;
 /// Postgres built-ins that never answer NULL, whatever their arguments: the clock and random
-/// functions, and the constructors that turn a NULL argument into an empty string or a JSON null.
-/// A `VARIADIC` call is read as nothing, since `concat(VARIADIC NULL::text[])` is NULL.
+/// functions, the constructors that turn a NULL argument into an empty string or a JSON null, and
+/// `enum_first` and `enum_last`, whose argument only says the enum, and which raise for an enum
+/// with no label. A `VARIADIC` call is read as nothing, since `concat(VARIADIC NULL::text[])` is NULL.
 /// `uuidv4` is PostgreSQL 18's; `uuidv7` is NULL for a NULL shift, so it is in [`POSTGRES_TOTAL`],
 /// and never NULL without one.
 pub const POSTGRES_NEVER_NULL: &[&str] = &[
     "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "gen_random_uuid", "uuidv4", "random",
     "concat", "quote_nullable", "num_nulls", "num_nonnulls",
-    "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array",
+    "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array", "enum_first", "enum_last",
 ];
 /// The type a never-null built-in returns ([`POSTGRES_NEVER_NULL`], and of no argument
 /// [`POSTGRES_NO_ARGUMENT_NEVER_NULL`]), where it is the one type whatever the arguments: none is
@@ -335,10 +356,12 @@ pub fn postgres_operator_names() -> Vec<&'static str> {
 pub fn postgres_function_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = Vec::new();
     let typed = POSTGRES_TOTAL_FOR.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    let constructors = POSTGRES_RANGE_CONSTRUCTORS.iter().chain(POSTGRES_MULTIRANGE_CONSTRUCTORS).map(|(name, _)| *name).collect::<Vec<_>>();
     let lists: &[&[&'static str]] = &[
         FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
         POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
         POSTGRES_FRAME_VALUES, POSTGRES_SET_RETURNING, POSTGRES_SERIES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE], crate::jsonshape::POSTGRES_FUNCTIONS,
+        &constructors,
     ];
     let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
     for list in lists.iter().copied().chain([from.as_slice()]) {
@@ -774,9 +797,17 @@ pub struct Trust {
     /// The statement's parameter types in `$n` order, from its describe, which a parameter has
     /// at every read of it but the first; empty where the build has no describe of the statement.
     pub param_types: Vec<u32>,
-    /// The built-in type names a cast may target and keep its argument's nullability. `None`
-    /// trusts every name, which is what SQLite gets: nothing there can define a cast.
+    /// The type names a cast may target and keep its argument's nullability, a type of a user's
+    /// among them. `None` trusts every name, which is what SQLite gets: nothing there can define
+    /// a cast.
     pub cast_targets: Option<HashSet<String>>,
+    /// The oid of each type [`Trust::cast_targets`] names that the catalog gave one for, which a
+    /// cast names as the type of its value where [`POSTGRES_CASTS`] does not.
+    pub cast_oids: HashMap<String, u32>,
+    /// Each domain the catalog resolved, as the coercion a cast to it runs: one value of the
+    /// ultimate base type, or each element of an array, domains over domains resolved. A cast to
+    /// a domain runs that coercion, and is decided as the coercion is.
+    pub coercions: HashMap<String, Coercion>,
     /// Functions the host registers on its own connection, by name, with the type oid each
     /// returns: NULL only when an argument is NULL.
     pub total: HashMap<String, u32>,
@@ -886,6 +917,48 @@ impl Trust {
 
     fn cast(&self, name: &str) -> bool {
         self.cast_targets.as_ref().is_none_or(|t| t.contains(name))
+    }
+
+    /// The coercion a cast to `name` runs. A written array type, or a domain whose base is an
+    /// array, converts each element; any other type converts one value. `None` where the catalog
+    /// did not establish the conversion, whose cast proves nothing.
+    fn coercion(&self, name: &str, bounds: bool) -> Option<Coercion> {
+        let resolved = match self.coercions.get(name) {
+            Some(coercion) => coercion.clone(),
+            None if self.cast_oids.contains_key(name) && self.cast_targets.as_ref().is_some_and(|t| !t.contains(name)) => return None,
+            None => Coercion::Value { to: name.to_string() },
+        };
+        if !bounds {
+            return Some(resolved);
+        }
+        Some(Coercion::Elements { to: resolved.to().to_string(), array: format!("_{name}") })
+    }
+
+    /// Whether a cast that runs `coercion` keeps its argument's nullability. An element coercion
+    /// needs the element type, and the array type a cast of the array may run.
+    fn trusts_coercion(&self, coercion: &Coercion, bounds: bool) -> bool {
+        match coercion {
+            Coercion::Value { to } => self.cast(to),
+            Coercion::Elements { to, array } => self.cast(to) && self.cast(array) && (!bounds || self.cast(&format!("_{to}"))),
+        }
+    }
+}
+
+/// The coercion PostgreSQL runs for a cast: one value, or each element of an array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Coercion {
+    /// One value, converted to this type.
+    Value { to: String },
+    /// Each element, converted to `to`. A cast of the array may also run the cast to `array`.
+    Elements { to: String, array: String },
+}
+
+impl Coercion {
+    /// The type whose cast decides nullability: the base type, or the element type.
+    fn to(&self) -> &str {
+        match self {
+            Coercion::Value { to } | Coercion::Elements { to, .. } => to,
+        }
     }
 }
 
@@ -1808,6 +1881,24 @@ fn reads_unread(expr: &Expr) -> bool {
     }
 }
 
+/// Every type the rules name for `expr` or a value it is made of, given the leaf probe: what
+/// [`items_nullable`] and [`nesting`] ask [`resolve`] and `is_array` about.
+pub fn named_types(expr: &Expr, leaves: Option<&[DescribedColumn]>, out: &mut Vec<u32>) {
+    out.extend(resolve(expr, leaves).type_oid);
+    match expr {
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
+        Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().for_each(|o| named_types(o, leaves, out)),
+        Expr::Array { items, .. } => items.iter().for_each(|i| named_types(i, leaves, out)),
+        Expr::Call(call) => call.args.iter().for_each(|a| named_types(a, leaves, out)),
+        Expr::Trusted(t) => {
+            named_types(&t.then, leaves, out);
+            named_types(&t.otherwise, leaves, out);
+        }
+        Expr::Converted(c) => named_types(&c.values, leaves, out),
+        Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) | Expr::Leaf(_) | Expr::Row(..) | Expr::JsonPath { .. } => {}
+    }
+}
+
 /// What the operands of an [`Expr::Every`] or an [`Expr::Any`] of type `ty` say of the elements
 /// of the array it is: each operand's own elements, as a `CASE`'s or a `coalesce`'s arrays. `||`,
 /// `array_append` and `array_prepend` also take a value that is no array, which is one element of
@@ -2431,7 +2522,10 @@ impl Reader<'_> {
             // `ROW(a, b)` and `(a, b)` build a row whatever their fields hold, and a cast of one
             // to a composite type only relabels it: no cast can be defined from `record`.
             Some(NodeEnum::RowExpr(_)) if self.dialect == Dialect::Postgres => Expr::NonNull(None),
-            Some(NodeEnum::TypeCast(t)) if self.dialect == Dialect::Postgres && matches!(t.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::RowExpr(_))) => Expr::NonNull(None),
+            Some(NodeEnum::TypeCast(t)) if self.dialect == Dialect::Postgres && matches!(t.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::RowExpr(_))) => {
+                let target = t.type_name.as_ref().and_then(|n| builtin_name(&n.names)).filter(|name| self.trust.coercion(name, false).is_some_and(|coercion| self.trust.trusts_coercion(&coercion, false)));
+                Expr::NonNull(target.and_then(|name| self.trust.cast_oids.get(&name).copied()))
+            }
             Some(NodeEnum::TypeCast(t)) => {
                 let (Some(arg), Some(target)) = (t.arg.as_deref(), t.type_name.as_ref()) else { return Expr::Unknown };
                 if target.setof || target.pct_type {
@@ -2439,19 +2533,30 @@ impl Reader<'_> {
                 }
                 let Some(name) = builtin_name(&target.names) else { return Expr::Unknown };
                 let operand = self.read(arg);
-                let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&name.as_str()) && !finite_time(arg, self.trust);
-                // A cast to an array of a built-in type casts each element: an array stays an
-                // array (`ARRAY[]::int[]`, `'{}'::text[]`), and NULL only where it was NULL. A
-                // user's cast to the array type is listed under that type's own name, `_int4`.
-                if !target.array_bounds.is_empty() {
-                    return match self.dialect {
-                        Dialect::Postgres if self.trust.cast(&name) && self.trust.cast(&format!("_{name}")) => {
+                // A cast runs one coercion. The written target resolves through domains to its
+                // ultimate base. An array base, or array bounds on the cast, converts each
+                // element, and the type whose guards decide element nullability is that element
+                // type, domains on it resolved. Otherwise the cast converts one value of the base
+                // type. The result still names the written type. A conversion the catalog did not
+                // establish proves nothing.
+                let bounds = !target.array_bounds.is_empty();
+                let Some(coercion) = self.trust.coercion(&name, bounds) else { return Expr::Unknown };
+                let to = coercion.to();
+                let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&to) && !finite_time(arg, self.trust);
+                match &coercion {
+                    Coercion::Elements { .. } => match self.dialect {
+                        Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
                             // Each element is cast as one value is, keeping its nullability but
                             // where a JSON null cast to a number or a boolean is NULL
                             // (`ARRAY['null'::jsonb]::int[]` is `{NULL}`).
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
-                            // Of the built-in array type, which an array of it nests in turn.
-                            let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
+                            // The written type: the domain's own where the cast has no bounds, and
+                            // the built-in array type where it does.
+                            let ty = if bounds {
+                                POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is)
+                            } else {
+                                self.cast_type(&name)
+                            };
                             // An element that is an infinite timestamp casts to NULL: an array of a
                             // NULL element beside the operand says its elements may be.
                             // An `ARRAY[…]` is cast element by element, each read as one value's cast is.
@@ -2462,29 +2567,29 @@ impl Reader<'_> {
                             Expr::Every(operands, ty)
                         }
                         _ => Expr::Unknown,
-                    };
-                }
-                match self.dialect {
-                    Dialect::Postgres if self.trust.cast(&name) => {
-                        let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
-                        // A cast to a built-in type the rules do not name is no path, where a
-                        // catalog says the name is a built-in's.
-                        let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
-                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(unnamed, |(_, o)| Ty::Is(*o)))
-                    }
-                    // A type a user's cast function targets: the cast is a built-in one where the
-                    // operand's type is none of that function's sources.
-                    Dialect::Postgres => {
-                        let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
-                        self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
-                    }
-                    Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
-                        let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
-                        Expr::Every(vec![operand], ty)
-                    }
-                    _ => Expr::Unknown,
+                    },
+                    Coercion::Value { .. } => match self.dialect {
+                        Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
+                            Expr::Every(vec![operand], self.cast_type(&name))
+                        }
+                        // A domain the catalog resolved is decided by the type its cast converts to.
+                        // Where that type is not one a cast may target, the cast proves nothing.
+                        Dialect::Postgres if self.trust.coercions.contains_key(&name) => Expr::Unknown,
+                        // A type a user's cast function targets: the cast is a built-in one where the
+                        // operand's type is none of that function's sources.
+                        Dialect::Postgres => {
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
+                            self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
+                        }
+                        Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
+                            let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
+                            Expr::Every(vec![operand], ty)
+                        }
+                        _ => Expr::Unknown,
+                    },
                 }
             }
             Some(NodeEnum::AExpr(a)) => {
@@ -2705,6 +2810,20 @@ impl Reader<'_> {
         }
     }
 
+    /// The type a trusted cast to `name` gives its value: the one [`POSTGRES_CASTS`] names, else
+    /// the one the catalog gave the name ([`Trust::cast_oids`]). A cast to a type neither names is
+    /// no path where no catalog was read, and of no type the rules name where one was.
+    fn cast_type(&self, name: &str) -> Ty {
+        if let Some((_, oid)) = POSTGRES_CASTS.iter().find(|(n, _)| *n == name) {
+            return Ty::Is(*oid);
+        }
+        match self.trust.cast_oids.get(name) {
+            Some(&oid) => Ty::Is(oid),
+            None if self.trust.cast_targets.is_none() => Ty::Opaque,
+            None => Ty::Unknown,
+        }
+    }
+
     /// A call, its arguments read where an aggregate's FILTER holds: only rows the FILTER passes
     /// reach an aggregate, so a column it is strict in is not NULL in what it aggregates
     /// (`array_agg(x) FILTER (WHERE x IS NOT NULL)`).
@@ -2814,6 +2933,13 @@ impl Reader<'_> {
                 None => Expr::Unknown,
             },
             (Dialect::Postgres, POSTGRES_ENUM_RANGE, 1 | 2) if self.trust.builtin(POSTGRES_ENUM_RANGE) => Expr::Array { non_null: true, items: Vec::new(), converted: None },
+            // A range's constructor answers a range whatever its arguments; a multirange's, of
+            // ranges, is NULL for a NULL one.
+            (Dialect::Postgres, n, arity) if constructed(n, arity).is_some() && self.trust.builtin(n) => match constructed(n, arity) {
+                Some((oid, true)) => Expr::NonNull(Some(oid)),
+                Some((oid, false)) => Expr::Every(self.args(f, projection), Ty::Is(oid)),
+                None => Expr::Unknown,
+            },
             (Dialect::Postgres, n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
             (Dialect::Postgres, n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) && self.trust.builtin(n) => Expr::Every(self.args(f, projection), Ty::Is(oid::TEXT)),
             (Dialect::Postgres, n, 2..) if POSTGRES_SERIES.contains(&n) && self.trust.builtin(n) => Expr::NonNull(None),
@@ -2956,6 +3082,11 @@ impl Reader<'_> {
             (n, 1..) if POSTGRES_TOTAL_FOR.iter().any(|(name, _)| *name == n) => (Claim::Every(None, Ty::Unknown), POSTGRES_TOTAL_FOR.iter().find(|(name, _)| *name == n).map(|(_, t)| (0, *t))),
             ("array_append" | "array_prepend", 2) => (Claim::Every(None, Ty::Appends), None),
             (n, _) if POSTGRES_TOTAL.contains(&n) => (Claim::Every(None, if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown }), None),
+            (n, arity) if constructed(n, arity).is_some() => match constructed(n, arity) {
+                Some((oid, true)) => (Claim::NonNull(Some(oid)), None),
+                Some((oid, false)) => (Claim::Every(None, Ty::Is(oid)), None),
+                None => return None,
+            },
             _ => return None,
         })
     }

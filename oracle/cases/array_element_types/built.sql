@@ -1,0 +1,1 @@
+select array['front'::shelf, 'back'::shelf] as shelves, array[1.50::amount, 2.00::amount] as amounts, array[int4range(1, 3), int4range(5, 7)] as ranges, array[1, 2] as ints, array[1.50::numeric, 2.00::numeric] as nums

@@ -135,17 +135,98 @@ If Reylo cannot reach the database or read the input, it exits with 2.
 
 ## Custom codegen
 
-Build your own code generator or tooling in any language on top of Reylo's type descriptors.
+Build your own code generator in any language on top of Reylo's schema and query descriptors.
 
-### From the CLI
+### Configured generators
 
-Pipe `reylo analyze` into your generator script. When reading several files, each line is one JSON descriptor with `file` set:
+Register a generator under [`generators`](/docs/configuration#generators) in `.reylo.yaml`:
+
+```yaml title=".reylo.yaml"
+generators:
+  zod:
+    command: [bun, scripts/gen-zod.ts]
+    options:
+      out: src/zod.ts
+```
+
+In TypeScript or JavaScript, use `defineGenerator()` from `reylo/generator`. It reads stdin, writes the JSON-RPC reply, and routes `console.log()` calls to stderr:
+
+```ts title="scripts/gen-zod.ts"
+import { writeFileSync } from "node:fs";
+import { defineGenerator } from "reylo/generator";
+
+defineGenerator(({ schema, queries, options }) => {
+  const out = String(options?.out ?? "src/generated.ts");
+  const header = `// ${schema.tables.length} tables, ${queries.length} queries\n`;
+  const names = schema.tables.map((t) => JSON.stringify(t.name)).join(" | ");
+  writeFileSync(out, `${header}export type TableName = ${names || "never"};\n`);
+  return { files: [out] };
+});
+```
+
+The `reylo/generator` entry point also exports `runGenerator()` for stream tests, all payload types, and Reylo Type Defs types.
+
+Run your configured generators with `reylo generate`:
+
+```sh
+reylo generate
+```
+
+### Generator protocol
+
+Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo spawns each command from your project root with your resolved `.env` environment, and forwards stderr to the terminal.
+
+Reylo writes one JSON-RPC request line to stdin and closes stdin:
+
+```jsonc
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":1,"reylo_version":"0.10.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","options":{"out":"src/zod.ts"},"schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+```
+
+Each field of `params`:
+
+| Field | What it holds |
+| --- | --- |
+| `version` | Protocol major version (`1`) |
+| `reylo_version` | Reylo CLI version |
+| `dialect` | Database name and server version |
+| `root` | Absolute path to your project root |
+| `options` | Free-form `options` object from `.reylo.yaml`, when set |
+| `scoped` | `true` when path or glob arguments filtered `queries` |
+| `schema` | Structured `SchemaDescriptor` for the whole database |
+| `queries` | Sorted array of `{ file, raw, descriptor }` entries |
+
+Each field of `schema`:
+
+| Field | What it holds |
+| --- | --- |
+| `dialect` | Database name and server version |
+| `default_schema` | Active default schema, such as `public` or `main` |
+| `tables` | Tables, views, materialized views, and foreign tables |
+| `types` | Named Postgres enums, domains, composites, and ranges |
+| `extras` | Dialect objects such as schemas, extensions, functions, policies, triggers, and routines |
+
+Inside `tables` and `queries`:
+
+- **Tables and columns.** Each table carries its `columns` with [Reylo Type Defs](/docs/typedefs) types, nullability, and defaults. Columns also include generated kinds, readonly flags, and comments. Tables expose primary keys, foreign keys, and unique constraints. Indexes, checks, and dialect extras sit alongside them. Migration history tables are excluded.
+- **Queries.** Entries are sorted by their project-relative `file` path with forward slashes. Each holds the `raw` SQL text and its full `StatementDescriptor`.
+
+Your generator writes its own files directly, then prints one JSON-RPC response line on stdout:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"files":["src/zod.ts"],"warnings":[]}}
+```
+
+Both `files` and `warnings` are optional, and `"result": null` is also valid. Return a JSON-RPC `error` object or exit non-zero to fail the run.
+
+### CLI piping
+
+For lightweight scripts that only need queries, pipe `reylo analyze` into your command. When reading several files, each line is one JSON descriptor with `file` set:
 
 ```sh
 reylo analyze 'queries/**/*.sql' | python3 scripts/codegen.py
 ```
 
-### From JavaScript
+### JavaScript API
 
 Call `analyze()` from `reylo` in Node 24+ or Bun to inspect statements inside a script or build step:
 
@@ -169,12 +250,40 @@ How `analyze()` behaves:
 
 - **Configuration.** Reads `direct_url` from `.reylo.yaml` or `DATABASE_URL`, along with `allow_untyped_params`. Pass `url` to override it.
 - **Live connections.** Calls with the same URL share one connection, and each call reads the current schema afresh.
-- **Diagnostics.** A refused statement returns empty `result.columns` and puts `message`, `start`, `end` and optional `code` in `diagnostics`. The promise rejects only when Reylo cannot connect or analyze at all.
+- **Diagnostics.** A refused statement returns empty `result.columns` and reports errors in `diagnostics`. Each entry holds `message`, `start`, and `end`. Database errors also include `code`. The promise rejects only when Reylo cannot connect or analyze at all.
 - **Bundle size.** Apps that never import `analyze()` bundle none of it.
 
 ## `reylo generate`
 
-Writes every query into one TypeScript file ([Codegen](/docs/typescript#codegen)):
+Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, or a built-in generator.
+
+Run every configured generator, or name one:
+
+```sh
+reylo generate
+reylo generate zod
+```
+
+Pass `.sql` files, directories, or quoted globs to scope `params.queries`. The full `params.schema` is always sent, and `params.scoped` becomes `true`:
+
+```sh
+reylo generate 'src/queries/**/*.sql'
+reylo generate zod src/queries/users
+```
+
+Pass `--url` with configured generators to target another database:
+
+```sh
+reylo generate --url "$STAGING_DATABASE_URL"
+```
+
+How `reylo generate` runs custom generators:
+
+- **Single pass.** Reylo analyzes your schema and queries once up front, then runs each selected generator sequentially by name.
+- **Query discovery.** Auto-discovery skips `node_modules`, build folders, and git-ignored files. It also skips Reylo's `dir` folder so migrations aren't treated as queries. Projects with zero `.sql` files still run with `queries: []`.
+- **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
+
+Run the built-in `typescript` generator to write every query into one [TypeScript file](/docs/typescript#codegen):
 
 ```terminal
 $ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts

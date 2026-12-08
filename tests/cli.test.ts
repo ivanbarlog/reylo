@@ -287,7 +287,7 @@ test("reylo migrate init starts no project in the home directory, and passes ove
 test("reylo generate names its generators, and needs the file to write", () => {
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.out, /^Usage: reylo generate <generator> .* --out <file>\n/);
+  assert.match(bare.out, /^Usage: reylo generate \[<name>\] .* \[--url <url>\]\n {7}reylo generate <typescript \| rust-sqlx> .* --out <file>\n/);
   assert.match(bare.out, /\n  typescript {2,}/);
   assert.match(bare.out, /\n  rust-sqlx {2,}/);
   const unknown = reylo(project(), ["generate", "kotlin"]);

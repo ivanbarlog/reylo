@@ -81,7 +81,7 @@ $ reylo migrate deploy
 $ reylo migrate status
 ```
 
-Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
+Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs, and after one that fails. So drop a column only once no running code reads it.
 

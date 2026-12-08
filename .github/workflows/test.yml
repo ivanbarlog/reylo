@@ -465,7 +465,7 @@ jobs:
       - name: Install sqld, libSQL's server
         if: startsWith(matrix.part, 'scenarios')
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/sqld.tar.xz" https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/sqld.tar.xz" https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
           echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  $RUNNER_TEMP/sqld.tar.xz" | sha256sum -c
           tar -xJf "$RUNNER_TEMP/sqld.tar.xz" -C "$RUNNER_TEMP"
           sqld=$(find "$RUNNER_TEMP" -name sqld -type f | head -1)

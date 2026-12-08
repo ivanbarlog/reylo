@@ -135,7 +135,8 @@ Migrations on Turso:
 - Shadow databases are in memory, on libSQL's own engine as Turso Cloud runs it. That includes Turso Cloud's extra functions, such as `uuid4` and `regexp_like`.
 - Migrations can use libSQL's own SQL, such as a vector index or `alter table … alter column`. Then every command opens your local file on libSQL's engine too.
 - Tables named `__turso_internal_…` belong to Turso's engine. Reylo leaves them out of `schema.sql` and every plan, and keeps them in step when a table changes.
-- Each migration runs in one transaction with its history row. Two deploys on one machine take turns. Two on different machines can collide, and then one fails and changes nothing.
+- Each migration runs in one transaction with its history row. Two runs on one machine take turns. On Turso Cloud and any `libsql://` server, a run from another machine is refused without changing anything.
+- On a `libsql://` server, schema and history commands record a row in `__reylo_migrations_lock` and clear it on exit. A crash, Ctrl-C, or cancelled CI job leaves that row behind. Once nothing else is running, free the database with [`reylo migrate release`](/docs/migrate/cli#release).
 
 ## SQLite version
 

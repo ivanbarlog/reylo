@@ -1,0 +1,1 @@
+select 'infinity'::timestamp::moment as scalar, array['infinity'::timestamp::moment] as built, array['infinity'::timestamp]::moment[] as whole, array['-infinity'::timestamptz::moment] as stamped, array[at::moment] as moments, array[at::time] as times from readings

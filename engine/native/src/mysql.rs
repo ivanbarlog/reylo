@@ -183,6 +183,11 @@ impl Session {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
 
+    /// Runs a catalog query on this session and returns its rows as JSON values.
+    pub async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
+        self.connection.rows(sql.to_string()).await.map_err(|answer| Failure::of(&answer))
+    }
+
     /// The tables the statement reads every row of where an index could narrow the read
     /// ([`Connection::scans`]).
     pub async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {

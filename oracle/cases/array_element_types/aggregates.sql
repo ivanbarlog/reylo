@@ -1,0 +1,1 @@
+select array_agg(label) as labels, array_agg('front'::shelf) as cast_labels, array(select 'front'::shelf) as rows_of, '{front,back}'::shelf[] as spelled, array_remove(array['front'::shelf, null], null) as removed from stock

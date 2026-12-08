@@ -56,8 +56,9 @@ Commands:
 </Rust>
   lint <paths>             Find filters and joins without an index
     --url <url>            Use this database instead of the project's
-  generate <generator>     Write one typed file from your .sql files
-    --out <file>           The file to write
+  generate [generator]     Run generators from .reylo.yaml, or a built-in generator
+    --out <file>           The file to write (built-in generators)
+    --url <url>            Use this database instead of the project's
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -269,6 +270,7 @@ Commands:
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -336,6 +338,14 @@ Writes the lock from your database's history ([details](/docs/migrate/cli#lock))
 
 ```sh
 reylo migrate lock
+```
+
+### `release`
+
+Frees an [Aurora DSQL](/docs/aurora-dsql#migrations) or [Turso Cloud](/docs/turso#migrations) database left held by an interrupted run ([details](/docs/migrate/cli#release)):
+
+```sh
+reylo migrate release --url $PROD_URL
 ```
 
 ### `history push`
@@ -416,7 +426,20 @@ reylo db introspect --schema app
 
 ## `reylo generate`
 
-Writes every query into one [TypeScript file](/docs/typescript#codegen) ([details](/docs/reylo/cli#reylo-generate)):
+Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml` or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
+
+Run every configured generator, name one, or scope `queries` to matching paths:
+
+```sh
+reylo generate
+reylo generate zod
+reylo generate zod 'src/queries/**/*.sql'
+reylo generate --url "$STAGING_DATABASE_URL"
+```
+
+Each custom generator receives your schema and analyzed queries over JSON-RPC ([Custom codegen](/docs/reylo/cli#custom-codegen)).
+
+Run the built-in `typescript` generator with `--out` to write every query into one [TypeScript file](/docs/typescript#codegen):
 
 ```terminal
 $ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
@@ -424,7 +447,7 @@ $ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
 ```
 
 <Rust>
-For Rust, name the `rust-sqlx` generator ([Codegen](/docs/rust#codegen)):
+Name `rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
 reylo generate rust-sqlx --out src/queries.rs

@@ -472,12 +472,32 @@ impl Project {
         self.config.migrate.schema.as_deref().is_some_and(|w| url_parts(w).map_or(true, |parts| parts.iter().any(|p| matches!(p, Part::Command(_)))))
     }
 
-    fn command_output(&self, command: &str) -> Result<String, String> {
+    /// The process environment merged over the project's `.env` files, the first file winning over
+    /// later ones and the process environment winning over all of them. On Windows, variable names
+    /// are compared case-insensitively so `.env` keys never collide with process keys of another case.
+    pub fn resolved_env(&self) -> HashMap<String, String> {
         let mut env: HashMap<String, String> = HashMap::new();
+        let insert = |env: &mut HashMap<String, String>, k: String, v: String| {
+            if cfg!(windows) {
+                if let Some(existing) = env.keys().find(|ek| ek.eq_ignore_ascii_case(&k)).cloned() {
+                    env.remove(&existing);
+                }
+            }
+            env.insert(k, v);
+        };
         for path in self.env_files.iter().rev() {
-            env.extend(read_env_file(path));
+            for (k, v) in read_env_file(path) {
+                insert(&mut env, k, v);
+            }
         }
-        env.extend(self.env.clone());
+        for (k, v) in &self.env {
+            insert(&mut env, k.clone(), v.clone());
+        }
+        env
+    }
+
+    fn command_output(&self, command: &str) -> Result<String, String> {
+        let env = self.resolved_env();
         let (ended, stdout, stderr) = run_command(command, &self.root, &env)?;
         if let Some(how) = ended {
             let said = String::from_utf8_lossy(&stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();

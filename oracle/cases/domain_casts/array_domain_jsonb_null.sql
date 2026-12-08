@@ -1,0 +1,1 @@
+select array['null'::jsonb]::amounts as whole, array['null'::jsonb]::amounts_2 as nested, '{null}'::jsonb[]::amounts as literal, array[array['null'::jsonb]::amounts] as built, array['null'::jsonb]::numeric[] as numbers

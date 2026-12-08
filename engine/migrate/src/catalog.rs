@@ -11,62 +11,15 @@ use crate::sql::{tokenize, Token, TokenKind};
 use crate::{Dialect, Error};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const HISTORY_TABLE: &str = "__reylo_migrations";
-
-/// The history tables other migration tools keep, each left out as Reylo's own is: no catalog, diff,
-/// dump or wipe reads them. A project that moves to Reylo Migrate starts from its own schema, and a
-/// database that still holds its old tool's table, which that tool may go on reading until the move
-/// is done, matches the files. Each is known by a name no table of an application's takes, in any
-/// case, since a tool may write it in capitals (Liquibase's `DATABASECHANGELOG`) and MySQL keeps a
-/// name's case where its files do; a generic one (TypeORM's `migrations`) is not listed.
-pub const OTHER_HISTORY_TABLES: &[&str] = &[
-    // Prisma Migrate.
-    "_prisma_migrations",
-    // Drizzle Kit, on Postgres in a schema of its own, `drizzle`.
-    "__drizzle_migrations",
-    // Knex.
-    "knex_migrations",
-    "knex_migrations_lock",
-    // Kysely.
-    "kysely_migration",
-    "kysely_migration_lock",
-    // node-pg-migrate.
-    "pgmigrations",
-    // Sequelize.
-    "SequelizeMeta",
-    // MikroORM.
-    "mikro_orm_migrations",
-    // Rails, Ecto, golang-migrate and dbmate; `ar_internal_metadata` is Rails' own.
-    "schema_migrations",
-    "ar_internal_metadata",
-    // Flyway.
-    "flyway_schema_history",
-    // Liquibase.
-    "databasechangelog",
-    "databasechangeloglock",
-    // goose.
-    "goose_db_version",
-    // SQLx.
-    "_sqlx_migrations",
-    // Diesel.
-    "__diesel_schema_migrations",
-    // Alembic.
-    "alembic_version",
-    // Django.
-    "django_migrations",
-    // Entity Framework Core.
-    "__EFMigrationsHistory",
-    // Atlas, on Postgres in a schema of its own of the same name.
-    "atlas_schema_revisions",
-];
+pub use reylo_engine_core::history::{HISTORY_TABLE, OTHER_HISTORY_TABLES, RUN_TABLE};
 
 /// Every history table's name in lowercase as a SQL list: Reylo's own and other tools'.
 fn history_names() -> String {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
+    reylo_engine_core::history::tables().map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
 }
 
-/// A condition on a column of table names that holds for every name but a history table's,
-/// [`HISTORY_TABLE`] or one of [`OTHER_HISTORY_TABLES`], in any case. It reads alike in every
+/// A condition on a column of table names that holds for every name but a migration tool's
+/// ([`reylo_engine_core::history::tables`]), in any case. It reads alike in every
 /// dialect.
 pub(crate) fn not_history(column: &str) -> String {
     format!("lower({column}) not in ({})", history_names())
@@ -174,7 +127,7 @@ pub(crate) fn mysql_project_event() -> String {
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
 pub(crate) fn is_history(name: &str) -> bool {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
+    reylo_engine_core::history::is_history(name)
 }
 
 /// The tables a tool other than a migration tool makes in a Postgres database it works on, in any

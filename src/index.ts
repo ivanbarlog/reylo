@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -384,7 +384,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
-    runSync: ((client: SyncClientFor<D>, params?: Params) => {
+    runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      argumentsOf(".runSync()", params, rest, false);
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
@@ -409,7 +410,9 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
           throw error;
         },
       )) as Query<Params, Row, C, D>["try"],
-    trySync: ((client: SyncClientFor<D>, params?: Params) => {
+    trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      // A call made wrong is thrown, as `.runSync()` throws it, never returned as the database's error.
+      argumentsOf(".trySync()", params, rest, false);
       try {
         return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
       } catch (error) {
@@ -418,7 +421,15 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) => (params?: Params) => call(client, params, undefined)) as Query<Params, Row, C, D>["with"],
+    with: ((client: ClientFor<D>) =>
+      (params?: Params, ...rest: unknown[]) => {
+        try {
+          argumentsOf("the function .with() returns", params, rest, false, true);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return run(client, params ?? ({} as Params), undefined);
+      }) as Query<Params, Row, C, D>["with"],
     bind: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bind"],
   };
   batched.set(query, {
@@ -443,15 +454,35 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;
     try {
-      signal = signalOf(options);
-      // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
-      if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
-        throw new TypeError(`${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`);
-      }
+      signal = argumentsOf(".run()", params, [options], true);
     } catch (error) {
       return Promise.reject(error);
     }
     return run(client, params ?? ({} as Params), signal);
+  }
+  // What follows the client in every way to run the statement: the parameters, then the options,
+  // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
+  // parameters, rather than run a statement nothing can cancel as though it could be. The function
+  // `.with()` returns is also a callback (`inputs.map(q.with(db))`), so it refuses only an argument
+  // that carries a signal, and lets a caller's index and array through.
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
+    const options = rest[0];
+    if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
+      throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
+    }
+    const signal = takesOptions ? signalOf(options) : undefined;
+    // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
+    if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
+      throw new TypeError(
+        takesOptions
+          ? `${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`
+          : `${where}The statement takes no parameter named signal, and ${method} takes no signal: only .run() and .try() do.`,
+      );
+    }
+    return signal;
+  }
+  function carriesSignal(a: unknown): boolean {
+    return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
   }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).

@@ -1,0 +1,12 @@
+array_domain_infinite.sql: many () -> { whole: time?[], moments: time?[], times: time?[] }
+array_domain_jsonb_null.sql: one () -> { whole: numeric?[], nested: numeric?[], literal: numeric?[], built: public.amounts(numeric?[])?[], numbers: numeric?[] }
+array_domain_kept.sql: many () -> { amounts: numeric[], literal: numeric[], cast_first: numeric[], moments: time[], nested: numeric[] }
+array_domain_user_cast.sql: one () -> { whole: text(¬NUL)?[]?, texts: text(¬NUL)?[]? }
+array_type_name.sql: many () -> { numbers: numeric?[], times: time?[], docs: numeric?[], moments: time?[], kept: numeric[] }
+base_user_cast.sql: one () -> { scalar: text(¬NUL)?, built: public.label(¬NUL)?[], whole: public.label(¬NUL)?[]?, texts: text(¬NUL)?[] }
+finite.sql: one () -> { scalar: time, built: public.moment[], clock: public.moment[], literals: public.moment[], typed: time }
+infinite.sql: many () -> { scalar: time?, built: public.moment?[], whole: public.moment?[], stamped: public.moment?[], moments: public.moment?[], times: time?[] }
+jsonb_null.sql: one () -> { scalar: numeric(12,2)?, built: public.amount(12,2)?[], whole: public.amount(12,2)?[], nested: public.amount_2(12,2)?[], plain: public.since?[] }
+jsonb_null_rows.sql: many () -> { amounts: public.amount(12,2)?[], nested: public.amount_2(12,2)?[], numbers: numeric?[] }
+kept.sql: many () -> { amounts: public.amount(12,2)[], nested: public.amount_2(12,2)[], cast_first: public.amount(12,2)[], numbers: numeric[], null_only: public.amount(12,2)?[] }
+not_null_domain.sql: many () -> { moments: public.moment_nn?[] }

@@ -234,6 +234,15 @@ impl Session {
     pub fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql, None).map(|(analysis, _)| analysis).map_err(|answer| Failure::of(&answer))
     }
+
+    /// Runs a catalog query on this server and returns its rows as JSON values.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
+        match self.connection.server.ask(sql) {
+            Ok(Outcome::Rows(rows)) => Ok(rows),
+            Ok(outcome) => Err(Failure::of(&failure(&self.connection.server, outcome))),
+            Err(e) => Err(Failure::Unreachable(e)),
+        }
+    }
 }
 
 impl Program for Clickhouse {

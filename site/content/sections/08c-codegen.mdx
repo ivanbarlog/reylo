@@ -66,4 +66,11 @@ An edited query runs its old SQL until the file is written again.
 
 ### Custom generators
 
-To write a custom generator in any language, pipe [`reylo analyze`](/docs/reylo/cli#reylo-analyze) into your script or call [`analyze()`](/docs/reylo/cli#custom-codegen) from JavaScript. Each query returns a JSON descriptor in the [Reylo Type Defs](/docs/typedefs) format.
+Configure your own generators under [`generators`](/docs/configuration#generators) in `.reylo.yaml` and run them with `reylo generate`:
+
+```yaml title=".reylo.yaml"
+generators:
+  zod: [bun, scripts/gen-zod.ts]
+```
+
+Each generator receives your full database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen). Use `defineGenerator()` from `reylo/generator` in TypeScript, or speak NDJSON in any language. For one-off scripts, pipe [`reylo analyze`](/docs/reylo/cli#reylo-analyze) or call [`analyze()`](/docs/reylo/cli#javascript-api) directly.

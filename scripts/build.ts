@@ -160,7 +160,7 @@ if (args.binaries) {
   if (!host) throw new Error(`no platform package for ${process.platform}-${process.arch}: npm/platforms.json names the platforms reylo ships`);
   let path = args.binary;
   if (!path) {
-    execFileSync("cargo", ["build", "--release", "--locked", "-p", "reylo"], { cwd: root, env: { ...process.env, ...RELEASE_ENV }, stdio: "inherit" });
+    execFileSync("cargo", ["build", "--release", "--locked", "--bin", "reylo"], { cwd: root, env: { ...process.env, ...RELEASE_ENV }, stdio: "inherit" });
     path = join(root, "target", "release", host.os === "win32" ? "reylo.exe" : "reylo");
   }
   binaries.set(host, path);

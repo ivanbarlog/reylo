@@ -1,0 +1,1 @@
+select array[daterange('2026-01-01', '2026-01-03')] as days, array[int4range(null, 3)] as unbounded, array[int4multirange(int4range(1, 3))] as built, array[int4multirange()] as empty, array[int4multirange(null::int4range)] as of_null, array[enum_first(null::shelf)] as first_label

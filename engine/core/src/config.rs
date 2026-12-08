@@ -12,6 +12,11 @@
 //! against, which `reylo schema --config` prints) is ignored.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Built-in generator names handled by `reylo generate <name>`, which a custom generator under
+/// `generators:` may not shadow.
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +67,9 @@ pub struct Project {
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "Migrate::is_empty")]
     pub migrate: Migrate,
+    /// Third-party code generators run by `reylo generate`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generators: BTreeMap<String, Generator>,
     #[serde(default, skip_serializing)]
     pub rest: Option<serde_yaml::Value>,
     /// The settings of a host that serves the queries, which that host parses.
@@ -113,6 +121,40 @@ impl Migrate {
     fn is_empty(&self) -> bool {
         self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none()
     }
+}
+
+/// One configured third-party code generator: either an `argv` command list directly, or an object
+/// carrying `command` and optional free-form `options` passed in the JSON-RPC `generate` request.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Generator {
+    Command(Vec<String>),
+    Detailed(GeneratorConfig),
+}
+
+impl Generator {
+    pub fn command(&self) -> &[String] {
+        match self {
+            Generator::Command(cmd) => cmd,
+            Generator::Detailed(cfg) => &cfg.command,
+        }
+    }
+
+    pub fn options(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        match self {
+            Generator::Command(_) => None,
+            Generator::Detailed(cfg) => cfg.options.as_ref(),
+        }
+    }
+}
+
+/// The object form of a generator entry in `.reylo.yaml`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratorConfig {
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The objects Reylo Migrate leaves out of every read, as it leaves out a migration tool's history:
@@ -359,7 +401,35 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
     if masked != text {
         project = unmasked(project);
     }
+    validate_generators(text, &project.generators)?;
     Ok(project)
+}
+
+/// Checks each entry under `generators:`: non-empty name, not shadowing a built-in generator, and
+/// a non-empty `command` whose program (`command[0]`) is non-empty.
+fn validate_generators(text: &str, generators: &BTreeMap<String, Generator>) -> Result<(), ConfigError> {
+    let section = text.find("generators:").unwrap_or(0);
+    let locate = |needle: &str| -> (usize, usize) {
+        let start = text[section..].find(needle).map_or(section, |rel| section + rel);
+        let end = (start + needle.len()).min(text.len());
+        (start, end)
+    };
+    for (name, generator) in generators {
+        if name.trim().is_empty() || name.starts_with('-') {
+            let (start, end) = (section, (section + "generators:".len()).min(text.len()));
+            return Err(ConfigError { message: format!("invalid generator name `{name}`: a generator name must be non-empty and cannot start with `-`"), start, end });
+        }
+        if BUILTIN_GENERATORS.contains(&name.as_str()) {
+            let (start, end) = locate(name);
+            return Err(ConfigError { message: format!("generator `{name}` is a built-in generator; choose another name"), start, end });
+        }
+        let cmd = generator.command();
+        if cmd.is_empty() || cmd[0].trim().is_empty() {
+            let (start, end) = locate(name);
+            return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end });
+        }
+    }
+    Ok(())
 }
 
 /// The project with each `$<VAR>` in a value of the library's own keys spelled `${VAR}` again:
@@ -370,7 +440,19 @@ fn unmasked(project: Project) -> Project {
         match value {
             serde_yaml::Value::String(s) => *s = unmask_placeholders(s),
             serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(walk),
-            serde_yaml::Value::Mapping(map) => map.iter_mut().for_each(|(_, v)| walk(v)),
+            serde_yaml::Value::Mapping(map) => {
+                let entries: Vec<(serde_yaml::Value, serde_yaml::Value)> = std::mem::take(map)
+                    .into_iter()
+                    .map(|(mut k, mut v)| {
+                        walk(&mut k);
+                        walk(&mut v);
+                        (k, v)
+                    })
+                    .collect();
+                for (k, v) in entries {
+                    map.insert(k, v);
+                }
+            }
             _ => {}
         }
     }
@@ -576,5 +658,36 @@ mod tests {
         assert_eq!(&text[e.start..e.end], "dialect");
         // A text that writes `$<` itself is read as written.
         assert!(parse("url: $<x>\napi: { a: ${X} }\n").is_err());
+    }
+
+    #[test]
+    fn reads_and_validates_generators() {
+        let text = "generators:\n  zod: [bun, scripts/gen-zod.ts, --out, src/zod.ts]\n  py:\n    command: [uvx, reylo-gen-python]\n    options:\n      out: app/queries.py\n      banner: ${BANNER}\n";
+        let p = parse(text).unwrap();
+        assert_eq!(p.generators.len(), 2);
+        assert_eq!(p.generators["zod"].command(), ["bun", "scripts/gen-zod.ts", "--out", "src/zod.ts"]);
+        assert_eq!(p.generators["zod"].options(), None);
+        assert_eq!(p.generators["py"].command(), ["uvx", "reylo-gen-python"]);
+        assert_eq!(serde_json::to_value(p.generators["py"].options()).unwrap(), serde_json::json!({ "out": "app/queries.py", "banner": "${BANNER}" }));
+        // Reserved built-in names and empty commands are refused.
+        let e = parse("generators:\n  typescript: [node, gen.js]\n").unwrap_err();
+        assert!(e.message.contains("built-in generator"), "{}", e.message);
+        let e = parse("generators:\n  rust-sqlx: [node, gen.js]\n").unwrap_err();
+        assert!(e.message.contains("built-in generator"), "{}", e.message);
+        let e = parse("generators:\n  empty: []\n").unwrap_err();
+        assert!(e.message.contains("non-empty command"), "{}", e.message);
+        let e = parse("generators:\n  bad:\n    command: []\n").unwrap_err();
+        assert!(e.message.contains("non-empty command"), "{}", e.message);
+        let e = parse("generators:\n  bad:\n    command: [node, gen.js]\n    unknown: true\n").unwrap_err();
+        assert!(e.message.contains("unknown") || e.message.contains("did not match"), "{}", e.message);
+        // Error span points into `generators:`, not an earlier occurrence of the same name.
+        let text = "url: postgres://localhost/typescript\ngenerators:\n  typescript: [node, gen.js]\n";
+        let e = parse(text).unwrap_err();
+        assert!(e.start > text.find("generators:").unwrap(), "span {}..{} should be inside generators", e.start, e.end);
+        assert_eq!(&text[e.start..e.end], "typescript");
+        // `${VAR}` placeholders in mapping keys under `options` survive masking.
+        let text = "generators:\n  gen:\n    command: [node, gen.js]\n    options:\n      ${KEY}: ${VAL}\n";
+        let p = parse(text).unwrap();
+        assert_eq!(serde_json::to_value(p.generators["gen"].options()).unwrap(), serde_json::json!({ "${KEY}": "${VAL}" }));
     }
 }

@@ -196,6 +196,33 @@ Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/ad
 
 Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
 
+## `generators`
+
+Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to a command list:
+
+```yaml title=".reylo.yaml"
+generators:
+  zod: [bun, scripts/gen-zod.ts]
+```
+
+Use the object form to pass free-form `options` to the generator:
+
+```yaml title=".reylo.yaml"
+generators:
+  zod:
+    command: [bun, scripts/gen-zod.ts]
+    options:
+      out: src/zod.ts
+```
+
+How `generators` behaves:
+
+- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators.
+- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment.
+- **Literal options.** Reylo passes `options` through as JSON without expanding `${VAR}` placeholders.
+- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name.
+- **Protocol.** Each generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
+
 ## `shadow_url`
 
 The server where [migrations](/docs/migrate) build their shadow databases, for a database whose own server refuses `create database`:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares the engine's sources for cargo, and builds the WebAssembly engine the docs site's
 # playground runs. The engine users install is the native `reylo` binary (`cargo build --release -p
-# reylo`, packaged per platform by scripts/build.ts); this script builds no part of it but its
+# reylo-cli`, packaged per platform by scripts/build.ts); this script builds no part of it but its
 # inputs.
 #
 #   engine/build.sh --prepare      the inputs below, and nothing else

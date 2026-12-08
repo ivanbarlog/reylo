@@ -68,6 +68,16 @@ impl Session {
         answers::analyze_with(&db, sql, &mut self.connection.answers, &self.connection.functions).map_err(|e| crate::Failure::Error(e.to_string()))
     }
 
+    /// Runs a catalog query on this database file and returns its rows as JSON values.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, crate::Failure> {
+        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
+        match Answers(&db).query(sql, &[]) {
+            Ok(Ok(rows)) => Ok(rows),
+            Ok(Err(e)) => Err(crate::Failure::Error(e.message)),
+            Err(e) => Err(crate::Failure::Error(e.message)),
+        }
+    }
+
     /// The tables the statement reads every row of where an index could narrow the read
     /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
     /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls

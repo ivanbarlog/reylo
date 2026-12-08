@@ -32,7 +32,7 @@ default_used.sql: at_most_one () -> { id: int8 }
 default_volatility.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
 differing_json_type.sql: one (p: int8) -> { doc: jsonb }
 domain_argument.sql: many (x: int4) -> { a: int4 }
-domain_result.sql: one (x: int4) -> { d: int4? }
+domain_result.sql: one (x: int4) -> { d: int4 }
 dropped_column.sql: many () -> { a: int4, b: text(¬NUL) }
 echo_column.sql: many () -> { x2: int8? }
 echo_null.sql: one () -> { x2: int8? }

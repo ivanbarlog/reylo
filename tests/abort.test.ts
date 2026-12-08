@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { defineQuery } from "../src/index.ts";
+import { DatabaseSync } from "node:sqlite";
+import { defineQuery, defineSqliteQuery } from "../src/index.ts";
+import { syncSqliteDriver } from "../src/decode-sqlite.ts";
+import { lite } from "./descriptors.ts";
 import { whileRunning } from "../src/execute.ts";
 import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, pgLive } from "./helpers.ts";
 
@@ -50,6 +53,29 @@ test("the options are { signal } alone, and anything else is refused before the 
   // A signal among the parameters, which a statement that takes none would otherwise ignore.
   await assert.rejects(one.run(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, {}, { signal })." });
   await assert.rejects(sleep.run(untouchable, { s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, { ... }, { signal })." });
+});
+
+test(".runSync(), .trySync() and the function .with() returns take no options, and refuse a signal before the statement runs", async () => {
+  const signal = new AbortController().signal;
+  for (const options of [{ signal }, signal, {}, null, { sginal: signal }]) {
+    const run = (...args: unknown[]) => (one.runSync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
+    const tryRun = (...args: unknown[]) => (one.trySync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
+    assert.throws(() => run(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .runSync() takes the parameters alone." });
+    // Thrown, never returned as the database's error.
+    assert.throws(() => tryRun(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .trySync() takes the parameters alone." });
+  }
+  // The function .with() returns is a callback too, so only an argument that carries a signal is refused.
+  for (const options of [{ signal }, signal]) {
+    await assert.rejects((one.with(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: the function .with() returns takes the parameters alone." });
+  }
+  // Its index and array, as Array.prototype.map passes them, go through.
+  const db = new DatabaseSync(":memory:");
+  const echo = defineSqliteQuery<{ v: number }, number, "one">({ sql: "select ? as v", params: ["v"], cardinality: "one", value: true, inputs: { v: { type: lite("integer"), kind: "int", nullable: false } }, columns: [["v", "int"]], drivers: [syncSqliteDriver] });
+  assert.deepEqual(await Promise.all([{ v: 1 }, { v: 2 }].map(echo.with(db as never))), [1, 2]);
+  db.close();
+  assert.throws(() => one.runSync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .runSync() takes no signal: only .run() and .try() do." });
+  assert.throws(() => one.trySync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .trySync() takes no signal: only .run() and .try() do." });
+  await assert.rejects(sleep.with(untouchable)({ s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and the function .with() returns takes no signal: only .run() and .try() do." });
 });
 
 test("whileRunning: the cancel runs once, on abort, the listener goes when the statement settles, and the result waits for the cancel", async () => {

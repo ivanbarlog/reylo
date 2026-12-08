@@ -341,10 +341,17 @@ function date_trunc(text, interval) returns interval
 function date_trunc(text, timestamp with time zone) returns timestamp with time zone
 function date_trunc(text, timestamp with time zone, text) returns timestamp with time zone
 function date_trunc(text, timestamp without time zone) returns timestamp without time zone
+function datemultirange() returns datemultirange
+function datemultirange(daterange) returns datemultirange
+function datemultirange(daterange[]) returns datemultirange
+function daterange(date, date) returns daterange, not strict
+function daterange(date, date, text) returns daterange, not strict
 function decode(text, text) returns bytea
 function dense_rank("any") returns bigint, aggregate, not strict  # no value returned
 function dense_rank() returns bigint, window, not strict  # no value returned
 function encode(bytea, text) returns text
+function enum_first(anyenum) returns anyenum, not strict  # no value returned
+function enum_last(anyenum) returns anyenum, not strict  # no value returned
 function enum_range(anyenum) returns anyarray, not strict  # no value returned
 function enum_range(anyenum, anyenum) returns anyarray, not strict  # no value returned
 function every(boolean) returns boolean, aggregate, not strict
@@ -374,6 +381,16 @@ function generate_series(timestamp without time zone, timestamp without time zon
 function generate_subscripts(anyarray, integer) returns setof integer
 function generate_subscripts(anyarray, integer, boolean) returns setof integer
 function initcap(text) returns text
+function int4multirange() returns int4multirange
+function int4multirange(int4range) returns int4multirange
+function int4multirange(int4range[]) returns int4multirange
+function int4range(integer, integer) returns int4range, not strict
+function int4range(integer, integer, text) returns int4range, not strict
+function int8multirange() returns int8multirange
+function int8multirange(int8range) returns int8multirange
+function int8multirange(int8range[]) returns int8multirange
+function int8range(bigint, bigint) returns int8range, not strict
+function int8range(bigint, bigint, text) returns int8range, not strict
 function isempty(anymultirange) returns boolean
 function isempty(anyrange) returns boolean
 function json_agg(anyelement) returns json, aggregate, not strict
@@ -508,6 +525,11 @@ function now() returns timestamp with time zone
 function ntile(integer) returns integer, window  # no value returned
 function num_nonnulls("any") returns integer, not strict
 function num_nulls("any") returns integer, not strict
+function nummultirange() returns nummultirange
+function nummultirange(numrange) returns nummultirange
+function nummultirange(numrange[]) returns nummultirange
+function numrange(numeric, numeric) returns numrange, not strict
+function numrange(numeric, numeric, text) returns numrange, not strict
 function octet_length(bit) returns integer
 function octet_length(bytea) returns integer
 function octet_length(character) returns integer
@@ -648,6 +670,16 @@ function trunc(macaddr) returns macaddr
 function trunc(macaddr8) returns macaddr8
 function trunc(numeric) returns numeric
 function trunc(numeric, integer) returns numeric
+function tsmultirange() returns tsmultirange
+function tsmultirange(tsrange) returns tsmultirange
+function tsmultirange(tsrange[]) returns tsmultirange
+function tsrange(timestamp without time zone, timestamp without time zone) returns tsrange, not strict
+function tsrange(timestamp without time zone, timestamp without time zone, text) returns tsrange, not strict
+function tstzmultirange() returns tstzmultirange
+function tstzmultirange(tstzrange) returns tstzmultirange
+function tstzmultirange(tstzrange[]) returns tstzmultirange
+function tstzrange(timestamp with time zone, timestamp with time zone) returns tstzrange, not strict
+function tstzrange(timestamp with time zone, timestamp with time zone, text) returns tstzrange, not strict
 function txid_current() returns bigint
 function unnest(anyarray) returns setof anyelement  # a NULL element is a NULL row
 function unnest(anymultirange) returns setof anyrange

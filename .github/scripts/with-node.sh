@@ -19,8 +19,9 @@ if ! command -v node > /dev/null; then
   fi
   file="node-v$version-linux-$arch.tar.gz"
   dir="$(mktemp -d)"
-  curl -fsSL -o "$dir/$file" "https://nodejs.org/dist/v$version/$file"
-  curl -fsSL -o "$dir/SHASUMS256.txt" "https://nodejs.org/dist/v$version/SHASUMS256.txt"
+  # AlmaLinux 8's curl, 7.61, has no --retry-all-errors: these retry a server's 5xx and a timeout alone.
+  curl -fsSL --retry 5 --retry-connrefused -o "$dir/$file" "https://nodejs.org/dist/v$version/$file"
+  curl -fsSL --retry 5 --retry-connrefused -o "$dir/SHASUMS256.txt" "https://nodejs.org/dist/v$version/SHASUMS256.txt"
   (cd "$dir" && grep " $file\$" SHASUMS256.txt | sha256sum -c -)
   tar -xzf "$dir/$file" -C /opt
   PATH="/opt/node-v$version-linux-$arch/bin:$PATH"

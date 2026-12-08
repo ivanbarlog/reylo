@@ -1,0 +1,1 @@
+select array[n]::amounts as amounts, '{1,2}'::numeric[]::amounts as literal, array[n]::numeric[]::amounts as cast_first, array['12:00'::text]::moments as moments, array[n]::amounts_2 as nested from readings

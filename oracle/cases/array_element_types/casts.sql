@@ -1,0 +1,1 @@
+select array['[1,3)'::int4range] as ranges, array['{[1,3)}'::int4multirange] as multiranges, array[('oslo', '0001')::postal] as places, array[row('oslo', '0001')::postal] as rows_of, array['10.0.0.1'::inet] as addrs, array[B'101'::bit(3)] as bits, array['<a/>'::xml] as docs, array['a'::tsvector] as searches, array['10:00+00'::timetz] as times, array['front'::shelf::text] as texts
