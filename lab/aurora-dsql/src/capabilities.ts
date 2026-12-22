@@ -18,11 +18,11 @@ const client = new pg.Client({ host: hostname, user: "admin", database: "postgre
 // A connection lost fails the query it was running, or the next one.
 client.on("error", () => {});
 await client.connect();
-const { checked, changed, unsettled } = await replay(statements, (sql) => client.query(sql), sleep);
+const { ran, checked, changed, unsettled } = await replay(statements, (sql) => client.query(sql), sleep);
 await client.end().catch(() => {});
 
 const verdicts = statements.filter((s) => s.verdict === "accepted" || s.verdict === "refused").length;
 if (changed.length) console.error(`DSQL changed its answer to ${changed.length}:\n${changed.join("\n")}`);
 if (unsettled.length) console.error(`Couldn't tell for ${unsettled.length}:\n${unsettled.join("\n")}`);
-console.log(`${changed.length || unsettled.length ? "failed" : "ok"}: ran ${statements.length} statements, and checked ${checked} of the ${verdicts} that say what DSQL supports`);
+console.log(`${changed.length || unsettled.length ? "failed" : "ok"}: ran ${ran} of ${statements.length} statements, and checked ${checked} of the ${verdicts} that say what DSQL supports`);
 process.exit(changed.length || unsettled.length ? 1 : 0);

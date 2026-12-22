@@ -2,6 +2,8 @@
 // the connection (capabilities.ts), so that tests/dsql-capabilities.test.ts holds it with no cluster.
 export type Entry = { name: string; sql: string; verdict: "accepted" | "refused" | "invalid" | "setup"; code?: string; message?: string };
 export type Report = {
+  /** How many entries ran: all of them, unless the cluster went away. */
+  ran: number;
   /** How many entries said what DSQL supports, and were answered so that it could be judged. */
   checked: number;
   /** The entries DSQL took and now refuses, or refused and now takes. */
@@ -34,7 +36,7 @@ async function answer(sql: string, run: (sql: string) => Promise<unknown>, wait:
  * no Postgres either.
  */
 export async function replay(statements: Entry[], run: (sql: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>): Promise<Report> {
-  const report: Report = { checked: 0, changed: [], unsettled: [] };
+  const report: Report = { ran: 0, checked: 0, changed: [], unsettled: [] };
   for (const [at, { name, sql, verdict, code, message }] of statements.entries()) {
     const now = await answer(sql, run, wait);
     // An error with no SQLSTATE, or of class 08 or 57, is the connection's or the server's going away.
@@ -42,6 +44,7 @@ export async function replay(statements: Entry[], run: (sql: string) => Promise<
       report.unsettled.push(`${name}: the cluster went away (${now.message}), so it and the ${statements.length - at - 1} statements after it weren't checked`);
       break;
     }
+    report.ran++;
     if (verdict !== "accepted" && verdict !== "refused") continue;
     const told = `${name}: ${sql}\n  recorded: ${verdict}${code ? ` (${code}: ${message})` : ""}\n  now:      ${now ? `${now.code}: ${now.message}` : "accepted"}`;
     const same = now ? verdict === "refused" && (now.code === code || now.code === UNSUPPORTED) : verdict === "accepted";

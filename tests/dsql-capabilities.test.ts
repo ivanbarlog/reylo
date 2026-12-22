@@ -18,18 +18,18 @@ async function answered(entries: Entry[], answers: Record<string, (string | null
     ran.push(sql);
     if (code != null) throw Object.assign(new Error("made up"), code && { code });
   };
-  const { checked, changed, unsettled } = await replay(entries, run, async (ms) => waits.push(ms));
+  const { ran: completed, checked, changed, unsettled } = await replay(entries, run, async (ms) => waits.push(ms));
   const names = (list: string[]) => list.map((line) => line.split(":")[0]);
-  return { checked, changed: names(changed), unsettled: names(unsettled), ran, waits: waits.length };
+  return { completed, checked, changed: names(changed), unsettled: names(unsettled), ran, waits: waits.length };
 }
 
 test("answers as recorded change nothing", async () => {
-  const { ran, waits, ...report } = await answered([accepted, refused], { r: ["0A000"] });
+  const { ran, waits, completed, ...report } = await answered([accepted, refused], { r: ["0A000"] });
   assert.deepEqual(report, { checked: 2, changed: [], unsettled: [] });
 });
 
 test("a verdict that flips either way is a change", async () => {
-  const { ran, waits, ...report } = await answered([accepted, refused], { a: ["0A000"] });
+  const { ran, waits, completed, ...report } = await answered([accepted, refused], { a: ["0A000"] });
   assert.deepEqual(report, { checked: 2, changed: ["a", "r"], unsettled: [] });
 });
 
@@ -52,7 +52,7 @@ test("another error can't be judged, and a lost connection ends the run", async 
   assert.deepEqual([missing.checked, missing.changed, missing.unsettled], [0, [], ["a", "r"]]);
   for (const code of ["", "ECONNRESET", "08006", "57P01"]) {
     const gone = await answered([accepted, setup, refused], { s: [code], r: ["0A000"] });
-    assert.deepEqual([gone.checked, gone.changed, gone.unsettled, gone.ran], [1, [], ["s"], ["a", "s"]]);
+    assert.deepEqual([gone.completed, gone.checked, gone.changed, gone.unsettled, gone.ran], [1, 1, [], ["s"], ["a", "s"]]);
   }
 });
 
