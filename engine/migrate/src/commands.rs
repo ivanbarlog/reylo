@@ -12274,8 +12274,8 @@ fn column_rename_statements(plan: &crate::diff::Plan, renamed: &[&(String, Strin
 /// `db` is in one already (`live`: a push's). Whether it ran.
 #[cfg(feature = "cli")]
 async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> {
-    // Aurora DSQL has no savepoint, and commits each statement: what runs stays, and a failure part
-    // way is said as one, with what ran in place.
+    // Aurora DSQL runs one DDL statement in a transaction, so no savepoint undoes several of them:
+    // what runs stays, and a failure part way is said as one, with what ran in place.
     if db.is_dsql() {
         return db.script(sql).await.map(|()| true);
     }

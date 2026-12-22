@@ -11,7 +11,7 @@ Aurora DSQL is a Postgres 16, so the [Postgres](/docs/postgres) page holds for i
 | The type check reads | The cluster's endpoint, signed in as `admin` with your AWS credentials |
 | Queries run on | `pg`, or any [Postgres driver](/docs/postgres#drivers), with an IAM token for each connection |
 | Migrations | One DDL statement per file, asynchronous index builds and constraint validation, a shadow cluster for each check |
-| Not supported | event triggers, `truncate` triggers, enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate` |
+| Not supported | Enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate`, event triggers |
 
 <PageSchema>
 
@@ -102,6 +102,8 @@ for (let attempt = 1; ; attempt++) {
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
 
+Savepoints work inside a transaction, as on Postgres. A [migration](#migrations) can't use them, since Reylo manages the transaction.
+
 ## Migrations
 
 On a DSQL endpoint, Reylo Migrate works within its rules:
@@ -110,6 +112,7 @@ On a DSQL endpoint, Reylo Migrate works within its rules:
 - An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
 - On an existing table, Reylo adds a check or foreign key with `not valid`, then runs `alter table async … validate constraint` in a separate migration unless the schema specifies `not valid`. If an existing row violates the constraint, the validation fails. The constraint still applies to new writes.
 - A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
+- A changed trigger is replaced in place. Creating or changing a disabled trigger leaves it enabled until the next file, so rows written in between fire it. A changed constraint trigger is dropped in one file and recreated in a later one, so rows written in between don't. The migration says so in both cases.
 - One run uses a database at a time. Each command that changes the schema or its history writes a row in `__reylo_migrations_lock` and deletes it when the run ends. A second run started meanwhile is refused without waiting.
 
 Write an index this way in `schema.sql` too:
@@ -235,13 +238,13 @@ DSQL refuses these, and so does Reylo Migrate, before any change:
 | `alter column … type` | A new column, the values copied over, the old one dropped |
 | Arrays, ranges, geometric types, `money`, `xml`, `tsvector` | `jsonb`, or a table of its own |
 | `create type`: enums, composites, ranges | A domain, or a check |
-| Event triggers and `truncate` triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
+| A trigger on `truncate` | A trigger on `delete` |
+| Event triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
 
 These work as on Postgres:
 
 - Views, domains and sequences
 - SQL and PL/pgSQL functions and procedures
-- Triggers on tables and views, with PL/pgSQL functions, each in a migration after its function's
-- Savepoints
+- Triggers on tables and views
 - Identity columns and stored generated columns
 - Unique, partial and expression indexes, built `async`

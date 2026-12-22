@@ -1106,6 +1106,11 @@
    "verdict": "accepted"
   },
   {
+   "name": "trigger_instead_of_view",
+   "sql": "create trigger t_trg6 instead of insert on t_vr for each row execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
    "name": "event_trigger",
    "sql": "create event trigger t_et on ddl_command_start execute function t_tr()",
    "verdict": "refused",
@@ -2494,11 +2499,6 @@
   {
    "name": "trigger_constraint",
    "sql": "create constraint trigger t_trg5 after insert on t_a deferrable initially deferred for each row execute function t_tr()",
-   "verdict": "accepted"
-  },
-  {
-   "name": "trigger_instead_of_view",
-   "sql": "create trigger t_trg6 instead of insert on t_vr for each row execute function t_tr()",
    "verdict": "accepted"
   },
   {

@@ -1655,6 +1655,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             def: format!("{} {}", r.text("def"), r.text("enabled")),
             create: [Some(r.text("def").to_string()), enabled].into_iter().flatten().collect(),
             drop: vec![format!("drop trigger {name} on {rel}")],
+            change: if db.is_dsql() { Change::Alter { blocks: false } } else { Change::default() },
             ..Object::default()
         });
     }
@@ -6095,6 +6096,32 @@ impl Alterer for PostgresAlterer {
                     _ => format!("alter event trigger {name} enable"),
                 }])
             }
+            // Dropping a trigger to make it again would leave a DSQL commit with none, and the rows
+            // written then would miss it. A constraint trigger has no create or replace.
+            Kind::Trigger if self.dsql => {
+                let ((a, was), (b, enabled)) = (bare(&from.def).rsplit_once(' ')?, bare(&to.def).rsplit_once(' ')?);
+                let mut out = Vec::new();
+                if a != b {
+                    a.strip_prefix("CREATE TRIGGER ")?;
+                    out.push(format!("CREATE OR REPLACE TRIGGER {}", b.strip_prefix("CREATE TRIGGER ")?));
+                }
+                // One replaced fires as a new one does, whatever it did before.
+                if enabled != if a == b { was } else { "O" } {
+                    let rest = to.id.strip_prefix("trigger ")?;
+                    let name = super::last_written(rest);
+                    let table = rest.strip_suffix(name.as_str())?.strip_suffix('.')?;
+                    out.push(format!(
+                        "alter table {table} {} trigger {name}",
+                        match enabled {
+                            "D" => "disable",
+                            "R" => "enable replica",
+                            "A" => "enable always",
+                            _ => "enable",
+                        }
+                    ));
+                }
+                Some(out)
+            }
             Kind::Rule => {
                 // Only whether it fires changes in place.
                 let (Some((a, _)), Some((b, enabled))) = (bare(&from.def).rsplit_once(' '), bare(&to.def).rsplit_once(' ')) else { return None };
@@ -6446,6 +6473,30 @@ mod tests {
             assert_eq!(alterer.alter(&new, &old), None);
             assert_eq!(alterer.alter(&old, &constraint("CHECK ((n > 1))")), None);
         }
+    }
+
+    #[test]
+    fn dsql_changes_a_trigger_without_dropping_it() {
+        let alterer = |dsql| PostgresAlterer { version: 160000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), constraints: Default::default(), dsql };
+        let trigger = |def: &str| Object { id: r#"trigger public.t."a.b""#.into(), kind: Some(Kind::Trigger), def: def.into(), ..Object::default() };
+        let alter = |from: &str, to: &str| alterer(true).alter(&trigger(from), &trigger(to));
+        let (insert, update) = (r#"CREATE TRIGGER "a.b" BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#, r#"CREATE TRIGGER "a.b" BEFORE UPDATE ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#);
+        let replaced = update.replacen("CREATE", "CREATE OR REPLACE", 1);
+        let set = |how: &str| format!(r#"alter table public.t {how} trigger "a.b""#);
+        assert_eq!(alter(&format!("{insert} O"), &format!("{update} O")), Some(vec![replaced.clone()]));
+        // One off before is on once it's replaced, so only the target's own setting is written.
+        assert_eq!(alter(&format!("{insert} D"), &format!("{update} O")), Some(vec![replaced.clone()]));
+        assert_eq!(alter(&format!("{insert} D"), &format!("{update} D")), Some(vec![replaced, set("disable")]));
+        for (from, to, how) in [("O", "D", "disable"), ("D", "O", "enable"), ("O", "A", "enable always"), ("A", "R", "enable replica")] {
+            assert_eq!(alter(&format!("{insert} {from}"), &format!("{insert} {to}")), Some(vec![set(how)]));
+        }
+        // Neither a constraint trigger, nor one that becomes or was one, can be replaced.
+        let constraint = r#"CREATE CONSTRAINT TRIGGER "a.b" AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#;
+        for (from, to) in [(constraint, update), (insert, constraint), (constraint, &constraint.replace("INSERT", "UPDATE"))] {
+            assert_eq!(alter(&format!("{from} O"), &format!("{to} O")), None);
+        }
+        assert_eq!(alter(&format!("{constraint} O"), &format!("{constraint} D")), Some(vec![set("disable")]));
+        assert_eq!(alterer(false).alter(&trigger(&format!("{insert} O")), &trigger(&format!("{update} O"))), None);
     }
 
     #[test]

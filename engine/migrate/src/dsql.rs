@@ -758,6 +758,7 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
         tables.push(text);
     }
     let mut tables = tables.into_iter();
+    let steps: Vec<_> = statements.iter().map(|s| trigger_step(s)).collect();
     let mut out: Vec<String> = Vec::new();
     for (at, statement) in statements.iter().enumerate() {
         if folded[at] {
@@ -781,12 +782,58 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
             out.extend(split);
             continue;
         }
+        out.extend(trigger_gap(&steps, at));
         out.push(planned(statement));
     }
     // A key left apart goes after every table is made.
     let last_table = out.iter().rposition(|s| created_table(s).is_some()).map_or(0, |at| at + 1);
     out.splice(last_table..last_table, apart);
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriggerStep {
+    Drop,
+    Create,
+    /// Switched off, or on for replicas alone: made, it fired.
+    Quiet,
+}
+
+/// What a statement does to one trigger, with the trigger's table and name.
+fn trigger_step(statement: &str) -> Option<(TriggerStep, String, String)> {
+    let parsed = syntax::postgres::parse(statement, 0).ok()?;
+    let [raw] = parsed.protobuf.stmts.as_slice() else { return None };
+    let table = |r: &syntax::postgres::protobuf::RangeVar| if r.schemaname.is_empty() { quote_if_needed(&r.relname) } else { format!("{}.{}", quote_if_needed(&r.schemaname), quote_if_needed(&r.relname)) };
+    match raw.stmt.as_ref()?.node.as_ref()? {
+        N::CreateTrigStmt(t) => Some((TriggerStep::Create, table(t.relation.as_ref()?), quote_if_needed(&t.trigname))),
+        N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectTrigger) => {
+            let [object] = d.objects.as_slice() else { return None };
+            let Some(N::List(names)) = &object.node else { return None };
+            let mut names: Vec<String> = names.items.iter().filter_map(string).map(quote_if_needed).collect();
+            let name = names.pop()?;
+            Some((TriggerStep::Drop, names.join("."), name))
+        }
+        N::AlterTableStmt(a) => {
+            let [cmd] = a.cmds.as_slice() else { return None };
+            let Some(N::AlterTableCmd(c)) = &cmd.node else { return None };
+            matches!(At::try_from(c.subtype), Ok(At::AtDisableTrig | At::AtEnableReplicaTrig)).then_some(())?;
+            Some((TriggerStep::Quiet, table(a.relation.as_ref()?), quote_if_needed(&c.name)))
+        }
+        _ => None,
+    }
+}
+
+/// What the rows written between two of the plan's statements meet, as a comment, where a trigger
+/// takes two of them and DSQL commits the first alone: one made firing and switched off after, or
+/// one dropped to be made again (a constraint trigger, which has no `create or replace`).
+fn trigger_gap(steps: &[Option<(TriggerStep, String, String)>], at: usize) -> Option<String> {
+    let (step, table, name) = steps[at].as_ref()?;
+    let later = |wanted: TriggerStep| steps[at + 1..].iter().flatten().any(|(s, t, n)| *s == wanted && n == name && same_table(t, table));
+    match step {
+        TriggerStep::Create if later(TriggerStep::Quiet) => Some(format!("-- Aurora DSQL commits each statement on its own: {name} fires for the rows written to {table} until the statement after this one sets when it fires")),
+        TriggerStep::Drop if later(TriggerStep::Create) => Some(format!("-- Aurora DSQL commits each statement on its own: {name} doesn't fire for the rows written to {table} until it is made again")),
+        _ => None,
+    }
 }
 
 /// The table a `create table` makes, as it names it.
@@ -902,6 +949,23 @@ mod tests {
             let found = refusals(bad);
             assert_eq!(found.len(), 1, "{bad}");
             assert!(found[0].why.contains(why), "{bad}: {}", found[0].why);
+        }
+    }
+
+    #[test]
+    fn a_trigger_that_takes_two_statements_says_what_happens_between_them() {
+        let made = r#"create or replace trigger "T r" before insert on t for each row execute function f()"#;
+        let constraint = r#"create constraint trigger "T r" after insert on public.t for each row execute function f()"#;
+        let fires = r#"-- Aurora DSQL commits each statement on its own: "T r" fires for the rows written to t until the statement after this one sets when it fires"#;
+        let missed = r#"-- Aurora DSQL commits each statement on its own: "T r" doesn't fire for the rows written to t until it is made again"#;
+        let planned = |statements: &[&str]| plan(&statements.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let (off, replica, always, dropped) = (r#"alter table t disable trigger "T r""#, r#"alter table t enable replica trigger "T r""#, r#"alter table t enable always trigger "T r""#, r#"drop trigger "T r" on t"#);
+        assert_eq!(planned(&[made, off]), [fires, made, off]);
+        assert_eq!(planned(&[made, replica]), [fires, made, replica]);
+        assert_eq!(planned(&[dropped, constraint]), [missed, dropped, constraint]);
+        // Nothing is said where no row meets another state than one of the two schemas'.
+        for quiet in [&[made][..], &[made, always], &[off], &[dropped], &[made, "alter table t disable trigger other"], &[made, r#"alter table u disable trigger "T r""#]] {
+            assert_eq!(planned(quiet), quiet);
         }
     }
 
