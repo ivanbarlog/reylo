@@ -102,7 +102,7 @@ for (let attempt = 1; ; attempt++) {
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
 
-Your code can use `savepoint`, `release savepoint` and `rollback to savepoint` inside a transaction, and `{ savepoint: true }` on `.run()` and `.try()`. A migration file can't, since Reylo runs each file as one transaction of its own.
+Your code can use `savepoint`, `release savepoint` and `rollback to savepoint` inside a transaction. A migration file can't, since Reylo runs each file as one transaction of its own.
 
 ## Migrations
 
