@@ -28,15 +28,11 @@ jobs:
     # DbConnectAdmin): the run's cluster, and the shadow clusters its migrations make.
     if: ${{ vars.AWS_DSQL_ROLE_ARN != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
-        with:
-          role-to-assume: ${{ vars.AWS_DSQL_ROLE_ARN }}
-          aws-region: ${{ inputs.region }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: aurora-dsql
@@ -57,6 +53,11 @@ jobs:
         run: |
           nub install --frozen-lockfile
           ln -sfn ../../.. node_modules/reylo
+      # Signed in after the build, since the session lasts an hour: the check ends in time to delete its cluster.
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DSQL_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
       - id: cluster
         env:
           REGION: ${{ inputs.region }}
@@ -70,7 +71,51 @@ jobs:
         env:
           DATABASE_URL: ${{ steps.cluster.outputs.url }}
           REYLO_ENGINE_PATH: ${{ github.workspace }}/target/release/reylo
+        timeout-minutes: 50
         run: ./run.sh --shadows
+      - if: always() && steps.cluster.outputs.id != ''
+        env:
+          ID: ${{ steps.cluster.outputs.id }}
+        run: aws dsql delete-cluster --identifier "$ID"
+  # Whether DSQL still answers each statement as Reylo Migrate records, on a cluster of its own.
+  capabilities:
+    if: ${{ vars.AWS_DSQL_ROLE_ARN != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
+      - working-directory: lab/aurora-dsql
+        run: nub install --frozen-lockfile
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DSQL_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
+      - id: cluster
+        env:
+          REGION: ${{ inputs.region }}
+          RUN: ${{ github.run_id }}
+        run: |
+          id=$(aws dsql create-cluster --no-deletion-protection-enabled --tags "purpose=reylo-dsql,run=$RUN" --query identifier --output text)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          aws dsql wait cluster-active --identifier "$id"
+          echo "url=postgres://$id.dsql.$REGION.on.aws/postgres" >> "$GITHUB_OUTPUT"
+      - working-directory: lab/aurora-dsql
+        timeout-minutes: 15
+        env:
+          DATABASE_URL: ${{ steps.cluster.outputs.url }}
+        run: nub run capabilities
       - if: always() && steps.cluster.outputs.id != ''
         env:
           ID: ${{ steps.cluster.outputs.id }}

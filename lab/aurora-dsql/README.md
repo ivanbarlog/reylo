@@ -12,9 +12,12 @@ aws dsql create-cluster --no-deletion-protection-enabled --tags purpose=reylo-ds
 export DATABASE_URL=postgres://<id>.dsql.<region>.on.aws/postgres AWS_PROFILE=<profile>
 ./run.sh                              # ends with "ok"
 ./run.sh --shadows                    # also migrate new, dev and db introspect, on shadow clusters
+nub run capabilities                  # on an empty cluster: whether DSQL still answers as recorded
 aws dsql delete-cluster --identifier <id>
 ```
 
 The URL carries no password: Reylo signs a token for `admin` from the AWS credentials it finds. The script drops what it made, but a cluster costs nothing idle, so delete it when done.
 
 With `--shadows`, `reylo migrate new`, `dev` and `db introspect` run too. Each makes two or three shadow clusters and deletes them, so the run takes several minutes, and the AWS role needs `dsql:CreateCluster`, `GetCluster`, `TagResource` and `DeleteCluster`.
+
+`nub run capabilities` runs every statement of `engine/migrate/tests/dsql/capabilities.json`, the record Reylo Migrate's refusals are tested against, and names each one the cluster now accepts where it refused, or refuses where it accepted. AWS adds to DSQL often, so a statement it now accepts is one Reylo should stop refusing: correct the record and `engine/migrate/src/dsql.rs` together. An entry recorded as `setup` runs for what follows it and isn't compared, and an answer that says nothing of what DSQL supports, such as a missing table or a lost connection, is listed apart. It leaves its tables behind, so run it on a cluster of its own, deleted after.

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit --runExternalCode",
-    "check": "node --import reylo/register src/check.ts"
+    "check": "node --import reylo/register src/check.ts",
+    "capabilities": "node src/capabilities.ts"
   },
   "dependencies": {
     "@aws-sdk/dsql-signer": "3.1179.0",
