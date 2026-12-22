@@ -6100,6 +6100,13 @@ impl Alterer for PostgresAlterer {
             // written then would miss it. A constraint trigger has no create or replace.
             Kind::Trigger if self.dsql => {
                 let ((a, was), (b, enabled)) = (bare(&from.def).rsplit_once(' ')?, bare(&to.def).rsplit_once(' ')?);
+                // A function its WHEN calls that takes another signature can stand beside the old one, where
+                // the call fits both, only once the trigger lets the old one go.
+                let (gone, come) = (|f: &&String| !to.deps.contains(*f), |f: &&String| !from.deps.contains(*f));
+                let name = |f: &String| f.strip_prefix("function ").and_then(|f| f.split('(').next()).map(String::from);
+                if from.deps.iter().filter(gone).filter_map(name).any(|f| to.deps.iter().filter(come).filter_map(name).any(|g| f == g)) {
+                    return None;
+                }
                 let mut out = Vec::new();
                 if a != b {
                     a.strip_prefix("CREATE TRIGGER ")?;
@@ -6490,6 +6497,11 @@ mod tests {
         for (from, to, how) in [("O", "D", "disable"), ("D", "O", "enable"), ("O", "A", "enable always"), ("A", "R", "enable replica")] {
             assert_eq!(alter(&format!("{insert} {from}"), &format!("{insert} {to}")), Some(vec![set(how)]));
         }
+        // One whose condition calls a function under another signature is made again, and one that runs
+        // another function isn't.
+        let calling = |def: &str, function: &str| Object { deps: [format!("function public.{function}")].into_iter().collect(), ..trigger(&format!("{def} O{CALLS}public.{function}")) };
+        assert_eq!(alterer(true).alter(&calling(insert, "g(integer)"), &calling(insert, "g(bigint)")), None);
+        assert_eq!(alterer(true).alter(&calling(insert, "f()"), &calling(update, "h()")), Some(vec![update.replacen("CREATE", "CREATE OR REPLACE", 1)]));
         // Neither a constraint trigger, nor one that becomes or was one, can be replaced.
         let constraint = r#"CREATE CONSTRAINT TRIGGER "a.b" AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#;
         for (from, to) in [(constraint, update), (insert, constraint), (constraint, &constraint.replace("INSERT", "UPDATE"))] {
