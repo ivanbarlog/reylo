@@ -2,10 +2,13 @@
 
 name: aurora-dsql
 
-# The live check of Reylo on Amazon Aurora DSQL (lab/aurora-dsql), on a cluster made for the run and
-# deleted after it. Only a maintainer runs it, by hand: it needs an AWS role, and no pull request
-# runs it, so test.yml's rule that no test is skipped holds without one.
+# The live check of Reylo on Amazon Aurora DSQL (lab/aurora-dsql), on clusters made for the run and
+# deleted after it. A maintainer runs it by hand, and each week runs the check of what DSQL supports
+# alone: it needs an AWS role, and no pull request runs it, so test.yml's rule that no test is
+# skipped holds without one.
 on:
+  schedule:
+    - cron: "17 9 * * 1"
   workflow_dispatch:
     inputs:
       region:
@@ -26,7 +29,7 @@ jobs:
     # The role, in the repository variable AWS_DSQL_ROLE_ARN, may create, read, tag and delete DSQL
     # clusters and connect as admin (dsql:CreateCluster, GetCluster, DeleteCluster, TagResource,
     # DbConnectAdmin): the run's cluster, and the shadow clusters its migrations make.
-    if: ${{ vars.AWS_DSQL_ROLE_ARN != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && vars.AWS_DSQL_ROLE_ARN != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 80
     steps:
@@ -101,10 +104,10 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{ vars.AWS_DSQL_ROLE_ARN }}
-          aws-region: ${{ inputs.region }}
+          aws-region: ${{ inputs.region || 'us-east-1' }}
       - id: cluster
         env:
-          REGION: ${{ inputs.region }}
+          REGION: ${{ inputs.region || 'us-east-1' }}
           RUN: ${{ github.run_id }}
         run: |
           id=$(aws dsql create-cluster --no-deletion-protection-enabled --tags "purpose=reylo-dsql,run=$RUN" --query identifier --output text)
