@@ -1,5 +1,5 @@
 {
- "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show.",
+ "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show. The trigger and savepoint entries (`trigger_*`, `savepoint_*`, `prepare_transaction`) were measured again in December 2026, after DSQL added triggers and savepoints.",
  "statements": [
   {
    "name": "table_basic",
@@ -1103,9 +1103,7 @@
   {
    "name": "trigger_create",
    "sql": "create trigger t_trg before insert on t_a for each row execute function t_tr()",
-   "verdict": "refused",
-   "code": "0A000",
-   "message": "CREATE TRIGGER not supported"
+   "verdict": "accepted"
   },
   {
    "name": "event_trigger",
@@ -2472,6 +2470,80 @@
    "verdict": "refused",
    "code": "42704",
    "message": "type \"smallserial\" does not exist"
+  },
+  {
+   "name": "trigger_after_row_when",
+   "sql": "create trigger t_trg2 after update of n on t_a for each row when (old.n is distinct from new.n) execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_statement",
+   "sql": "create trigger t_trg3 after delete on t_a for each statement execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_or_replace",
+   "sql": "create or replace trigger t_trg2 after update of n on t_a for each row execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_transition_table",
+   "sql": "create trigger t_trg4 after insert on t_a referencing new table as nt for each statement execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_constraint",
+   "sql": "create constraint trigger t_trg5 after insert on t_a deferrable initially deferred for each row execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_instead_of_view",
+   "sql": "create trigger t_trg6 instead of insert on t_vr for each row execute function t_tr()",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_truncate",
+   "sql": "create trigger t_trg7 after truncate on t_a for each statement execute function t_tr()",
+   "verdict": "refused",
+   "code": "0A000",
+   "message": "TRUNCATE triggers not supported"
+  },
+  {
+   "name": "trigger_rename",
+   "sql": "alter trigger t_trg2 on t_a rename to t_trg2b",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_disable_one",
+   "sql": "alter table t_a disable trigger t_trg2b",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_enable_always",
+   "sql": "alter table t_a enable always trigger t_trg2b",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_comment",
+   "sql": "comment on trigger t_trg2b on t_a is 'x'",
+   "verdict": "accepted"
+  },
+  {
+   "name": "trigger_drop",
+   "sql": "drop trigger t_trg2b on t_a",
+   "verdict": "accepted"
+  },
+  {
+   "name": "prepare_transaction",
+   "sql": "prepare transaction 't_px'",
+   "verdict": "refused",
+   "code": "0A000",
+   "message": "unsupported transaction statement: PREPARE"
+  },
+  {
+   "name": "savepoint_in_transaction",
+   "sql": "begin; savepoint t_sp; rollback to savepoint t_sp; release savepoint t_sp; commit",
+   "verdict": "accepted"
   }
  ]
 }

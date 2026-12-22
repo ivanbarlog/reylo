@@ -11,7 +11,7 @@ Aurora DSQL is a Postgres 16, so the [Postgres](/docs/postgres) page holds for i
 | The type check reads | The cluster's endpoint, signed in as `admin` with your AWS credentials |
 | Queries run on | `pg`, or any [Postgres driver](/docs/postgres#drivers), with an IAM token for each connection |
 | Migrations | One DDL statement per file, asynchronous index builds and constraint validation, a shadow cluster for each check |
-| Not supported | Triggers, enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate` |
+| Not supported | event triggers, `truncate` triggers, enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate` |
 
 <PageSchema>
 
@@ -235,11 +235,13 @@ DSQL refuses these, and so does Reylo Migrate, before any change:
 | `alter column … type` | A new column, the values copied over, the old one dropped |
 | Arrays, ranges, geometric types, `money`, `xml`, `tsvector` | `jsonb`, or a table of its own |
 | `create type`: enums, composites, ranges | A domain, or a check |
-| Triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
+| Event triggers and `truncate` triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
 
 These work as on Postgres:
 
 - Views, domains and sequences
 - SQL and PL/pgSQL functions and procedures
+- Triggers on tables and views, with PL/pgSQL functions, each in a migration after its function's
+- Savepoints
 - Identity columns and stored generated columns
 - Unique, partial and expression indexes, built `async`

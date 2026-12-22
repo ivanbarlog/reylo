@@ -269,7 +269,10 @@ pub fn refusals(sql: &str) -> Vec<Refusal> {
     out
 }
 
-use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls};
+use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind};
+
+/// `TRIGGER_TYPE_TRUNCATE` of Postgres's `pg_trigger.h`, the bit of `CreateTrigStmt::events` for `ON TRUNCATE`.
+const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
 
 /// The statement's text with the DSQL keyword `async` left out, which the
 /// parser, Postgres's own grammar, does not read, and whether it had one.
@@ -415,7 +418,8 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
                 out.push((format!("DSQL runs functions in SQL and PL/pgSQL alone, not {language}"), None));
             }
         }
-        N::CreateTrigStmt(_) | N::CreateEventTrigStmt(_) => no("DSQL has no triggers", None),
+        N::CreateTrigStmt(t) if t.events & TRIGGER_TYPE_TRUNCATE != 0 => no("DSQL has no TRUNCATE triggers: use a DELETE trigger", None),
+        N::CreateEventTrigStmt(_) => no("DSQL has no event triggers", None),
         N::ViewStmt(v) if v.view.as_ref().is_some_and(|r| r.relpersistence == "t") => no("DSQL has no temporary views", None),
         N::RenameStmt(r) if is(r.rename_type, ObjectType::ObjectType) || is(r.rename_type, ObjectType::ObjectPolicy) => {
             no(if is(r.rename_type, ObjectType::ObjectPolicy) { "DSQL has no row-level security" } else { "DSQL has no types of a user's but domains" }, None)
@@ -444,7 +448,9 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         N::DiscardStmt(_) => no("DSQL has no DISCARD", None),
         N::PrepareStmt(_) => no("DSQL has no SQL-level PREPARE", None),
         N::SecLabelStmt(_) => no("DSQL has no security labels", None),
-        N::TransactionStmt(t) if matches!(t.kind, 3 | 4 | 5 | 6 | 7) => no("DSQL has no savepoints or prepared transactions", None),
+        N::TransactionStmt(t) if matches!(TransactionStmtKind::try_from(t.kind), Ok(TransactionStmtKind::TransStmtPrepare | TransactionStmtKind::TransStmtCommitPrepared | TransactionStmtKind::TransStmtRollbackPrepared)) => {
+            no("DSQL has no prepared transactions", None)
+        }
         N::DropStmt(d) if d.concurrent => no("DSQL refuses DROP INDEX CONCURRENTLY", Some("drop index <name>")),
         N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectDomain) && d.behavior == 2 => no("DSQL refuses DROP DOMAIN … CASCADE", None),
         N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) || is(g.objtype, ObjectType::ObjectType) || is(g.objtype, ObjectType::ObjectDomain) => {
@@ -872,6 +878,31 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn triggers_and_savepoints_pass_and_the_rest_is_refused() {
+        for ok in [
+            "create trigger t before insert on a for each row execute function f()",
+            "create constraint trigger t after insert on a deferrable initially deferred for each row execute function f()",
+            "create trigger t after insert or update on a for each statement execute function f()",
+            "savepoint s",
+            "rollback to savepoint s",
+            "release savepoint s",
+            "commit",
+        ] {
+            assert!(refusals(ok).is_empty(), "{ok}");
+        }
+        for (bad, why) in [
+            ("create trigger t after truncate on a for each statement execute function f()", "TRUNCATE triggers"),
+            ("create trigger t after insert or truncate on a for each statement execute function f()", "TRUNCATE triggers"),
+            ("create event trigger t on ddl_command_start execute function f()", "no event triggers"),
+            ("prepare transaction 'x'", "no prepared transactions"),
+        ] {
+            let found = refusals(bad);
+            assert_eq!(found.len(), 1, "{bad}");
+            assert!(found[0].why.contains(why), "{bad}: {}", found[0].why);
+        }
     }
 
     #[test]
